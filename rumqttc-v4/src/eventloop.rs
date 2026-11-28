@@ -72,7 +72,7 @@ enum PollReady {
     KeepAlive,
 }
 
-// Bound request bursts without probing an idle socket for every publish.
+// Bound normal and control request bursts without probing an idle socket for every request.
 const MAX_REQUEST_BURST: u8 = 8;
 
 #[derive(Clone, Copy)]
@@ -1684,10 +1684,10 @@ impl EventLoop {
         }
     }
 
-    /// Poll control traffic first, then bound ordinary request bursts before
-    /// giving incoming packets and keepalive their turn. Only frame acquisition
-    /// participates in arbitration; protocol transitions and response writes
-    /// finish after the winning read.
+    /// Prioritize immediate disconnect, then prefer control over normal requests
+    /// within a shared burst budget so incoming packets and keepalive get a turn.
+    /// Only frame acquisition participates in arbitration; protocol transitions
+    /// and response writes finish after the winning read.
     async fn next_ready(&mut self) -> PollReady {
         let requests_enabled = (self.normal_request_admission_allowed()
             || !self.pending.is_empty())
@@ -1704,6 +1704,7 @@ impl EventLoop {
                 return PollReady::Immediate(envelope);
             }
             if let Ok(envelope) = self.control_requests_rx.try_recv() {
+                self.next_poll_source = self.next_poll_source.after_ready();
                 return PollReady::Control(envelope);
             }
             if let Ok(envelope) = self.requests_rx.try_recv() {
@@ -1735,14 +1736,17 @@ impl EventLoop {
             if immediate_enabled && let Poll::Ready(result) = immediate.as_mut().poll(cx) {
                 return Poll::Ready(result.map_or(PollReady::Closed, PollReady::Immediate));
             }
-            if control_enabled && let Poll::Ready(result) = control.as_mut().poll(cx) {
-                return Poll::Ready(result.map_or(PollReady::Closed, PollReady::Control));
-            }
             let mut source = *next_source;
             for _ in 0..3 {
                 let ready = match source {
-                    PollSource::Request(_) if requests_enabled => {
-                        request.as_mut().poll(cx).map(PollReady::Request)
+                    PollSource::Request(_) => {
+                        if control_enabled && let Poll::Ready(result) = control.as_mut().poll(cx) {
+                            Poll::Ready(result.map_or(PollReady::Closed, PollReady::Control))
+                        } else if requests_enabled {
+                            request.as_mut().poll(cx).map(PollReady::Request)
+                        } else {
+                            Poll::Pending
+                        }
                     }
                     PollSource::Network => network.as_mut().poll(cx).map(PollReady::Network),
                     PollSource::KeepAlive if keepalive_enabled => keepalive
@@ -1751,7 +1755,7 @@ impl EventLoop {
                         .as_mut()
                         .poll(cx)
                         .map(|()| PollReady::KeepAlive),
-                    _ => Poll::Pending,
+                    PollSource::KeepAlive => Poll::Pending,
                 };
                 if ready.is_ready() {
                     *next_source = source.after_ready();
@@ -1853,10 +1857,7 @@ impl EventLoop {
             Ok(batch) => batch,
             Err(err) => return Err(self.complete_failed_read_batch(err).await),
         };
-        let outcome = self.complete_read_batch(batch).await?;
-        if matches!(outcome, ReadBatchOutcome::ResponseWritten) {
-            self.reset_keepalive_timeout();
-        }
+        self.complete_read_batch(batch).await?;
         Ok(())
     }
 
@@ -2269,7 +2270,6 @@ impl EventLoop {
                 for notice in qos0_notices {
                     notice.success(PublishResult::Qos0Flushed);
                 }
-                self.reset_keepalive_timeout();
                 Ok(())
             }
             Err(err) => {
@@ -2423,12 +2423,11 @@ impl EventLoop {
         self
     }
 
+    // Only a successfully flushed PINGREQ advances this deadline. Application
+    // traffic must not suppress probes or extend the wait for a PINGRESP.
     fn reset_keepalive_timeout(&mut self) {
         if self.mqtt_options.keep_alive.is_zero() {
             self.keepalive_scan_deadline = None;
-            return;
-        }
-        if self.state.await_pingresp() && self.keepalive_scan_deadline.is_some() {
             return;
         }
         self.keepalive_scan_deadline = None;
@@ -4461,6 +4460,42 @@ mod tests {
         let request = eventloop.next_scheduled_request().unwrap().request;
 
         assert!(matches!(request, Request::Publish(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_flood_yields_to_keepalive_without_normal_request_sources() {
+        let mut options = MqttOptions::new("control-fairness", "localhost");
+        options.set_keep_alive(1);
+        let (mut eventloop, requests, control, _immediate) =
+            EventLoop::new_for_async_client_with_capacity(
+                options,
+                RequestChannelCapacity::Bounded(1),
+            );
+        // Disable the buffered normal-request fast path, while leaving the
+        // independent control channel available throughout arbitration.
+        drop(requests);
+        let (socket, _peer) = tokio::io::duplex(64);
+        eventloop.network = Some(Network::new(socket, 64, 64));
+        eventloop.keepalive_timeout = Some(Box::pin(time::sleep(Duration::from_secs(1))));
+        time::advance(Duration::from_secs(1)).await;
+        let deadline = Instant::now();
+        for _ in 0..16 {
+            control
+                .send_async(RequestEnvelope::plain(Request::Unsubscribe(
+                    Unsubscribe::new("probe"),
+                )))
+                .await
+                .unwrap();
+            match eventloop.next_ready().await {
+                PollReady::KeepAlive => {
+                    assert_eq!(Instant::now(), deadline);
+                    return;
+                }
+                PollReady::Control(_) => {}
+                _ => panic!("unexpected arbitration source"),
+            }
+        }
+        panic!("control traffic suppressed keepalive without normal request sources");
     }
 
     #[tokio::test]

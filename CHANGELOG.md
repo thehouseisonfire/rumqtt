@@ -4,7 +4,17 @@
 
 - Native wrappers and Rust v5: Update SCRAM, Python bindings, and parity-audit
   dependencies while retaining Rust 1.88 support.
-
+- Rust v4/v5 clients and native wrappers: Restore periodic keep-alive PINGREQs
+  regardless of application traffic. QoS 0 publishes and automatic responses no
+  longer suppress liveness probes or postpone detection of a missing PINGRESP.
+  Preserve buffered-response handling, disabled keep-alive, and MQTT 5 Server
+  Keep Alive overrides. Busy connections now send periodic pings as well.
+  Bound SUBSCRIBE/UNSUBSCRIBE control bursts together with normal requests so
+  sustained control traffic cannot starve broker packets, keep-alive probes, or
+  missing-PINGRESP detection. Immediate disconnect retains priority. When both
+  publish and control traffic are saturated, this arbitration can increase
+  publish throughput while reducing control throughput and increasing control
+  latency.
 - Wrapper-core: Reclaim string panic payloads caught at custom transport boundaries
   while keeping opaque host payload destructors outside driver teardown.
 - Wrapper validation: Load the Windows certificate provider explicitly in each
