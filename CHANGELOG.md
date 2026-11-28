@@ -2,6 +2,8 @@
 
 ### Changed
 
+- Rust v4/v5 examples: Upgrade `pretty_env_logger` to 0.6.
+
 - Native wrappers and Rust v5: Update SCRAM, Python bindings, and parity-audit
   dependencies while retaining Rust 1.88 support.
 - Rust v4/v5 clients and native wrappers: Restore periodic keep-alive PINGREQs

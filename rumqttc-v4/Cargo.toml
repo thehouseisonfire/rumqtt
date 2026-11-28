@@ -81,7 +81,7 @@ wincode = { version = "0.4.9", features = ["derive"] }
 color-backtrace = "0.7.2"
 matches = "0.1"
 pretty_assertions = "1"
-pretty_env_logger = "0.5"
+pretty_env_logger = "0.6"
 tokio-tungstenite = "0.30"
 rcgen = "=0.14.10"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "registry"] }
