@@ -439,6 +439,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "color-backtrace"
 version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1878,6 +1887,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "serde",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2230,6 +2249,7 @@ dependencies = [
  "mqttbytes-v4-next",
  "native-tls",
  "percent-encoding",
+ "postcard",
  "pretty_assertions",
  "pretty_env_logger",
  "rcgen",
@@ -2237,6 +2257,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2270,6 +2291,7 @@ dependencies = [
  "mqttbytes-v5-next",
  "native-tls",
  "percent-encoding",
+ "postcard",
  "pretty_assertions",
  "pretty_env_logger",
  "rand 0.10.4",
@@ -2279,6 +2301,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-webpki",
  "scram-rs",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

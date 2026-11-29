@@ -44,6 +44,19 @@ producer/shutdown coordination required by the recovery API.
 
 ## Examples
 
+### Binary MQTT payloads
+
+With a local broker on port 1883, run one example at a time from the workspace root.
+
+```sh
+cargo run -p rumqttc-v4-next --example serde
+cargo run -p rumqttc-v4-next --example postcard
+```
+
+Wincode uses its own derives and fixed-width integers for speed. Postcard uses
+Serde derives and varints for smaller payloads here. Both serializers support
+`no_std`, and Postcard can encode into a caller-provided slice without allocating.
+
 A simple synchronous publish and subscribe
 ----------------------------
 

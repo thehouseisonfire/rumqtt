@@ -241,6 +241,8 @@
 
 ### Added
 
+- Rust v4/v5: Add Postcard and Serde publish/subscribe examples.
+
 - Wrapper-core/C: expose independently owned first-connection observers with
   repeatable polling, bounded blocking waits, explicit state, selected protocol,
   and raw Session Present. Caller deadlines remain distinct from cached terminal

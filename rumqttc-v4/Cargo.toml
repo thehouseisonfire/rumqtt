@@ -75,6 +75,8 @@ fixedbitset = "0.5.7"
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
+postcard = { version = "1.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 tokio = { version = "1.40", features = ["test-util"] }
 wincode = { version = "0.4.9", features = ["derive"] }
@@ -110,6 +112,10 @@ path = "examples/auth.rs"
 [[example]]
 name = "serde"
 path = "examples/serde.rs"
+
+[[example]]
+name = "postcard"
+path = "examples/postcard.rs"
 
 [[example]]
 name = "migration_v4"
