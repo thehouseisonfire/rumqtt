@@ -25,6 +25,8 @@ mod dial;
 #[cfg(any(feature = "http-proxy", feature = "socks-proxy"))]
 mod proxy;
 mod scheduler;
+#[doc(hidden)]
+pub mod sync_driver;
 pub use connection_observation::{
     AttemptOutcome, ConnectionObservation, ConnectionObservationSnapshot, ConnectionRoute,
 };

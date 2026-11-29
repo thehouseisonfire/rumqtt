@@ -20,9 +20,8 @@ use crate::{
 
 use bytes::Bytes;
 use flume::{SendError, Sender, TrySendError};
-use futures_util::FutureExt;
+use rumqttc_core::sync_driver::SyncDriver;
 use tokio::runtime::{self, Runtime};
-use tokio::time::timeout;
 
 /// An error returned when a topic string fails validation against the MQTT specification.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -2656,99 +2655,121 @@ where
 #[derive(Debug, Eq, PartialEq)]
 pub struct RecvError;
 
-/// Error type returned by [`Connection::try_recv`]
-#[derive(Debug, Eq, PartialEq)]
-pub enum TryRecvError {
-    /// User has closed requests channel
-    Disconnected,
-    /// Did not resolve
-    Empty,
-}
-
 /// Error type returned by [`Connection::recv_timeout`]
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RecvTimeoutError {
-    /// User has closed requests channel
-    #[error("all request senders have been dropped")]
+    /// The event loop has finished processing requests.
+    #[error("the event loop has finished processing requests")]
     Disconnected,
     /// No event arrived before the supplied duration elapsed.
     #[error("no event arrived within {duration:?}")]
     Timeout { duration: Duration },
 }
 
-///  MQTT connection. Maintains all the necessary state
+/// A caller-driven synchronous MQTT connection.
+///
+/// Call [`Self::recv`], [`Self::recv_timeout`], or iterate with [`Self::iter`]
+/// to drive the connection from synchronous code. After a receive timeout, any pending MQTT
+/// operation resumes on the next receive call. Drop the connection if a
+/// retained poll panics during protocol work.
+///
+/// # Thread-local storage
+///
+/// If a custom connector future or another resource owned by this connection
+/// needs a Tokio context during destruction, explicitly drop the connection
+/// from synchronous code before the thread exits. During automatic thread-local
+/// cleanup, Tokio's context may already be gone and a destructor that requires
+/// it can panic and abort the process.
 pub struct Connection {
-    pub eventloop: EventLoop,
-    runtime: Runtime,
+    driver: SyncDriver<EventLoop, Result<Event, ConnectionError>>,
 }
+
 impl Connection {
-    const fn new(eventloop: EventLoop, runtime: Runtime) -> Self {
-        Self { eventloop, runtime }
+    fn new(eventloop: EventLoop, runtime: Runtime) -> Self {
+        Self {
+            driver: SyncDriver::new(eventloop, runtime),
+        }
     }
 
-    /// Returns an iterator over this connection. Iterating over this is all that's
-    /// necessary to make connection progress and maintain a robust connection.
-    /// Just continuing to loop will reconnect
-    /// **NOTE** Don't block this while iterating
-    // ideally this should be named iter_mut because it requires a mutable reference
-    // Also we can implement IntoIter for this to make it easy to iterate over it
+    /// Borrows the event loop between completed polls.
+    ///
+    /// Returns `None` while a poll owns the event loop.
+    #[must_use]
+    pub fn eventloop(&self) -> Option<&EventLoop> {
+        self.driver.eventloop()
+    }
+
+    /// Mutably borrows the event loop between completed polls.
+    ///
+    /// Returns `None` while a poll owns the event loop.
+    pub fn eventloop_mut(&mut self) -> Option<&mut EventLoop> {
+        self.driver.eventloop_mut()
+    }
+
+    /// Extracts the event loop and the runtime that owns its I/O and timers.
+    ///
+    /// If this connection has driven the event loop, keep using the returned
+    /// runtime to service its I/O and timers. Before the first poll, the event
+    /// loop can be moved to a different runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns this connection if the event loop is unavailable.
+    #[allow(clippy::result_large_err)]
+    pub fn try_into_parts(self) -> Result<(EventLoop, Runtime), Self> {
+        self.driver
+            .try_into_parts()
+            .map_err(|driver| Self { driver })
+    }
+
+    /// Returns a blocking iterator that drives the event loop.
+    ///
+    /// Keep iterating after recoverable connection errors to allow reconnects.
+    /// Process events promptly so protocol work and keep-alive can progress.
     #[must_use = "Connection should be iterated over a loop to make progress"]
     pub const fn iter(&mut self) -> Iter<'_> {
         Iter { connection: self }
     }
 
-    /// Attempt to fetch an incoming [`Event`] on the [`EventLoop`], returning an error
-    /// if all clients/users have closed requests channel.
-    ///
-    /// [`EventLoop`]: super::EventLoop
+    /// Drives the event loop until an event or connection error is ready.
     ///
     /// # Errors
     ///
-    /// Returns [`RecvError`] if all request senders have been dropped.
+    /// Returns [`RecvError`] when the event loop is finished processing requests.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from within a Tokio asynchronous execution context.
     pub fn recv(&mut self) -> Result<Result<Event, ConnectionError>, RecvError> {
-        let f = self.eventloop.poll();
-        let event = self.runtime.block_on(f);
-
-        resolve_event(event).ok_or(RecvError)
+        resolve_event(self.driver.recv(EventLoop::poll)).ok_or(RecvError)
     }
 
-    /// Attempt to fetch an incoming [`Event`] on the [`EventLoop`], returning an error
-    /// if none immediately present or all clients/users have closed requests channel.
+    /// Drives the event loop while waiting up to `duration` for an event.
     ///
-    /// [`EventLoop`]: super::EventLoop
+    /// On timeout the connection retains the in-flight operation and its
+    /// protocol deadlines. Resume it with any receive method or the iterator.
+    /// The wait is cooperative, so synchronous work inside a poll can exceed
+    /// the supplied duration. Tokio timers have finite precision.
     ///
     /// # Errors
     ///
-    /// Returns [`TryRecvError::Empty`] if no event is immediately ready, or
-    /// [`TryRecvError::Disconnected`] if all request senders have been dropped.
-    pub fn try_recv(&mut self) -> Result<Result<Event, ConnectionError>, TryRecvError> {
-        let f = self.eventloop.poll();
-        // Enters the runtime context so we can poll the future, as required by `now_or_never()`.
-        // ref: https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.enter
-        let _guard = self.runtime.enter();
-        let event = f.now_or_never().ok_or(TryRecvError::Empty)?;
-
-        resolve_event(event).ok_or(TryRecvError::Disconnected)
-    }
-
-    /// Attempt to fetch an incoming [`Event`] on the [`EventLoop`], returning an error
-    /// if all clients/users have closed requests channel or the timeout has expired.
+    /// Returns [`RecvTimeoutError::Timeout`] if the wait expires, or
+    /// [`RecvTimeoutError::Disconnected`] when the event loop is finished
+    /// processing requests.
     ///
-    /// [`EventLoop`]: super::EventLoop
+    /// # Panics
     ///
-    /// # Errors
-    ///
-    /// Returns [`RecvTimeoutError::Timeout`] if no event arrives before
-    /// `duration`, or [`RecvTimeoutError::Disconnected`] if all request
-    /// senders have been dropped.
+    /// Panics if called from within a Tokio asynchronous execution context.
     pub fn recv_timeout(
         &mut self,
         duration: Duration,
     ) -> Result<Result<Event, ConnectionError>, RecvTimeoutError> {
-        let f = self.eventloop.poll();
         let event = self
-            .runtime
-            .block_on(async { timeout(duration, f).await })
+            .driver
+            .recv_timeout(duration, |mut eventloop| async move {
+                let event = eventloop.poll().await;
+                (eventloop, event)
+            })
             .map_err(|_| RecvTimeoutError::Timeout { duration })?;
 
         resolve_event(event).ok_or(RecvTimeoutError::Disconnected)

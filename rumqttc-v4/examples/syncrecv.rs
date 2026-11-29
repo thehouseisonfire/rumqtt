@@ -1,5 +1,5 @@
-use rumqttc::PublishOptions;
 use rumqttc::{Client, LastWill, MqttOptions, QoS};
+use rumqttc::{PublishOptions, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -13,15 +13,14 @@ fn main() {
     let (client, mut connection) = Client::builder(mqttoptions).capacity(10).build();
     thread::spawn(move || publish(&client));
 
-    if let Ok(notification) = connection.recv() {
-        println!("Notification = {notification:?}");
+    match connection.recv_timeout(Duration::from_millis(100)) {
+        Ok(notification) => println!("Notification = {notification:?}"),
+        Err(RecvTimeoutError::Timeout { .. }) => println!("Still waiting for an MQTT event"),
+        Err(RecvTimeoutError::Disconnected) => return,
     }
 
-    if let Ok(notification) = connection.try_recv() {
-        println!("Notification = {notification:?}");
-    }
-
-    if let Ok(notification) = connection.recv_timeout(Duration::from_secs(10)) {
+    // Iteration resumes any operation left pending by the timed receive.
+    if let Some(notification) = connection.iter().next() {
         println!("Notification = {notification:?}");
     }
 }

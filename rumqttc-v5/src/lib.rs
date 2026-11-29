@@ -69,7 +69,7 @@ pub use client::{
     AsyncClient, AsyncClientBuilder, Client, ClientBuildError, ClientBuilder, ClientError,
     Connection, IntoPublishPayload, InvalidTopic, InvalidTopicFilter, Iter, ManualAck,
     PublishOptions, PublishTopic, RecvError, RecvTimeoutError, SubscribeFilterInput, TopicFilter,
-    TryRecvError, ValidatedTopic, ValidatedTopicFilter,
+    ValidatedTopic, ValidatedTopicFilter,
 };
 pub use eventloop::{
     ConnAckDiagnostic, ConnAckSessionDiagnostics, ConnectionError, Event, EventLoop,

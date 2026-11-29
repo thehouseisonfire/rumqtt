@@ -141,7 +141,10 @@ async fn blocking_rendezvous_publish_wakes_when_receiver_becomes_ready() {
                 max_bytes: 5,
             })
             .build();
-        (client, connection.eventloop)
+        let Ok((driver, _runtime)) = connection.try_into_parts() else {
+            panic!("connection has not been polled");
+        };
+        (client, driver)
     })
     .await
     .unwrap();
