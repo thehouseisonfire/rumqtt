@@ -242,7 +242,10 @@
 ### Added
 
 - Rust v4/v5: Add Postcard and Serde publish/subscribe examples.
-
+- Rust v4/v5 blocking clients: Add `Client::publish_tracked()` and
+  `Client::try_publish_tracked()`. Both return a `PublishNotice` on admission.
+  Drive the connection independently while waiting for QoS 0 transport flush,
+  QoS 1 `PUBACK`, or QoS 2 `PUBCOMP`.
 - Wrapper-core/C: expose independently owned first-connection observers with
   repeatable polling, bounded blocking waits, explicit state, selected protocol,
   and raw Session Present. Caller deadlines remain distinct from cached terminal
@@ -501,6 +504,9 @@
   defaulted Rust config/snapshot fields; exhaustive struct literals need updating.
 
 ### Fixed
+
+- Rust MQTT 5: Roll back publish-budget reservations on ordered shutdown
+  rejection without waking admission waiters.
 
 - Wrapper development: Flush the private TLS prototype's generated ciphertext
   through the serialized lower writer so buffered streams can complete handshakes

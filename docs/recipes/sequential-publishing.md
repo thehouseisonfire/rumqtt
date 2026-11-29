@@ -42,6 +42,19 @@ is flushed to the network instead.
 This serializes only publishers that follow the pattern. Other client clones
 can still submit publishes concurrently.
 
+With the synchronous `Client`, run `Connection::iter()` on a separate thread.
+For each message, call `Client::publish_tracked()` to wait for admission, then
+call `notice.wait_completion()` before sending the next one. Use
+`Client::try_publish_tracked()` if the producer should handle backpressure
+immediately. The publish call returns `ClientError` if admission fails.
+`wait_completion()` returns `PublishNoticeError` for a failure after admission,
+including failing broker reason codes in MQTT 5. The same completion milestones
+apply to both the synchronous and async APIs.
+
+Runnable synchronous examples are available for
+[MQTT 3.1.1](../../rumqttc-v4/examples/sync_tracked_publish.rs) and
+[MQTT 5](../../rumqttc-v5/examples/sync_tracked_publish_v5.rs).
+
 For complete tracked publish, subscribe, and unsubscribe examples, see:
 
 - v4: `rumqttc-v4/examples/tracked_notices.rs`

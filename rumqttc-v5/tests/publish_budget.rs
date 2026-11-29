@@ -212,7 +212,15 @@ async fn failed_channel_reservation_does_not_wake_its_own_admission_retry() {
             .now_or_never()
             .is_none()
     );
-    assert_eq!(client.publish_budget_snapshot().unwrap().outstanding, 1);
+    assert!(
+        client
+            .publish_tracked("a", "data", PublishOptions::at_least_once())
+            .now_or_never()
+            .is_none()
+    );
+    let snapshot = client.publish_budget_snapshot().unwrap();
+    assert_eq!((snapshot.outstanding, snapshot.retained_bytes), (1, 5));
+    assert!(progress.wait_async().now_or_never().is_none());
     driver.clean();
     assert!(progress.wait_async().now_or_never().is_some());
     client
@@ -220,6 +228,25 @@ async fn failed_channel_reservation_does_not_wake_its_own_admission_retry() {
         .await
         .unwrap();
     assert_eq!(client.publish_budget_snapshot().unwrap().outstanding, 2);
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[test]
+fn tracked_publish_rejected_after_shutdown_rolls_back_without_waking_waiters() {
+    use futures_util::FutureExt;
+
+    let (client, _driver) = client(1, 5, 1);
+    let _shutdown = client.try_disconnect_after_queued().unwrap();
+    // Arm after admitting the shutdown fence, which legitimately wakes producers.
+    let progress = client.publish_admission_waiter().unwrap();
+    assert!(matches!(
+        client.try_publish_tracked("a", "data", PublishOptions::at_least_once()),
+        Err(ClientError::Closing(request))
+            if matches!(request.as_ref(), rumqttc::Request::Publish(publish) if publish.payload.as_ref() == b"data")
+    ));
+    let snapshot = client.publish_budget_snapshot().unwrap();
+    assert_eq!((snapshot.outstanding, snapshot.retained_bytes), (0, 0));
+    assert!(progress.wait_async().now_or_never().is_none());
 }
 
 #[test]

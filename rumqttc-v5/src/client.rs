@@ -529,7 +529,7 @@ fn map_send_envelope_error(
         return ClientError::InvalidDisconnectTimeout;
     }
     if err.0.meta.closing {
-        return ClientError::Closing(Box::new(err.0.request));
+        return ClientError::Closing(Box::new(into_request(err.into_inner())));
     }
     ClientError::RequestChannelDisconnected(Box::new(into_request(err.into_inner())))
 }
@@ -559,7 +559,7 @@ fn map_try_send_envelope_error(
     if let TrySendError::Disconnected(ref envelope) = err
         && envelope.meta.closing
     {
-        return ClientError::Closing(Box::new(err.into_inner().request));
+        return ClientError::Closing(Box::new(into_request(err.into_inner())));
     }
     match err {
         TrySendError::Full(envelope) => {
@@ -1262,6 +1262,37 @@ impl AsyncClient {
         }
     }
 
+    fn send_tracked_publish(&self, publish: Publish) -> Result<PublishNotice, ClientError> {
+        let RequestSender::WithNotice {
+            requests: request_tx,
+            ..
+        } = &self.request_tx
+        else {
+            return Err(ClientError::TrackingUnavailable);
+        };
+
+        let Some(admission) = &self.publish_admission else {
+            let (notice_tx, notice) = PublishNoticeTx::new();
+            request_tx
+                .send(RequestEnvelope::tracked_publish(publish, notice_tx))
+                .map_err(map_send_envelope_error)?;
+            return Ok(notice);
+        };
+
+        loop {
+            let progress = admission.waiter();
+            match self.try_send_tracked_publish(publish.clone()) {
+                Err(ClientError::RequestChannelFull(_)) => progress.wait_blocking(),
+                #[cfg(feature = "bounded-publish")]
+                Err(ClientError::PublishBudget {
+                    waiter: Some(waiter),
+                    ..
+                }) => waiter.wait_blocking(),
+                result => return result,
+            }
+        }
+    }
+
     fn try_send_tracked_publish(&self, publish: Publish) -> Result<PublishNotice, ClientError> {
         let RequestSender::WithNotice {
             requests: request_tx,
@@ -1279,44 +1310,24 @@ impl AsyncClient {
             return Ok(notice);
         };
 
+        let result = admission.try_admit_reserved(
+            &publish,
+            |#[cfg(feature = "bounded-publish")] reservation| {
+                let (notice_tx, notice) = PublishNoticeTx::new();
+                #[cfg(feature = "bounded-publish")]
+                let mut notice_tx = notice_tx;
+                #[cfg(feature = "bounded-publish")]
+                notice_tx.reserve(reservation);
+                request_tx
+                    .try_send(RequestEnvelope::tracked_publish(publish.clone(), notice_tx))
+                    .map_err(map_try_send_envelope_error)?;
+                Ok(notice)
+            },
+        );
         #[cfg(not(feature = "ordered-shutdown"))]
-        {
-            admission
-                .try_admit_reserved(
-                    &publish,
-                    |#[cfg(feature = "bounded-publish")] reservation| {
-                        let (notice_tx, notice) = PublishNoticeTx::new();
-                        #[cfg(feature = "bounded-publish")]
-                        let mut notice_tx = notice_tx;
-                        #[cfg(feature = "bounded-publish")]
-                        notice_tx.reserve(reservation);
-                        request_tx
-                            .try_send(RequestEnvelope::tracked_publish(publish.clone(), notice_tx))
-                            .map_err(map_try_send_envelope_error)?;
-                        Ok(notice)
-                    },
-                )
-                .map_err(|failure| Self::map_publish_admission_failure(&publish, failure))?
-        }
+        return result.map_err(|failure| Self::map_publish_admission_failure(&publish, failure))?;
         #[cfg(feature = "ordered-shutdown")]
-        {
-            admission
-                .try_admit_reserved(
-                    &publish,
-                    |#[cfg(feature = "bounded-publish")] reservation| {
-                        let (notice_tx, notice) = PublishNoticeTx::new();
-                        #[cfg(feature = "bounded-publish")]
-                        let mut notice_tx = notice_tx;
-                        #[cfg(feature = "bounded-publish")]
-                        notice_tx.reserve(reservation);
-                        request_tx
-                            .try_send(RequestEnvelope::tracked_publish(publish.clone(), notice_tx))
-                            .map_err(map_try_send_envelope_error)?;
-                        Ok(notice)
-                    },
-                )
-                .map_err(|failure| self.map_publish_admission_failure(&publish, failure))?
-        }
+        return result.map_err(|failure| self.map_publish_admission_failure(&publish, failure))?;
     }
 
     async fn send_tracked_subscribe_async(
@@ -3033,6 +3044,58 @@ impl Client {
         P: IntoPublishPayload,
     {
         self.client.try_publish(topic, payload, options)
+    }
+
+    /// Waits for admission to the publish queue and returns a [`PublishNotice`].
+    ///
+    /// Successful completion means a transport flush for `QoS` 0, `PUBACK` for `QoS` 1,
+    /// or `PUBCOMP` for `QoS` 2 under the tracked-publish recovery rules. A flush confirms
+    /// only local transport progress. [`PublishNotice::wait`] returns the protocol result
+    /// for inspection, and [`PublishNotice::wait_completion`] reports broker rejections as errors.
+    /// Drive the paired [`Connection`] on another thread while waiting for queue or publish
+    /// budget capacity or calling either blocking notice method.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the publish is invalid or cannot be queued. Like [`Self::publish`],
+    /// this returns [`ClientError::PublishAdmissionPending`] if the selected admission policy
+    /// requires negotiated capabilities that are still unavailable. Otherwise-valid publishes
+    /// return [`ClientError::TrackingUnavailable`] on clients created with [`Self::from_sender`].
+    pub fn publish_tracked<T, P>(
+        &self,
+        topic: T,
+        payload: P,
+        options: PublishOptions,
+    ) -> Result<PublishNotice, ClientError>
+    where
+        T: Into<PublishTopic>,
+        P: IntoPublishPayload,
+    {
+        let publish = prepare_publish(topic, payload, options)?;
+        self.client.send_tracked_publish(publish)
+    }
+
+    /// Attempts to queue a publish immediately and returns a [`PublishNotice`].
+    ///
+    /// See [`Self::publish_tracked`] for completion guarantees and connection polling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the publish is invalid or cannot be queued immediately,
+    /// including when the queue is full or a configured publish budget is exhausted.
+    /// Otherwise-valid publishes return [`ClientError::TrackingUnavailable`] on clients
+    /// created with [`Self::from_sender`].
+    pub fn try_publish_tracked<T, P>(
+        &self,
+        topic: T,
+        payload: P,
+        options: PublishOptions,
+    ) -> Result<PublishNotice, ClientError>
+    where
+        T: Into<PublishTopic>,
+        P: IntoPublishPayload,
+    {
+        self.client.try_publish_tracked(topic, payload, options)
     }
 
     /// Prepares a MQTT PubAck/PubRec packet for manual acknowledgement.

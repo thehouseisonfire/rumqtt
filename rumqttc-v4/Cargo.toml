@@ -149,6 +149,10 @@ name = "tracked_notices"
 path = "examples/tracked_notices.rs"
 
 [[example]]
+name = "sync_tracked_publish"
+path = "examples/sync_tracked_publish.rs"
+
+[[example]]
 name = "diagnostics_snapshot"
 path = "examples/diagnostics_snapshot.rs"
 

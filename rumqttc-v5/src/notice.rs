@@ -189,7 +189,12 @@ fn notice_channel<T, E>() -> (NoticeTx<T, E>, NoticeRx<T, E>) {
     }
 }
 
-/// Wait handle returned by tracked publish APIs.
+/// Completion observer returned after a tracked publish is admitted.
+///
+/// Tracked publish calls report admission errors as [`crate::ClientError`].
+/// Waiting on the notice reports failures before a protocol result as [`PublishNoticeError`].
+/// [`Self::wait_completion`] and [`Self::wait_completion_async`] also convert broker
+/// rejection results into errors. Dropping the notice leaves the admitted publish active.
 #[derive(Debug)]
 pub struct PublishNotice(oneshot::Receiver<PublishNoticePayload>);
 

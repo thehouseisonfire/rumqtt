@@ -1,10 +1,12 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use rumqttc::{Client, Connection, Event, Incoming, MqttOptions, Outgoing, PublishOptions};
+use rumqttc::{ClientError, PublishResult, Request};
 use rumqttc::{QoS, RecvTimeoutError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -131,36 +133,26 @@ fn read_available(peer: &mut DuplexStream, bytes: &mut Vec<u8>) {
 
 #[test]
 fn timeouts_keep_a_blocked_publish_pending_until_it_is_flushed() {
-    let (send, accept) = mpsc::channel();
-    let mut options = MqttOptions::new("sync-test", "localhost");
-    options.set_keep_alive(0);
-    options.set_socket_connector(move |_, _| {
-        let (socket, peer) = tokio::io::duplex(64);
-        send.send(peer).unwrap();
-        async move { Ok(socket) }
-    });
+    let (options, accept) = tracked_options();
     let (client, mut connection) = Client::builder(options).build();
-    assert_timeout(&mut connection);
-    let mut peer = accept.try_recv().unwrap();
-    let mut bytes = Vec::new();
-    read_available(&mut peer, &mut bytes);
-    assert_eq!(bytes[0], 0x10);
-    peer.write_all(CONNACK).now_or_never().unwrap().unwrap();
-    assert!(matches!(
-        connection.recv().unwrap().unwrap(),
-        Event::Incoming(Incoming::ConnAck(_))
-    ));
+    let mut peer = finish_handshake(&mut connection, &accept, CONNACK);
 
     let payload = vec![b'x'; 128];
-    client
-        .try_publish("t", payload.clone(), PublishOptions::new(QoS::AtMostOnce))
+    let notice = client
+        .try_publish_tracked("t", payload.clone(), PublishOptions::new(QoS::AtMostOnce))
         .unwrap();
+    let (completed, completion) = mpsc::channel();
+    let observer = thread::spawn(move || completed.send(notice.wait()).unwrap());
     for _ in 0..3 {
         assert_timeout(&mut connection);
     }
     assert!(connection.eventloop().is_none());
 
-    bytes.clear();
+    assert!(matches!(
+        completion.recv_timeout(SHORT_WAIT),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    let mut bytes = Vec::new();
     let deadline = Instant::now() + DEADLINE;
     let event = loop {
         assert!(Instant::now() < deadline, "publish did not finish");
@@ -175,6 +167,196 @@ fn timeouts_keep_a_blocked_publish_pending_until_it_is_flushed() {
     read_available(&mut peer, &mut bytes);
     assert_eq!(bytes, [&[0x30, 0x83, 1, 0, 1, b't'][..], &payload].concat());
     assert!(connection.eventloop().is_some());
+    assert_eq!(
+        completion.recv_timeout(DEADLINE).unwrap(),
+        Ok(PublishResult::Qos0Flushed)
+    );
+    observer.join().unwrap();
+}
+
+fn tracked_options() -> (MqttOptions, mpsc::Receiver<DuplexStream>) {
+    let (send, accept) = mpsc::channel();
+    let mut options = MqttOptions::new("sync-tracked-test", "localhost");
+    options.set_keep_alive(0);
+    options.set_socket_connector(move |_, _| {
+        let (socket, peer) = tokio::io::duplex(64);
+        send.send(peer).unwrap();
+        async move { Ok(socket) }
+    });
+    (options, accept)
+}
+
+fn finish_handshake(
+    connection: &mut Connection,
+    accept: &mpsc::Receiver<DuplexStream>,
+    connack: &[u8],
+) -> DuplexStream {
+    assert_timeout(connection);
+    let mut peer = accept.try_recv().unwrap();
+    let mut bytes = Vec::new();
+    read_available(&mut peer, &mut bytes);
+    assert_eq!(bytes[0], 0x10);
+    send_packet(&mut peer, connack);
+    assert!(matches!(
+        connection.recv_timeout(DEADLINE).unwrap().unwrap(),
+        Event::Incoming(Incoming::ConnAck(_))
+    ));
+    peer
+}
+
+fn send_packet(peer: &mut DuplexStream, bytes: &[u8]) {
+    peer.write_all(bytes).now_or_never().unwrap().unwrap();
+}
+
+fn next_publish_id(connection: &mut Connection) -> u16 {
+    match connection.recv_timeout(DEADLINE).unwrap().unwrap() {
+        Event::Outgoing(Outgoing::Publish(pkid)) => pkid,
+        event => panic!("expected outgoing PUBLISH, got {event:?}"),
+    }
+}
+
+fn acknowledge_publish(connection: &mut Connection, peer: &mut DuplexStream, pkid: u16) {
+    let [msb, lsb] = pkid.to_be_bytes();
+    send_packet(peer, &[0x40, 2, msb, lsb]);
+    assert!(matches!(
+        connection.recv_timeout(DEADLINE).unwrap().unwrap(),
+        Event::Incoming(Incoming::PubAck(ack)) if ack.pkid == pkid
+    ));
+}
+
+#[test]
+fn tracked_publish_admission_applies_backpressure_then_returns_before_ack() {
+    let (options, accept) = tracked_options();
+    let (client, mut connection) = Client::builder(options).capacity(1).build();
+    let mut peer = finish_handshake(&mut connection, &accept, CONNACK);
+
+    let first = client
+        .try_publish_tracked("t", "first", PublishOptions::at_least_once())
+        .unwrap();
+    assert!(matches!(
+        client.try_publish_tracked("t", "full", PublishOptions::at_least_once()),
+        Err(ClientError::RequestChannelFull(request))
+            if matches!(request.as_ref(), Request::Publish(publish) if publish.payload.as_ref() == b"full")
+    ));
+
+    let (admitted, admission) = mpsc::channel();
+    let producer = thread::spawn(move || {
+        admitted
+            .send(client.publish_tracked("t", "second", PublishOptions::new(QoS::ExactlyOnce)))
+            .unwrap();
+    });
+    assert!(matches!(
+        admission.recv_timeout(SHORT_WAIT),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    let first_pkid = next_publish_id(&mut connection);
+    let second = admission.recv_timeout(DEADLINE).unwrap().unwrap();
+    let second_pkid = next_publish_id(&mut connection);
+    producer.join().unwrap();
+
+    acknowledge_publish(&mut connection, &mut peer, first_pkid);
+
+    let [msb, lsb] = second_pkid.to_be_bytes();
+    send_packet(&mut peer, &[0x50, 2, msb, lsb]);
+    assert!(matches!(
+        connection.recv_timeout(DEADLINE).unwrap().unwrap(),
+        Event::Incoming(Incoming::PubRec(rec)) if rec.pkid == second_pkid
+    ));
+    assert!(matches!(
+        connection.recv_timeout(DEADLINE).unwrap().unwrap(),
+        Event::Outgoing(Outgoing::PubRel(pkid)) if pkid == second_pkid
+    ));
+    send_packet(&mut peer, &[0x70, 2, msb, lsb]);
+    assert!(matches!(
+        connection.recv_timeout(DEADLINE).unwrap().unwrap(),
+        Event::Incoming(Incoming::PubComp(comp)) if comp.pkid == second_pkid
+    ));
+
+    drop(connection);
+    assert!(matches!(first.wait(), Ok(PublishResult::Qos1(ack)) if ack.pkid == first_pkid));
+    assert!(matches!(
+        second.wait(),
+        Ok(PublishResult::Qos2Completed(comp)) if comp.pkid == second_pkid
+    ));
+}
+
+#[test]
+fn dropping_a_publish_notice_keeps_the_publish_active_until_acknowledged() {
+    let (mut options, accept) = tracked_options();
+    options.set_inflight(1);
+    let (client, mut connection) = Client::builder(options).capacity(2).build();
+    let mut peer = finish_handshake(&mut connection, &accept, CONNACK);
+
+    let first = client
+        .publish_tracked("t", "first", PublishOptions::at_least_once())
+        .unwrap();
+    drop(first);
+    let first_pkid = next_publish_id(&mut connection);
+
+    let second = client
+        .try_publish_tracked("t", "second", PublishOptions::at_least_once())
+        .unwrap();
+    assert_timeout(&mut connection);
+    acknowledge_publish(&mut connection, &mut peer, first_pkid);
+    let second_pkid = next_publish_id(&mut connection);
+    acknowledge_publish(&mut connection, &mut peer, second_pkid);
+    drop(connection);
+    second.wait_completion().unwrap();
+}
+
+#[test]
+fn tracked_publish_notice_survives_a_resumed_connection() {
+    let (mut options, accept) = tracked_options();
+    options.set_clean_session(false);
+    let (client, mut connection) = Client::builder(options).build();
+    let mut peer = finish_handshake(&mut connection, &accept, CONNACK);
+
+    let notice = client
+        .publish_tracked("t", "replay", PublishOptions::at_least_once())
+        .unwrap();
+    let pkid = next_publish_id(&mut connection);
+    let mut bytes = Vec::new();
+    read_available(&mut peer, &mut bytes);
+    assert_eq!(bytes[0], 0x32);
+
+    drop(peer);
+    assert!(connection.recv_timeout(DEADLINE).unwrap().is_err());
+    let mut peer = finish_handshake(&mut connection, &accept, &[0x20, 2, 1, 0]);
+    assert_eq!(next_publish_id(&mut connection), pkid);
+    bytes.clear();
+    read_available(&mut peer, &mut bytes);
+    assert_eq!(bytes[0], 0x3a);
+
+    acknowledge_publish(&mut connection, &mut peer, pkid);
+    drop(connection);
+    assert!(matches!(notice.wait(), Ok(PublishResult::Qos1(ack)) if ack.pkid == pkid));
+}
+
+#[test]
+fn tracked_publish_surfaces_validation_and_tracking_errors_for_raw_senders() {
+    let (sender, receiver) = flume::bounded(1);
+    let client = Client::from_sender(sender);
+    for publish in [Client::publish_tracked, Client::try_publish_tracked] {
+        assert!(matches!(
+            publish(&client, "bad/+", "payload", PublishOptions::at_least_once()),
+            Err(ClientError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            publish(&client, "valid", "payload", PublishOptions::at_least_once()),
+            Err(ClientError::TrackingUnavailable)
+        ));
+    }
+    assert!(receiver.is_empty());
+
+    let (client, connection) = Client::builder(MqttOptions::new("closed", "localhost")).build();
+    drop(connection);
+    for publish in [Client::publish_tracked, Client::try_publish_tracked] {
+        assert!(matches!(
+            publish(&client, "valid", "payload", PublishOptions::at_least_once()),
+            Err(ClientError::RequestChannelDisconnected(request))
+                if matches!(request.as_ref(), Request::Publish(publish) if publish.payload.as_ref() == b"payload")
+        ));
+    }
 }
 
 #[test]
