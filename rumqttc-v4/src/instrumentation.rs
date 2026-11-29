@@ -365,10 +365,19 @@ mod tests {
 
     #[test]
     fn lifecycle_schema_uses_stable_names_and_typed_fields() {
+        // Keep two dispatches registered so tracing-core calculates callsite interest
+        // across dispatches even when a different thread first emits an event.
+        let _disabled_dispatch = tracing::Dispatch::new(
+            tracing_subscriber::registry().with(tracing::level_filters::LevelFilter::OFF),
+        );
         let capture = Capture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("schema test is the only global tracing subscriber");
+        let subscriber_guard = tracing::subscriber::set_default(subscriber);
+
+        // A concurrent test may emit the same event with different fields.
+        std::thread::spawn(|| session_restored(0, 1))
+            .join()
+            .unwrap();
 
         let mut telemetry = ConnectionTelemetry::default();
         let attempt = telemetry.begin_attempt();
@@ -393,6 +402,7 @@ mod tests {
         connection_lost(Some(attempt), &ConnectionError::RequestsDone, &diagnostics);
         replay_prepared(0, &diagnostics);
         protocol_violation(&ProtocolViolation::DuplicateConnAck);
+        drop(subscriber_guard);
 
         let events = capture.0.lock().unwrap();
         assert!(events.iter().all(|event| event.target == TARGET));
