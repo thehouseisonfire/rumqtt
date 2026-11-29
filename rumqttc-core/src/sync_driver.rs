@@ -109,7 +109,9 @@ impl<L, E> Drop for SyncDriver<L, E> {
 }
 
 fn enter_for_cleanup(runtime: &Runtime) -> Option<EnterGuard<'_>> {
-    // A thread-local driver can outlive Tokio's thread-local context.
+    // Runtime entry needs Tokio's thread-local context, which may already be destroyed.
+    // Joining a helper from a thread-local destructor can deadlock on Windows.
+    // A detached helper may still be running when the process exits.
     match Handle::try_current() {
         Err(error) if error.is_thread_local_destroyed() => None,
         _ => Some(runtime.enter()),
