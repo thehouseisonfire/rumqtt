@@ -1352,7 +1352,7 @@ impl EventLoop {
             .unwrap_or_else(|| time::sleep(timeout).deadline());
         let mut network_options = self.network_options.clone();
         network_options.set_connection_deadline(deadline.into_std());
-        let (network, connack) =
+        let (mut network, connack) =
             match time::timeout_at(deadline, connect(&self.mqtt_options, network_options)).await {
                 Ok(Ok(connection)) => connection,
                 Ok(Err(failure)) => {
@@ -1406,6 +1406,7 @@ impl EventLoop {
 
         self.session_client_id = Some(self.mqtt_options.client_id());
         self.session_store_key = Some(self.mqtt_options.session_store_key());
+        network.set_stall_timeout(Duration::from_secs(self.network_options.connection_timeout()));
         self.network = Some(network);
         #[cfg(feature = "session-recovery")]
         self.recovery.establish(

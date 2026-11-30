@@ -2653,7 +2653,7 @@ impl EventLoop {
         let connect_deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(|| time::sleep(timeout).deadline());
-        let (network, connack) =
+        let (mut network, connack) =
             match connect(&mut self.options, &mut self.state, connect_deadline).await {
                 Ok(connection) => connection,
                 Err(failure) => {
@@ -2707,6 +2707,7 @@ impl EventLoop {
             self.session_client_id = Some(self.options.client_id());
             self.session_store_key = Some(self.options.session_store_key());
         }
+        network.set_stall_timeout(Duration::from_secs(self.options.network_options.connection_timeout()));
         self.network = Some(network);
         #[cfg(feature = "session-recovery")]
         self.recovery.establish(

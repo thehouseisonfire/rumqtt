@@ -16,7 +16,7 @@ use crate::{Incoming, MqttState, StateError};
 /// appropriate to achieve performance
 pub struct Network {
     /// Frame MQTT packets from network connection
-    framed: Framed<Box<dyn AsyncReadWrite>, Codec>,
+    framed: Framed<rumqttc_core::stall_timeout::StallTimeout<Box<dyn AsyncReadWrite>>, Codec>,
     write_deadline: Option<Instant>,
 }
 
@@ -64,12 +64,16 @@ impl Network {
             max_incoming_size,
             max_outgoing_size,
         };
-        let framed = Framed::new(socket, codec);
+        let framed = Framed::new(rumqttc_core::stall_timeout::StallTimeout::new(socket), codec);
 
         Self {
             framed,
             write_deadline: None,
         }
+    }
+
+    pub(crate) fn set_stall_timeout(&mut self, timeout: std::time::Duration) {
+        self.framed.get_mut().set_timeout(timeout);
     }
 
     /// Wait for one frame for arbitration. Protocol state and replies are

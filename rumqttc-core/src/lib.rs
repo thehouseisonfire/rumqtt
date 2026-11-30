@@ -841,3 +841,6 @@ mod tests {
         assert_eq!(accept.await.unwrap().ip(), local_addr.ip());
     }
 }
+
+#[doc(hidden)]
+pub mod stall_timeout;

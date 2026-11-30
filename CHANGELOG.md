@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+### Experimental branch only
+
+- Preserve a pending-only transport write timeout for MQTT 3.1.1 and MQTT 5.
+  This prototype is deferred and is not ready to merge. The
+  [investigation, complete benchmark results, and reproduction guide](docs/experiments/transport-write-timeout/README.md)
+  describe the performance gate and remaining validation.
+
 ### Changed
 
 - **Breaking change for synchronous Rust v4/v5 clients.** `Connection::recv_timeout()`
