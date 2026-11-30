@@ -107,3 +107,35 @@ can still fill or block admission.
 See the
 [event-loop/request-channel deadlock investigation](../event-loop-request-channel-deadlock-investigation-2026-07-27.md)
 for the verified scope and design tradeoffs.
+
+## Stalled socket writes
+
+If the broker stops reading or disappears without closing the TCP connection,
+the client can fill its send buffer. Once a write is waiting for that buffer,
+`EventLoop::poll()` may stay in the write or flush and miss keepalive processing.
+A shorter MQTT keepalive interval does not bound a write already in progress.
+
+MQTT 3.1.1 bounds the explicit outbound flush using
+`NetworkOptions::connection_timeout`, but feeding a packet can flush the sink
+at its backpressure boundary before that timer starts. MQTT 5's ordinary
+outbound feed and flush have no equivalent deadline. Both versions separately
+bound writes made while processing automatic protocol responses.
+
+On Linux, applications that own the base TCP socket can set
+`TCP_USER_TIMEOUT` on each connection through the existing
+`MqttOptions::set_socket_connector` hook. A connector that delegates to
+`rumqttc::default_socket_connect` can pass through the network options, set
+the socket option on the returned TCP stream, and then return that stream to
+rumqttc. This lets the kernel close the connection when sent data stays
+unacknowledged or queued data stays unsent because the peer advertises a zero
+receive window. The setting is in milliseconds, and zero uses the system
+default. Choose a value that allows for the latency and temporary outages the
+connection should tolerate. [Linux tcp(7)](https://www.man7.org/linux/man-pages/man7/tcp.7.html)
+
+This is a TCP mitigation. MQTT acknowledgements and higher-level flushes with
+no outstanding TCP data are outside its scope. Application-level receive
+timeouts have a different purpose. For example, synchronous
+`Connection::recv_timeout` can return while retaining the in-flight poll.
+See the [write-stall investigation](../established-write-stall-investigation.md)
+for the experiments and the decision to defer a general-purpose deadline
+after the transport prototype missed the per-workload performance gate.
