@@ -14,7 +14,25 @@ cargo_features=()
 if [[ -n "${RUMQTTC_C_FEATURES:-}" ]]; then
     cargo_features=(--features "${RUMQTTC_C_FEATURES}")
 fi
-cargo build --manifest-path "${crate_dir}/Cargo.toml" "${cargo_features[@]}"
+if [[ "${check}" == all || "${check}" == ffi-header ]]; then
+    package_id="$(cargo pkgid --manifest-path "${crate_dir}/Cargo.toml")"
+    header_dir="$(cargo build --manifest-path "${crate_dir}/Cargo.toml" "${cargo_features[@]}" \
+        --message-format=json-render-diagnostics | python3 -c '
+import json
+import sys
+
+out_dir = None
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["reason"] == "build-script-executed" and message["package_id"] == sys.argv[1]:
+        out_dir = message["out_dir"]
+if out_dir is None:
+    raise SystemExit("Cargo did not report the C wrapper build script output directory")
+print(out_dir)
+' "${package_id}")"
+else
+    cargo build --manifest-path "${crate_dir}/Cargo.toml" "${cargo_features[@]}"
+fi
 
 if [[ "${check}" == all || "${check}" == package ]]; then
 pkgconfig_build_dir="${target_dir}/pkgconfig-check"
@@ -73,20 +91,15 @@ c++ -std=c++17 -Wall -Wextra -Werror -I"${crate_dir}/include" \
 fi
 
 if [[ "${check}" == all || "${check}" == ffi-header ]]; then
-latest_generated_file() {
-    python3 - "${target_dir}/build" "$1" <<'PY'
-import glob
-import os
-import sys
-
-paths = glob.glob(os.path.join(sys.argv[1], "*rumqttc-c-next*", "out", sys.argv[2]))
-if not paths:
-    raise SystemExit(f"generated C header not found: {sys.argv[2]}")
-print(max(paths, key=os.path.getmtime))
-PY
-}
-generated_header="$(latest_generated_file rumqttc.generated.h)"
-generated_functions="$(latest_generated_file rumqttc.generated-functions.h)"
+generated_header="${header_dir}/rumqttc.generated.h"
+generated_functions="${header_dir}/rumqttc.generated-functions.h"
+for header in "${generated_header}" "${generated_functions}"; do
+    if [[ ! -f "${header}" ]]; then
+        echo "generated C header not found: ${header}" >&2
+        exit 1
+    fi
+done
+mkdir -p "${target_dir}"
 python3 "${crate_dir}/tests/abi/contract.py" generate \
     --header "${crate_dir}/include/rumqttc.h" --output "${target_dir}/rumqttc-checked-contract.json"
 python3 "${crate_dir}/tests/abi/contract.py" generate \

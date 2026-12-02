@@ -184,7 +184,11 @@ def add_native_layout(contract: dict[str, Any], header: pathlib.Path, cxx: str) 
         source = root / "layout.cpp"
         executable = root / ("layout.exe" if os.name == "nt" else "layout")
         source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        run([cxx, "-std=c++17", str(source), "-o", str(executable)])
+        if os.name == "nt" and pathlib.Path(cxx).stem.lower() == "cl":
+            run([cxx, "/nologo", "/std:c++17", "/EHsc", str(source),
+                 f"/Fo{root / 'layout.obj'}", f"/Fe{executable}"])
+        else:
+            run([cxx, "-std=c++17", str(source), "-o", str(executable)])
         output = run([str(executable)])
 
     for line in output.splitlines():
@@ -349,7 +353,7 @@ def parser() -> argparse.ArgumentParser:
     make.add_argument("--target")
     make.add_argument("--package-version")
     make.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
-    make.add_argument("--cxx", default=os.environ.get("CXX", "clang++"))
+    make.add_argument("--cxx", default=os.environ.get("CXX", "cl" if os.name == "nt" else "clang++"))
     make.set_defaults(action=generate)
     diff = subcommands.add_parser("compare")
     diff.add_argument("--old", required=True)
