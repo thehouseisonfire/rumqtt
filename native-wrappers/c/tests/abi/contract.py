@@ -156,12 +156,18 @@ def parse_header(header: pathlib.Path, clang: str) -> dict[str, Any]:
 
 
 def add_native_layout(contract: dict[str, Any], header: pathlib.Path, cxx: str) -> None:
+    msvc = os.name == "nt" and pathlib.Path(cxx).stem.lower() == "cl"
     lines = [
         f'#include "{header.as_posix()}"',
         "#include <cstddef>",
         "#include <cstdio>",
         "int main() {",
     ]
+    if msvc:
+        lines.append(
+            '  std::printf("V\\tMSVC %d.%02d.%05d.%d\\n", '
+            '_MSC_VER / 100, _MSC_VER % 100, _MSC_FULL_VER % 100000, _MSC_BUILD);'
+        )
     for name, record in sorted(contract["records"].items()):
         lines.append(f'  std::printf("R\\t{name}\\t%zu\\t%zu\\n", sizeof({name}), alignof({name}));')
         for field in record["fields"]:
@@ -184,15 +190,18 @@ def add_native_layout(contract: dict[str, Any], header: pathlib.Path, cxx: str) 
         source = root / "layout.cpp"
         executable = root / ("layout.exe" if os.name == "nt" else "layout")
         source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        if os.name == "nt" and pathlib.Path(cxx).stem.lower() == "cl":
+        if msvc:
             run([cxx, "/nologo", "/std:c++17", "/EHsc", str(source), f"/Fo{root / 'layout.obj'}", f"/Fe{executable}"])
         else:
             run([cxx, "-std=c++17", str(source), "-o", str(executable)])
+            contract["layout_compiler"] = run([cxx, "--version"]).splitlines()[0]
         output = run([str(executable)])
 
     for line in output.splitlines():
         parts = line.split("\t")
-        if parts[0] == "R":
+        if parts[0] == "V":
+            contract["layout_compiler"] = parts[1]
+        elif parts[0] == "R":
             contract["records"][parts[1]].update(size=int(parts[2]), align=int(parts[3]))
         elif parts[0] == "F":
             for field in contract["records"][parts[1]]["fields"]:
@@ -236,7 +245,6 @@ def generate(args: argparse.Namespace) -> int:
     contract["schema"] = 1
     contract["target"] = args.target or run([args.clang, "-dumpmachine"]).strip()
     contract["compiler"] = run([args.clang, "--version"]).splitlines()[0]
-    contract["layout_compiler"] = run([args.cxx, "--version"]).splitlines()[0]
     if args.package_version:
         contract["package_version"] = args.package_version
     if args.library:

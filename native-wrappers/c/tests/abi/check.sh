@@ -10,13 +10,13 @@ case "${check}" in
     *) echo "unknown C check: ${check}" >&2; exit 2 ;;
 esac
 
-cargo_features=()
+cargo_args=(--manifest-path "${crate_dir}/Cargo.toml")
 if [[ -n "${RUMQTTC_C_FEATURES:-}" ]]; then
-    cargo_features=(--features "${RUMQTTC_C_FEATURES}")
+    cargo_args+=(--features "${RUMQTTC_C_FEATURES}")
 fi
 if [[ "${check}" == all || "${check}" == ffi-header ]]; then
     package_id="$(cargo pkgid --manifest-path "${crate_dir}/Cargo.toml")"
-    header_dir="$(cargo build --manifest-path "${crate_dir}/Cargo.toml" "${cargo_features[@]}" \
+    header_dir="$(cargo build "${cargo_args[@]}" \
         --message-format=json-render-diagnostics | python3 -c '
 import json
 import sys
@@ -31,7 +31,7 @@ if out_dir is None:
 print(out_dir)
 ' "${package_id}")"
 else
-    cargo build --manifest-path "${crate_dir}/Cargo.toml" "${cargo_features[@]}"
+    cargo build "${cargo_args[@]}"
 fi
 
 if [[ "${check}" == all || "${check}" == package ]]; then

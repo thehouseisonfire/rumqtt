@@ -872,8 +872,9 @@ fn deferred_reauthentication_survives_publish_and_keepalive_read_arbitration() {
         support::DEADLINE,
     );
     config.common.keep_alive = Duration::from_secs(1);
+    config.common.protocol_observations.incoming_control = true;
     let mut client = support::start(config).unwrap();
-    let _events = support::connected(&mut client);
+    let mut events = support::connected(&mut client);
     let reauthentication = client
         .handle()
         .try_admit(Command::Reauthenticate(None))
@@ -902,6 +903,11 @@ fn deferred_reauthentication_survives_publish_and_keepalive_read_arbitration() {
         support::terminal(&publish).unwrap(),
         Completion::Publish(_)
     ));
+    // Let the client consume the keepalive reply before closing the socket.
+    support::until(
+        &mut events,
+        |event| matches!(event, WrapperEvent::ProtocolObservation(packet) if packet.kind() == PacketKind::PingResp),
+    );
     client.closer().close(support::DEADLINE).unwrap();
     broker.join();
 }

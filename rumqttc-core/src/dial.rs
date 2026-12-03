@@ -386,9 +386,10 @@ mod tests {
     async fn refused_socket_allows_later_resolved_address_to_connect() {
         let listener = tokio::net::TcpListener::bind(v4(0)).await.unwrap();
         let good = listener.local_addr().unwrap();
-        let unused = tokio::net::TcpListener::bind(v4(0)).await.unwrap();
-        let bad = unused.local_addr().unwrap();
-        drop(unused);
+        // Keep the port reserved without listening so the connect is refused.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind(v4(0)).unwrap();
+        let bad = reserved.local_addr().unwrap();
         let options = NetworkOptions::new();
         let stream = connect_resolved_addrs(vec![bad, good], &options, |addr| {
             connect_socket_addr(addr, options.clone())
