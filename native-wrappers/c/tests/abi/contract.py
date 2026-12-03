@@ -166,7 +166,7 @@ def add_native_layout(contract: dict[str, Any], header: pathlib.Path, cxx: str) 
     if msvc:
         lines.append(
             '  std::printf("V\\tMSVC %d.%02d.%05d.%d\\n", '
-            '_MSC_VER / 100, _MSC_VER % 100, _MSC_FULL_VER % 100000, _MSC_BUILD);'
+            "_MSC_VER / 100, _MSC_VER % 100, _MSC_FULL_VER % 100000, _MSC_BUILD);"
         )
     for name, record in sorted(contract["records"].items()):
         lines.append(f'  std::printf("R\\t{name}\\t%zu\\t%zu\\n", sizeof({name}), alignof({name}));')
