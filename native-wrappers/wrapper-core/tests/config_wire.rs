@@ -509,7 +509,7 @@ fn proxy_authentication_and_remote_broker_address_are_preserved() {
 
 #[cfg(feature = "websocket")]
 #[test]
-#[expect(
+#[allow(
     clippy::result_large_err,
     reason = "tungstenite fixes the handshake callback's error type"
 )]

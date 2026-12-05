@@ -131,7 +131,7 @@ async fn proxy(stream: &mut Stream, kind: u8) {
         stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
     }
 }
-#[expect(
+#[allow(
     clippy::result_large_err,
     reason = "tungstenite handshake callback error type"
 )]

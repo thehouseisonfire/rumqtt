@@ -441,7 +441,7 @@ fn native_identity(certificate: &str, key: &str) -> TlsClientIdentity {
 }
 
 #[test]
-#[expect(
+#[allow(
     clippy::result_large_err,
     reason = "tungstenite fixes the handshake callback's error type"
 )]

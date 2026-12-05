@@ -74,7 +74,7 @@ impl WebSocketHandshake for Tokens {
 }
 
 #[test]
-#[expect(clippy::result_large_err, reason = "tungstenite callback API")]
+#[allow(clippy::result_large_err, reason = "tungstenite callback API")]
 fn dynamic_tokens_and_request_targets_refresh_across_ws_and_wss_reconnects() {
     let tls = tls::Fixture::new();
     for mqtt5 in [false, true] {

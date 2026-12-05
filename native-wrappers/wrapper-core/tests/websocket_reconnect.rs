@@ -35,7 +35,7 @@ fn websocket_config(mqtt5: bool, port: u16, encrypted: bool, tls: &tls::Fixture)
     config
 }
 
-#[expect(clippy::result_large_err, reason = "tungstenite callback API")]
+#[allow(clippy::result_large_err, reason = "tungstenite callback API")]
 fn connect_websocket(
     listener: &TcpListener,
     mqtt5: bool,

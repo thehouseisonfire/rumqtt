@@ -53,7 +53,7 @@ fn redirect_with_reason(
 const TARGET_CONNACK: &[u8] = b"\x20\x0c\x00\x00\x09\x12\x00\x06target";
 
 #[test]
-#[expect(
+#[allow(
     clippy::result_large_err,
     reason = "tungstenite handshake callback error type"
 )]
@@ -843,7 +843,7 @@ fn isolated_redirect_never_reads_or_writes_the_origin_store_scope() {
 
 #[cfg(feature = "websocket")]
 #[test]
-#[expect(
+#[allow(
     clippy::result_large_err,
     reason = "tungstenite handshake callback error type"
 )]
@@ -1809,7 +1809,7 @@ fn same_session_redirect_invalidates_manual_ack_tokens_for_the_previous_connecti
 
 #[cfg(feature = "websocket")]
 #[test]
-#[expect(
+#[allow(
     clippy::result_large_err,
     reason = "tungstenite handshake callback error type"
 )]

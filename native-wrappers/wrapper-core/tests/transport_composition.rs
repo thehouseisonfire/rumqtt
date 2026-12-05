@@ -208,7 +208,7 @@ impl WebSocketHandshake for DynamicHandshake {
 #[path = "support/custom_transport.rs"]
 mod custom;
 
-#[expect(
+#[allow(
     clippy::result_large_err,
     reason = "tungstenite handshake callback error type"
 )]

@@ -36,7 +36,7 @@ impl WebSocketHandshake for Secret {
 }
 
 #[test]
-#[expect(clippy::result_large_err, reason = "tungstenite callback API")]
+#[allow(clippy::result_large_err, reason = "tungstenite callback API")]
 fn wrapper_diagnostics_redact_handshake_credentials() {
     log::set_logger(&Logs).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
