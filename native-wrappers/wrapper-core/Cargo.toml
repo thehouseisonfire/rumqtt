@@ -110,7 +110,7 @@ syn = { version = "3", features = ["full", "visit"] }
 proc-macro2 = "1"
 tempfile = "3"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 
 [build-dependencies]

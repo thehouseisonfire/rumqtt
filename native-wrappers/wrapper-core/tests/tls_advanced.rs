@@ -199,7 +199,12 @@ fn supplemental_verification_preserves_trust_and_reports_terminal_failures() {
 #[test]
 fn external_signatures_are_checked_and_failed_selection_cannot_become_anonymous_tls() {
     let fixture = fixture::Fixture::new();
-    let client = rcgen::generate_simple_self_signed(vec!["client".into()]).unwrap();
+    let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["client".into()])
+        .unwrap()
+        .self_signed(&signing_key)
+        .unwrap();
+    let client = rcgen::CertifiedKey { cert, signing_key };
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let key = provider
         .key_provider
@@ -790,7 +795,12 @@ fn deferred_identity(
     Arc<dyn rustls::sign::SigningKey>,
     Vec<TlsExternalIdentity>,
 ) {
-    let client = rcgen::generate_simple_self_signed(vec!["client".into()]).unwrap();
+    let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["client".into()])
+        .unwrap()
+        .self_signed(&signing_key)
+        .unwrap();
+    let client = rcgen::CertifiedKey { cert, signing_key };
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let key = provider
         .key_provider
