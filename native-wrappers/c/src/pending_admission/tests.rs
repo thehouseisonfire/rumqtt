@@ -37,7 +37,7 @@ fn pending_result(
     let status = unsafe {
         rumqttc_pending_admission_wait_timeout_ms(
             pending,
-            3000,
+            DEADLINE.as_millis() as u64,
             &raw mut state,
             &raw mut id,
             &raw mut completion,
@@ -528,6 +528,14 @@ fn deferred_creation_copies_inputs_before_callers_replace_them() {
 
 #[test]
 fn deferred_waiters_preserve_keepalive_progress() {
+    struct Pending(*mut rumqttc_pending_admission);
+
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            unsafe { rumqttc_pending_admission_release(self.0) };
+        }
+    }
+
     for shared in [false, true] {
         let mut client = Client::configured(2, shared, false, true, |config| {
             config.common.keep_alive = Duration::from_secs(1);
@@ -548,13 +556,21 @@ fn deferred_waiters_preserve_keepalive_progress() {
                 }))
                 .unwrap();
             assert_eq!(client.peer.frame().0, 0x32);
-            let waiting: Vec<_> = (0..8).map(|_| pending_publish(&client, 1)).collect();
+            let waiting: Vec<_> = (0..8)
+                .map(|_| Pending(pending_publish(&client, 1)))
+                .collect();
             assert_eq!(client.peer.frame(), (0xc0, Vec::new()));
             client.peer.send(vec![0xd0, 0]);
+            for pending in &waiting {
+                assert_eq!(
+                    rumqttc_pending_admission_cancel(pending.0, ptr::null_mut()),
+                    0
+                );
+            }
             for pending in waiting {
-                rumqttc_pending_admission_cancel(pending, ptr::null_mut());
-                assert_eq!(pending_result(pending).1, 3);
-                rumqttc_pending_admission_release(pending);
+                let (status, state, id, completion) = pending_result(pending.0);
+                rumqttc_completion_destroy(completion);
+                assert_eq!((status, state, id, completion), (0, 3, 0, ptr::null_mut()));
             }
             assert_empty(&client);
         }

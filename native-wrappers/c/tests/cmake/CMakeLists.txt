@@ -112,7 +112,7 @@ if(RUMQTTC_CHECK_FEATURES)
                 target_link_libraries(${pc_target} PRIVATE "${RUMQTTC_PC_LIBDIR}/rumqttc.dll.lib")
                 add_custom_command(TARGET ${pc_target} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${RUMQTTC_PC_LIBDIR}/rumqttc-0_1.dll" "$<TARGET_FILE_DIR:${pc_target}>")
+                        "$<TARGET_FILE:rumqttc::rumqttc_shared>" "$<TARGET_FILE_DIR:${pc_target}>")
             else()
                 target_link_libraries(${pc_target} PRIVATE
                     "${RUMQTTC_PC_LIBDIR}/${CMAKE_SHARED_LIBRARY_PREFIX}rumqttc${CMAKE_SHARED_LIBRARY_SUFFIX}")

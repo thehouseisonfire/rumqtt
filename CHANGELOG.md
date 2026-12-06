@@ -14,6 +14,9 @@
 
 - Rust v4/v5 examples: Upgrade `pretty_env_logger` to 0.6.
 - Native wrappers: Update the Windows bindings dependency to `windows-sys` 0.101.
+- C packaging: Install `rumqttc.dll` with Cargo's Windows import library so
+  shared consumers can load it. Release archives keep the versioned DLL and its
+  matching import library.
 
 - Native wrappers and Rust v5: Update SCRAM, Python bindings, and parity-audit
   dependencies while retaining Rust 1.88 support.

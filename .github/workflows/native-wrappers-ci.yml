@@ -893,7 +893,14 @@ jobs:
       - name: Build real release consumers
         run: |
           python -m pip install psutil
-          cargo build --locked --release -p rumqttc-c-next -p rumqttc-python-next --features rumqttc-python-next/benchmark-testing,pyo3/extension-module
+          cargo build --locked --release -p rumqttc-c-next
+          python_link_args=()
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # The extension resolves Python symbols from the loading interpreter.
+            python_link_args=(-C link-arg=-undefined -C link-arg=dynamic_lookup)
+          fi
+          cargo rustc --locked --release -p rumqttc-python-next --lib \
+            --features benchmark-testing,pyo3/extension-module -- "${python_link_args[@]}"
           cmake -S c/tests/native -B target/execution-release -DRUMQTTC_LIBRARY_DIR="$PWD/target/release"
           cmake --build target/execution-release --config Release --target rumqttc-native-execution-benchmark
       - name: Measure client-count scaling and retain raw evidence

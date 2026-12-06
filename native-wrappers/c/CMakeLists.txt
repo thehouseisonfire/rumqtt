@@ -4,6 +4,7 @@ project(rumqttc VERSION 0.1.0 LANGUAGES C)
 set(RUMQTTC_PACKAGE_VERSION "0.1.0-alpha")
 set(RUMQTTC_ABI_LINE "0.1")
 option(RUMQTTC_NATIVE_TLS "Package a C library built with use-native-tls" OFF)
+option(RUMQTTC_WINDOWS_VERSIONED_DLL "Stage a versioned DLL for release import-library generation" OFF)
 set(RUMQTTC_PKGCONFIG_REQUIRES_PRIVATE "")
 string(REPLACE "." "_" RUMQTTC_ABI_FILE_LINE "${RUMQTTC_ABI_LINE}")
 set(RUMQTTC_SHARED_UNVERSIONED_NAME
@@ -17,7 +18,11 @@ install(FILES
     "${CMAKE_CURRENT_LIST_DIR}/../target/release/${CMAKE_STATIC_LIBRARY_PREFIX}rumqttc${CMAKE_STATIC_LIBRARY_SUFFIX}"
     DESTINATION ${CMAKE_INSTALL_LIBDIR} OPTIONAL)
 if(WIN32)
-    set(RUMQTTC_SHARED_INSTALL_NAME "rumqttc-${RUMQTTC_ABI_FILE_LINE}.dll")
+    set(RUMQTTC_SHARED_INSTALL_NAME "${RUMQTTC_SHARED_UNVERSIONED_NAME}")
+    if(RUMQTTC_WINDOWS_VERSIONED_DLL)
+        # Release staging regenerates the import library against this filename.
+        set(RUMQTTC_SHARED_INSTALL_NAME "rumqttc-${RUMQTTC_ABI_FILE_LINE}.dll")
+    endif()
     set(RUMQTTC_PKGCONFIG_LIBS_PRIVATE
         "-lws2_32 -lbcrypt -lcrypt32 -lncrypt -lsecur32 -luserenv -ladvapi32 -lkernel32 -lntdll")
     set(RUMQTTC_CMAKE_STATIC_LINK_LIBRARIES

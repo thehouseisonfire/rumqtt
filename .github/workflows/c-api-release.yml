@@ -108,6 +108,7 @@ jobs:
         run: |
           stage="rumqttc-c-${{ matrix.platform }}"
           cmake -S native-wrappers/c -B native-wrappers/target/rumqttc-c-package \
+            -DRUMQTTC_WINDOWS_VERSIONED_DLL=ON \
             -DCMAKE_INSTALL_PREFIX="$PWD/$stage"
           cmake --install native-wrappers/target/rumqttc-c-package
           if [[ "$RUNNER_OS" == Windows ]]; then

@@ -46,12 +46,10 @@ static void exercise(rumqttc_protocol_t protocol, int shared) {
   unsigned invalidated = 0;
   uint32_t ready = 99;
   uint64_t deadline = native_monotonic_ms() + NATIVE_DEADLINE_MS;
-  size_t threads_before = native_process_thread_count();
   /* ERROR_OUT_FAILURE: rumqttc_notification_context_new */
   REQUIRE(rumqttc_notification_context_new(NULL, NULL, NULL) == RUMQTTC_INVALID_ARGUMENT);
   /* ERROR_OUT_SUCCESS: rumqttc_notification_context_new */
   CHECK(rumqttc_notification_context_new(NULL, &context, NULL));
-  REQUIRE(native_process_thread_count() == threads_before);
   /* ERROR_OUT_FAILURE: rumqttc_notification_context_retain */
   REQUIRE(rumqttc_notification_context_retain(NULL, &retained, NULL) == RUMQTTC_INVALID_ARGUMENT);
   /* ERROR_OUT_SUCCESS: rumqttc_notification_context_retain */
@@ -223,6 +221,13 @@ static void exercise(rumqttc_protocol_t protocol, int shared) {
 int main(void) {
   if (rumqttc_notification_capabilities() == 0) return 77;
   REQUIRE((rumqttc_library_capabilities() & RUMQTTC_CAP_READINESS) != 0);
+  /* Measure before starting client runtimes so exiting threads cannot skew either snapshot. */
+  rumqttc_notification_context_t *context = NULL;
+  size_t threads_before = native_process_thread_count();
+  CHECK(rumqttc_notification_context_new(NULL, &context, NULL));
+  size_t threads_after = native_process_thread_count();
+  rumqttc_notification_context_release(context);
+  REQUIRE(threads_after == threads_before);
   for (unsigned protocol = RUMQTTC_PROTOCOL_V4; protocol <= RUMQTTC_PROTOCOL_V5; ++protocol)
     for (int shared = 0; shared != 2; ++shared) exercise(protocol, shared);
   return 0;
