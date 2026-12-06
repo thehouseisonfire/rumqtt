@@ -131,18 +131,27 @@ for (const protocol of ['3.1.1', '5.0']) {
   const events = client.events()
   await client.connect()
   await events.next()
+  const completeTopic = 'rumqttc/native/automatic/complete'
   await client.subscribe([
     { filter: 'rumqttc/native/automatic/qos1', qos: 1 },
     { filter: 'rumqttc/native/automatic/qos2', qos: 2 },
+    { filter: completeTopic, qos: 1 },
   ])
   const received = new Set()
-  while (received.size < 2) {
+  // The broker confirms PUBACK and PUBCOMP before the client starts shutdown.
+  while (true) {
     const event = (await events.next()).value
+    assert.ok(event && event.type !== 'disconnected', 'connection ended before automatic acknowledgements completed')
     if (event.type === 'publish') {
       assert.equal('ack' in event.message, false)
+      if (event.message.topic === completeTopic) break
       received.add(event.message.topic)
     }
   }
+  assert.deepEqual(received, new Set([
+    'rumqttc/native/automatic/qos1',
+    'rumqttc/native/automatic/qos2',
+  ]))
   await client.close()
 }
 

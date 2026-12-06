@@ -24,6 +24,7 @@ from pathlib import Path
 from platform_trust import trusted_root
 
 PRIVATE_VALUES: list[bytes] = [b"private-device", b"rumqttc-missing-device"]
+AUTOMATIC_ACK_COMPLETE_TOPIC = b"rumqttc/native/automatic/complete"
 
 
 class WebSocketStream:
@@ -1362,8 +1363,21 @@ class Broker:
                     packet_id = body[:2]
                     suffix = b"" if protocol == 4 else b"\x00\x00"
                     connection.send(frame(7, 0, packet_id + suffix))
-                elif packet_type == 4:
-                    connection.outstanding_incoming.discard(struct.unpack("!H", body[:2])[0])
+                elif packet_type in (4, 7):
+                    packet_id = struct.unpack("!H", body[:2])[0]
+                    if packet_id in connection.outstanding_incoming:
+                        connection.outstanding_incoming.remove(packet_id)
+                        if (
+                            not connection.outstanding_incoming
+                            and AUTOMATIC_ACK_COMPLETE_TOPIC in connection.subscriptions
+                        ):
+                            connection.publish(AUTOMATIC_ACK_COMPLETE_TOPIC, b"")
+                    if packet_type == 7 and client_id.startswith(b"native-store-restart-") and attempt == 2:
+                        if b"-lost-" in client_id:
+                            raise AssertionError("incoming QoS2 survived broker session loss")
+                        if body[:2] != b"\x00\x64":
+                            raise AssertionError("recovered incoming QoS2 PUBCOMP packet id changed")
+                        self.observations.setdefault(client_id, set()).add("incoming-qos2-completed")
                 elif packet_type == 5:
                     if client_id.startswith(b"native-store-restart-") and attempt == 1:
                         if body[:2] != b"\x00\x64":
@@ -1373,14 +1387,6 @@ class Broker:
                     else:
                         suffix = b"" if protocol == 4 else b"\x00\x00"
                         connection.send(frame(6, 2, body[:2] + suffix))
-                elif packet_type == 7:
-                    connection.outstanding_incoming.discard(struct.unpack("!H", body[:2])[0])
-                    if client_id.startswith(b"native-store-restart-") and attempt == 2:
-                        if b"-lost-" in client_id:
-                            raise AssertionError("incoming QoS2 survived broker session loss")
-                        if body[:2] != b"\x00\x64":
-                            raise AssertionError("recovered incoming QoS2 PUBCOMP packet id changed")
-                        self.observations.setdefault(client_id, set()).add("incoming-qos2-completed")
                 elif packet_type == 8:
                     self.handle_subscribe(connection, body)
                 elif packet_type == 10:
@@ -1478,7 +1484,7 @@ class Broker:
             ):
                 with self.failure_lock:
                     self.failures.append(
-                        f"connection closed without acknowledging incoming packet ids "
+                        f"{connection.client_id!r} closed without acknowledging incoming packet ids "
                         f"{sorted(connection.outstanding_incoming)}"
                     )
             if (

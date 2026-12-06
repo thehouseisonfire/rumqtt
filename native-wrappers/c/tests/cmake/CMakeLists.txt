@@ -13,6 +13,16 @@ target_link_libraries(rumqttc-package-smoke-shared PRIVATE rumqttc::rumqttc_shar
 add_executable(rumqttc-package-smoke-default ../c/header_smoke.c)
 target_link_libraries(rumqttc-package-smoke-default PRIVATE rumqttc::rumqttc)
 
+foreach(target rumqttc-package-smoke-static rumqttc-package-smoke-shared rumqttc-package-smoke-default)
+    target_compile_features(${target} PRIVATE c_std_11)
+    # Keep the runtime header checks active in Release builds.
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(${target} PRIVATE -UNDEBUG)
+    endif()
+endforeach()
+
 if(WIN32)
     add_custom_command(TARGET rumqttc-package-smoke-shared POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

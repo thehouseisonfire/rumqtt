@@ -256,18 +256,24 @@ async def test_automatic_acknowledgement_has_no_public_token(protocol: ProtocolV
     await client.connect()
     events = client.events()
     await anext(events)
+    complete_topic = "rumqttc/native/automatic/complete"
     await client.subscribe(
         [
             Subscription("rumqttc/native/automatic/qos1", QoS.AT_LEAST_ONCE),
             Subscription("rumqttc/native/automatic/qos2", QoS.EXACTLY_ONCE),
+            Subscription(complete_topic, QoS.AT_LEAST_ONCE),
         ]
     )
     received: set[str] = set()
-    while len(received) < 2:
+    # The broker confirms PUBACK and PUBCOMP before the client starts shutdown.
+    while True:
         event = await asyncio.wait_for(anext(events), timeout=2)
         if isinstance(event, IncomingPublish):
             assert event.acknowledgement is None
+            if event.topic == complete_topic:
+                break
             received.add(event.topic)
+    assert received == {"rumqttc/native/automatic/qos1", "rumqttc/native/automatic/qos2"}
     await client.close()
 
 
