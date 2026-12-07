@@ -47,6 +47,12 @@ for (i, notification) in connection.iter().enumerate() {
 }
 ```
 
+Use `connection.try_recv()` to drive the connection and check for events without
+waiting. Use `connection.recv_timeout(duration)` to wait up to a deadline.
+Any pending MQTT operation resumes on the next receive call. See the
+[migration guide](https://github.com/thehouseisonfire/rumqtt/blob/main/MIGRATION.md#synchronous-receive)
+for event loop access and nonblocking integration.
+
 A simple asynchronous publish and subscribe
 ------------------------------
 

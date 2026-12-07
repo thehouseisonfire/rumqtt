@@ -61,6 +61,58 @@ let (_client, _connection) = Client::builder(options).capacity(10).build();
 
 If an unbounded request channel is intentional, use `.unbounded()` explicitly.
 
+## Synchronous receive
+
+Use `Connection::try_recv()` to drive MQTT and check for events without waiting.
+Call it regularly to service I/O and keep-alive timers. Use
+`Connection::recv_timeout(duration)` when synchronous code needs a bounded wait.
+Both methods preserve the pending MQTT operation and its protocol deadlines.
+The next receive call or iterator step resumes that operation. Use and drop the
+connection from synchronous code.
+
+Replace reads of the public `connection.eventloop` field with
+`connection.eventloop()`. Use `connection.eventloop_mut()` to configure or
+modify it. Both accessors return `None` while a poll is suspended after a
+receive timeout or `TryRecvError::Empty`. Resume the poll before accessing the
+event loop.
+
+To take ownership, use `connection.try_into_parts()`. It yields the event loop
+and its Tokio runtime when the loop is available, or returns the connection
+when a poll is pending. Once the connection has driven the loop, use the
+returned runtime to continue driving its existing I/O and timers. To supply
+your own runtime, extract the loop before the first receive or build an
+`AsyncClient`.
+
+### Thread-local connections
+
+A timed receive can leave a custom connector future pending. If that future or
+another resource owned by the connection needs a Tokio context during
+destruction, explicitly drop the connection from synchronous code before the
+thread exits. Automatic thread-local cleanup can run after Tokio has destroyed
+its context. A destructor that calls `tokio::runtime::Handle::current()` at that
+point panics and can abort the process. Rust provides no portable destruction
+order between separate thread-local values.
+
+Use local ownership when possible so the connection is dropped as the worker
+function returns. If you store it in a thread-local slot, take it out and drop it
+in the worker's shutdown path.
+
+```rust
+use rumqttc::Connection;
+use std::cell::RefCell;
+
+thread_local! {
+    static CONNECTION: RefCell<Option<Connection>> = const { RefCell::new(None) };
+}
+
+// Run on the owning thread before it exits.
+drop(CONNECTION.take());
+```
+
+A queued MQTT disconnect is processed by the event loop and can wait behind
+connection establishment. Dropping the connection releases the pending poll
+in its runtime context without waiting for the MQTT exchange.
+
 ## Publishing
 
 Publish methods now take the payload before a `PublishOptions` value. The

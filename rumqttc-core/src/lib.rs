@@ -18,6 +18,8 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 #[cfg(feature = "proxy")]
 mod proxy;
 mod scheduler;
+#[doc(hidden)]
+pub mod sync_driver;
 #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
 mod tls;
 #[cfg(feature = "websocket")]
