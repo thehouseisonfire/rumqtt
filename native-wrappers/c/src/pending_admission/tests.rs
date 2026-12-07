@@ -37,7 +37,7 @@ fn pending_result(
     let status = unsafe {
         rumqttc_pending_admission_wait_timeout_ms(
             pending,
-            DEADLINE.as_millis() as u64,
+            u64::try_from(DEADLINE.as_millis()).expect("deadline milliseconds fit in u64"),
             &raw mut state,
             &raw mut id,
             &raw mut completion,

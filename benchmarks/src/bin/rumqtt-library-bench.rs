@@ -526,6 +526,10 @@ struct Output {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
+    #[allow(
+        deprecated,
+        reason = "Preserve the Ring TLS backend for benchmark comparisons"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
     let run_id = cli
