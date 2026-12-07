@@ -366,6 +366,8 @@ pub struct EventLoop {
     network: Option<Network>,
     /// Keep alive time
     keepalive_timeout: Option<Pin<Box<Sleep>>>,
+    /// Server override, or configured interval, for this connection.
+    effective_keep_alive: Duration,
     /// Dummy sleep used as a placeholder in select! when keepalive is disabled.
     /// Initialized once with `Duration::MAX` so that it never fires.
     no_sleep: Option<Pin<Box<Sleep>>>,
@@ -505,6 +507,7 @@ impl EventLoop {
         let ack_mode = options.ack_mode;
         let topic_alias_policy = options.topic_alias_policy();
         let client_topic_alias_max = options.topic_alias_max().unwrap_or(0);
+        let effective_keep_alive = options.keep_alive;
         let effective_session_expiry_interval = options.session_expiry_interval();
 
         let authenticator = options.authenticator();
@@ -530,6 +533,7 @@ impl EventLoop {
             queued: OutboundScheduler::default(),
             network: None,
             keepalive_timeout: None,
+            effective_keep_alive,
             no_sleep: None,
             session_client_id: None,
             session_store_key: None,
@@ -1030,6 +1034,13 @@ impl EventLoop {
         };
 
         self.apply_connack_session_expiry_interval(&connack);
+        self.effective_keep_alive = connack
+            .properties
+            .as_ref()
+            .and_then(|properties| properties.server_keep_alive)
+            .map_or(self.options.keep_alive, |seconds| {
+                Duration::from_secs(u64::from(seconds))
+            });
 
         #[cfg(feature = "tracing")]
         self.reconcile_connack_session(connack.session_present)
@@ -1064,8 +1075,8 @@ impl EventLoop {
         }
         self.network = Some(network);
 
-        if self.keepalive_timeout.is_none() && !self.options.keep_alive.is_zero() {
-            self.keepalive_timeout = Some(Box::pin(time::sleep(self.options.keep_alive)));
+        if self.keepalive_timeout.is_none() && !self.effective_keep_alive.is_zero() {
+            self.keepalive_timeout = Some(Box::pin(time::sleep(self.effective_keep_alive)));
         }
 
         if let Err(source) = self
@@ -1275,7 +1286,7 @@ impl EventLoop {
                     Ok(self.state.events.pop_front().unwrap())
                 },
                 () = self.keepalive_timeout.as_mut().unwrap_or(no_sleep),
-                    if self.keepalive_timeout.is_some() && !self.options.keep_alive.is_zero() => {
+                    if self.keepalive_timeout.is_some() && !self.effective_keep_alive.is_zero() => {
                     let (outgoing, _flush_notice) = self
                         .state
                         .handle_outgoing_packet_with_notice(Request::PingReq, None)?;
@@ -1648,14 +1659,14 @@ impl EventLoop {
     }
 
     fn reset_keepalive_timeout(&mut self) {
-        if self.options.keep_alive.is_zero() {
+        if self.effective_keep_alive.is_zero() {
             return;
         }
 
         if let Some(timeout) = &mut self.keepalive_timeout {
             timeout
                 .as_mut()
-                .reset(Instant::now() + self.options.keep_alive);
+                .reset(Instant::now() + self.effective_keep_alive);
         }
     }
 
@@ -2094,12 +2105,6 @@ async fn mqtt_connect_inner(
                 {
                     send_protocol_error_disconnect(network).await;
                     return Err(err.into());
-                }
-
-                if let Some(props) = &connack.properties
-                    && let Some(keep_alive) = props.server_keep_alive
-                {
-                    options.keep_alive = Duration::from_secs(u64::from(keep_alive));
                 }
 
                 if let Some(props) = &connack.properties {
