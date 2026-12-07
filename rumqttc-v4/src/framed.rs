@@ -20,7 +20,7 @@ pub struct Network {
     write_deadline: Option<Instant>,
 }
 
-pub(crate) type IncomingFrame = Option<Result<Packet, mqttbytes::Error>>;
+pub type IncomingFrame = Option<Result<Packet, mqttbytes::Error>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadBatchOutcome {

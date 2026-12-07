@@ -1102,11 +1102,9 @@ impl EventLoop {
             if let Some(event) = self.state.events.pop_front() {
                 return Ok(event);
             }
-            let error = self
-                .pending_connection_error
-                .take()
-                .expect("pending connection error");
-            return self.handle_network_result(Err(*error)).await;
+            if let Some(error) = self.pending_connection_error.take() {
+                return self.handle_network_result(Err(*error)).await;
+            }
         }
 
         if self.network.is_none() {
