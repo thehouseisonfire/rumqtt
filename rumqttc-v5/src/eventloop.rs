@@ -4514,8 +4514,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn finite_request_flood_eventually_allows_ready_network_read() {
-        const REQUEST_COUNT: usize = 1_024;
+    async fn sustained_request_flood_allows_ready_network_read() {
         const CHANNEL_CAPACITY: usize = 10;
 
         let mut options = MqttOptions::new("test-client", "localhost");
@@ -4537,16 +4536,6 @@ mod tests {
                 ))))
                 .unwrap();
         }
-        let producer = tokio::spawn(async move {
-            for _ in CHANNEL_CAPACITY..REQUEST_COUNT {
-                request_tx
-                    .send_async(RequestEnvelope::plain(Request::Publish(publish(
-                        QoS::AtMostOnce,
-                    ))))
-                    .await
-                    .unwrap();
-            }
-        });
         peer.write_all(&[0xD0, 0x00]).await.unwrap();
         let drain = tokio::spawn(async move {
             let mut bytes = [0; 4096];
@@ -4560,19 +4549,25 @@ mod tests {
                 .expect("request flood should make finite progress")
                 .expect("event loop should process request flood");
             match event {
-                Event::Outgoing(Outgoing::Publish(0)) => outgoing_before_read += 1,
+                Event::Outgoing(Outgoing::Publish(0)) => {
+                    outgoing_before_read += 1;
+                    assert!(
+                        outgoing_before_read <= usize::from(MAX_REQUEST_BURST),
+                        "ready network read was starved"
+                    );
+                    // Refill every consumed request so success cannot depend on exhausting
+                    // a finite producer. Both sources remain ready until the read wins.
+                    request_tx
+                        .try_send(RequestEnvelope::plain(Request::Publish(publish(
+                            QoS::AtMostOnce,
+                        ))))
+                        .unwrap();
+                }
                 Event::Incoming(Packet::PingResp) => break,
                 event => panic!("unexpected event during request flood: {event:?}"),
             }
         }
         drain.abort();
-        producer.abort();
-
-        assert!(
-            (CHANNEL_CAPACITY..=REQUEST_COUNT).contains(&outgoing_before_read),
-            "ready network read should make progress during or immediately after the finite request flood; \
-             observed {outgoing_before_read} requests"
-        );
     }
 
     #[tokio::test]
