@@ -9,6 +9,39 @@
 
 ---
 
+## [rumqttc-next 0.35.0-alpha] - 07-12-2026
+
+### Added
+
+- MQTT 3.1.1 and MQTT 5 synchronous clients now offer `Client::publish_tracked()`
+  and `Client::try_publish_tracked()`. The notice reports a local transport
+  flush for QoS 0, PUBACK for QoS 1, or PUBCOMP for QoS 2. Drive the connection
+  separately while waiting for admission or completion. (#16)
+
+### Changed
+
+- **Breaking change for synchronous clients.** Replace direct access to
+  `Connection::eventloop` with `eventloop()` and `eventloop_mut()`. Both return
+  `None` while a receive is pending. Use `try_into_parts()` to recover the event
+  loop with its Tokio runtime. See the [migration guide](MIGRATION.md#synchronous-receive).
+
+### Fixed
+
+- `Connection::try_recv()` now drives I/O and timers without waiting for an event.
+  It retains unfinished protocol work and its deadlines across calls to
+  `try_recv()`, `recv_timeout()`, `recv()`, and iteration. (#15)
+- Keep-alive probes now run periodically during publish and subscription traffic.
+  Both clients check for a buffered PINGRESP before reporting a timeout. MQTT 5
+  applies a broker's Server Keep Alive override to the current connection.
+  Under simultaneous publish and control saturation, bounded arbitration can
+  reduce control throughput and increase control latency. (#14)
+
+### Security
+
+- Refresh the release lockfile for inherited RustSec advisories and yanked dependencies.
+
+---
+
 ## [rumqttc-next 0.34.0] - 13-08-2026
 
 

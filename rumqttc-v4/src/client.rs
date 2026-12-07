@@ -2111,7 +2111,6 @@ impl Client {
     }
 }
 
-#[must_use]
 fn prepare_tracked_publish<T: Into<PublishTopic>, P: IntoPublishPayload>(
     topic: T,
     payload: P,
@@ -2130,6 +2129,7 @@ fn prepare_tracked_publish<T: Into<PublishTopic>, P: IntoPublishPayload>(
     Ok(publish)
 }
 
+#[must_use]
 fn valid_publish_topic(topic: &str) -> bool {
     !topic.is_empty() && valid_topic(topic)
 }

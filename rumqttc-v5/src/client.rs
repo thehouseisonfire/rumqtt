@@ -3443,7 +3443,6 @@ impl Client {
     }
 }
 
-#[must_use]
 fn prepare_tracked_publish<T: Into<PublishTopic>, P: IntoPublishPayload>(
     topic: T,
     payload: P,
@@ -3464,6 +3463,7 @@ fn prepare_tracked_publish<T: Into<PublishTopic>, P: IntoPublishPayload>(
     Ok(publish)
 }
 
+#[must_use]
 fn empty_topic_without_valid_alias(topic: &str, properties: Option<&PublishProperties>) -> bool {
     topic.is_empty()
         && properties
