@@ -216,7 +216,7 @@ async fn idle_connection_triggers_pings_on_time() {
 }
 
 #[tokio::test]
-async fn regular_outgoing_packets_delay_keepalive_ping() {
+async fn regular_outgoing_packets_do_not_delay_keepalive_ping() {
     let keep_alive = 2;
     let (listener, port) = reserve_listener().await;
     let mut options = MqttOptions::new("dummy", ("127.0.0.1", port));
@@ -239,30 +239,29 @@ async fn regular_outgoing_packets_delay_keepalive_ping() {
     )
     .await;
     let mut publishes = 0;
-    let mut last_publish_at = Instant::now();
+    let mut pings = 0;
+    let mut last_ping_at = Instant::now();
 
     while publishes < 4 {
-        let event = broker.tick().await;
-        match event {
-            Event::Incoming(Incoming::Publish(_)) => {
-                publishes += 1;
-                last_publish_at = Instant::now();
-            }
+        match broker.tick().await {
+            Event::Incoming(Incoming::Publish(_)) => publishes += 1,
             Event::Incoming(Incoming::PingReq) => {
-                panic!(
-                    "PINGREQ should not be sent while other Control Packets keep the connection active"
-                )
+                assert_keep_alive_interval(last_ping_at.elapsed(), keep_alive);
+                last_ping_at = Instant::now();
+                pings += 1;
+                broker.pingresp().await;
             }
-            event => panic!("unexpected event while waiting for outgoing publishes: {event:?}"),
+            event => panic!("unexpected event during active traffic: {event:?}"),
         }
     }
+    assert!(pings > 0, "active traffic suppressed periodic PINGREQs");
 
     match broker.tick().await {
         Event::Incoming(Incoming::PingReq) => {
-            assert_keep_alive_interval(last_publish_at.elapsed(), keep_alive);
+            assert_keep_alive_interval(last_ping_at.elapsed(), keep_alive);
             broker.pingresp().await;
         }
-        event => panic!("expected idle PINGREQ after outgoing publishes stopped, got {event:?}"),
+        event => panic!("expected periodic PINGREQ after traffic stopped, got {event:?}"),
     }
 
     eventloop_task.abort();
@@ -321,7 +320,7 @@ async fn some_incoming_and_no_outgoing_should_trigger_pings_on_time() {
 }
 
 #[tokio::test]
-async fn automatic_protocol_responses_delay_keepalive_ping() {
+async fn automatic_protocol_responses_do_not_delay_keepalive_ping() {
     let keep_alive = 3;
     let (listener, port) = reserve_listener().await;
     let mut options = MqttOptions::new("dummy", ("127.0.0.1", port));
@@ -343,31 +342,30 @@ async fn automatic_protocol_responses_delay_keepalive_ping() {
     broker.spawn_publishes(5, QoS::AtLeastOnce, 1);
 
     let mut pubacks = 0;
-    let mut last_puback_at = Instant::now();
+    let mut pings = 0;
+    let mut last_ping_at = Instant::now();
 
     while pubacks < 5 {
-        let event = broker.tick().await;
-        match event {
-            Event::Incoming(Incoming::PubAck(_)) => {
-                pubacks += 1;
-                last_puback_at = Instant::now();
-            }
+        match broker.tick().await {
+            Event::Incoming(Incoming::PubAck(_)) => pubacks += 1,
             Event::Outgoing(_) => {}
             Event::Incoming(Incoming::PingReq) => {
-                panic!(
-                    "PINGREQ should not be sent while automatic PUBACK responses keep the connection active"
-                )
+                assert_keep_alive_interval(last_ping_at.elapsed(), keep_alive);
+                last_ping_at = Instant::now();
+                pings += 1;
+                broker.pingresp().await;
             }
-            event => panic!("unexpected event while waiting for PUBACKs: {event:?}"),
+            event => panic!("unexpected event during active traffic: {event:?}"),
         }
     }
+    assert!(pings > 0, "active traffic suppressed periodic PINGREQs");
 
     match broker.tick().await {
         Event::Incoming(Incoming::PingReq) => {
-            assert_keep_alive_interval(last_puback_at.elapsed(), keep_alive);
+            assert_keep_alive_interval(last_ping_at.elapsed(), keep_alive);
             broker.pingresp().await;
         }
-        event => panic!("expected idle PINGREQ after automatic responses stopped, got {event:?}"),
+        event => panic!("expected periodic PINGREQ after traffic stopped, got {event:?}"),
     }
 
     eventloop_task.abort();

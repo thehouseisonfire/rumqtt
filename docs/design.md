@@ -135,19 +135,33 @@ a retransmission.
 ## Keepalive
 
 MQTT Keep Alive limits the interval between MQTT Control Packets transmitted by
-the client. The event loop starts a timer after connection and resets it after
-an actual request flush or an automatic protocol response is written. When the
-timer expires, it sends PINGREQ. If another keepalive attempt occurs while the
-previous PINGRESP is still outstanding, the connection is considered
-unhealthy.
+the client. The event loop sends periodic PINGREQs regardless of other traffic,
+starting one keep-alive interval after connection. Each successfully flushed
+PINGREQ starts the next interval. Neither incoming packets, outgoing publishes,
+nor automatic acknowledgments postpone that deadline. This provides liveness
+detection for QoS 0 publishers: a successful local flush does not confirm that
+the broker received the message.
 
-Incoming traffic that produces no client response does not reset the client's
-transmission deadline. Accepting a request into a channel also does not count as
-sending a Control Packet.
+Control requests such as SUBSCRIBE and UNSUBSCRIBE take precedence over normal
+requests within a shared, bounded request burst. Incoming packets and keep-alive
+timers get a turn between bursts, even when the control channel stays ready.
+Immediate disconnect retains priority over that arbitration.
 
-> **MQTT warning:** incoming publications alone do not satisfy the client's
-> keepalive obligation. Resetting the deadline on every read can violate MQTT
-> even while the connection appears busy.
+When applications saturate both publish and control traffic, bounded arbitration
+can increase publish throughput while reducing control throughput and increasing
+control latency. Applications with control latency requirements should evaluate
+their offered traffic mix and runtime configuration.
+
+If PINGRESP is still outstanding at the next interval, the event loop checks
+ready incoming packets before reporting `StateError::AwaitPingResp`. A scan
+spanning multiple polls shares a bounded `NetworkOptions::connection_timeout`
+budget; unrelated traffic cannot renew it. Buffered responses and committed
+events retain the normal race-safe delivery behavior.
+
+Set keep-alive to zero to disable automatic pings. MQTT 5 uses Server Keep Alive
+from CONNACK when present, including zero; each reconnect otherwise uses the
+configured interval. These timers and connection recovery require continuous
+event-loop polling.
 
 ## Reconnection and Sessions
 

@@ -549,7 +549,7 @@ pub struct MqttOptions {
     /// broker target that you want to connect to
     broker: Broker,
     transport: Transport,
-    /// keep alive time to send pingreq to broker when the connection is idle
+    /// Interval between automatic PINGREQs, regardless of other traffic.
     keep_alive: Duration,
     /// clean (or) persistent session
     clean_session: bool,
@@ -830,8 +830,12 @@ impl MqttOptions {
         self.transport.clone()
     }
 
-    /// Set number of seconds after which client should ping the broker
-    /// if there is no other data exchange
+    /// Set the interval in seconds between automatic PINGREQs, regardless of traffic.
+    ///
+    /// If a PINGRESP is still missing at the next interval, polling reports a
+    /// connection error after checking for a buffered response. Outgoing traffic
+    /// does not extend this wait. The event loop must be continuously polled.
+    /// Set to `0` to disable automatic keep-alive pings.
     pub fn set_keep_alive(&mut self, seconds: u16) -> &mut Self {
         self.keep_alive = Duration::from_secs(u64::from(seconds));
         self
@@ -1374,7 +1378,9 @@ impl MqttOptionsBuilder {
         self
     }
 
-    /// Set number of seconds after which client should ping the broker if there is no other data exchange.
+    /// Set the interval in seconds between automatic PINGREQs, regardless of traffic.
+    ///
+    /// See [`MqttOptions::set_keep_alive`] for response timeout and disabling behavior.
     #[must_use]
     pub fn keep_alive(mut self, seconds: u16) -> Self {
         self.options.set_keep_alive(seconds);

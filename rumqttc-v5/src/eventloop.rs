@@ -1,4 +1,4 @@
-use super::framed::{Network, ReadBatch, ReadBatchError, ReadBatchOutcome};
+use super::framed::{IncomingFrame, Network, ReadBatch, ReadBatchError, ReadBatchOutcome};
 use super::mqttbytes::v5::{
     ConnAck, Connect, ConnectProperties, Disconnect, DisconnectReasonCode, Packet, Publish,
     Subscribe, Unsubscribe,
@@ -13,14 +13,17 @@ use crate::session::{PersistedSession, SessionRestoreError, SessionStore, Sessio
 use crate::{AuthEvent, NoticeFailureReason, PublishNoticeError, SubscribeNoticeError};
 
 use flume::{Receiver, Sender, TryRecvError, bounded, unbounded};
+use futures_util::FutureExt;
 use rumqttc_core::{OutboundScheduler, RequestClass, RequestReadiness, ScheduledRequest};
 use tokio::select;
 use tokio::time::{self, Instant, Sleep, error::Elapsed};
 
 use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use super::mqttbytes::v5::ConnectReturnCode;
@@ -46,6 +49,48 @@ use crate::websockets::split_url_with_default_port;
 
 #[cfg(feature = "proxy")]
 use crate::proxy::ProxyError;
+
+enum PollReady {
+    Closed,
+    Immediate(RequestEnvelope),
+    Control(RequestEnvelope),
+    Request(Result<RequestEnvelope, ConnectionError>),
+    Network(IncomingFrame),
+    KeepAlive,
+}
+
+// Bound normal and control request bursts without probing an idle socket for every request.
+const MAX_REQUEST_BURST: u8 = 8;
+
+#[derive(Clone, Copy)]
+enum PollSource {
+    Request(u8),
+    Network,
+    KeepAlive,
+}
+
+impl Default for PollSource {
+    fn default() -> Self {
+        Self::Request(MAX_REQUEST_BURST)
+    }
+}
+
+impl PollSource {
+    const fn after_ready(self) -> Self {
+        match self {
+            Self::Request(remaining) if remaining > 1 => Self::Request(remaining - 1),
+            _ => self.next(),
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::Request(_) => Self::Network,
+            Self::Network => Self::KeepAlive,
+            Self::KeepAlive => Self::Request(MAX_REQUEST_BURST),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct RequestEnvelope {
@@ -341,6 +386,34 @@ pub struct RuntimeConfigDiagnostics {
     pub max_request_batch: usize,
 }
 
+/// Keep a response deadline attached only while its batch future is alive.
+struct ResponseWriteDeadlineGuard<'a> {
+    eventloop: &'a mut EventLoop,
+    previous_deadline: Option<Instant>,
+}
+
+impl<'a> ResponseWriteDeadlineGuard<'a> {
+    const fn new(eventloop: &'a mut EventLoop, deadline: Instant) -> Self {
+        let previous_deadline = eventloop
+            .network
+            .as_mut()
+            .expect("connected network")
+            .replace_write_deadline(Some(deadline));
+        Self {
+            eventloop,
+            previous_deadline,
+        }
+    }
+}
+
+impl Drop for ResponseWriteDeadlineGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(network) = &mut self.eventloop.network {
+            _ = network.replace_write_deadline(self.previous_deadline);
+        }
+    }
+}
+
 /// Eventloop with all the state of a connection
 pub struct EventLoop {
     /// Options of the current mqtt connection
@@ -368,9 +441,12 @@ pub struct EventLoop {
     keepalive_timeout: Option<Pin<Box<Sleep>>>,
     /// Server override, or configured interval, for this connection.
     effective_keep_alive: Duration,
-    /// Dummy sleep used as a placeholder in select! when keepalive is disabled.
-    /// Initialized once with `Duration::MAX` so that it never fires.
-    no_sleep: Option<Pin<Box<Sleep>>>,
+    /// Arbitration resumes at this source between selected operations.
+    next_poll_source: PollSource,
+    /// Absolute budget for checking buffered PINGRESPs after keep-alive expiry.
+    keepalive_scan_deadline: Option<Instant>,
+    /// Surface a read error after delivering events already committed by that read.
+    pending_connection_error: Option<Box<ConnectionError>>,
     /// `ClientId` associated with the currently retained local session state.
     session_client_id: Option<String>,
     /// Store key associated with the currently retained local session state.
@@ -534,7 +610,9 @@ impl EventLoop {
             network: None,
             keepalive_timeout: None,
             effective_keep_alive,
-            no_sleep: None,
+            next_poll_source: PollSource::default(),
+            keepalive_scan_deadline: None,
+            pending_connection_error: None,
             session_client_id: None,
             session_store_key: None,
             effective_session_expiry_interval,
@@ -560,6 +638,8 @@ impl EventLoop {
         self.telemetry.finish_established_connection();
         self.network = None;
         self.keepalive_timeout = None;
+        self.keepalive_scan_deadline = None;
+        self.next_poll_source = PollSource::default();
         self.pending_disconnect = None;
         let mut replay_topic_aliases = self.state.replay_topic_aliases();
 
@@ -969,7 +1049,7 @@ impl EventLoop {
             return Err(err);
         }
 
-        let flush_result = self.network.as_mut().unwrap().flush().await;
+        let flush_result = self.network.as_mut().unwrap().flush_response().await;
         for notice in notices {
             notice.complete();
         }
@@ -1164,6 +1244,17 @@ impl EventLoop {
             return Err(ConnectionError::RequestsDone);
         }
 
+        if self.pending_connection_error.is_some() {
+            if let Some(event) = self.state.events.pop_front() {
+                return Ok(event);
+            }
+            let error = self
+                .pending_connection_error
+                .take()
+                .expect("pending connection error");
+            return self.handle_network_result(Err(*error)).await;
+        }
+
         if self.network.is_none() {
             if let Ok(envelope) = self.immediate_disconnect_rx.try_recv() {
                 self.disconnect_complete = true;
@@ -1215,6 +1306,8 @@ impl EventLoop {
                 return Err(ConnectionError::RequestsDone);
             }
 
+            self.check_keepalive_scan_timeout()?;
+
             if self.pending_disconnect.is_none() && self.handle_ready_requests().await? {
                 if let Some(event) = self.state.events.pop_front() {
                     return Ok(event);
@@ -1233,72 +1326,276 @@ impl EventLoop {
                 continue;
             }
 
-            let read_batch_size = self.effective_read_batch_size();
-            let normal_request_admission_allowed =
-                self.normal_request_admission_allowed() || !self.pending.is_empty();
-            let no_sleep = self
-                .no_sleep
-                .get_or_insert_with(|| Box::pin(time::sleep(Duration::MAX)));
-
-            return select! {
-                biased;
-                o = self.immediate_disconnect_rx.recv_async(), if !self.immediate_disconnect_rx.is_disconnected() => match o {
-                    Ok(envelope) => self.handle_immediate_disconnect(envelope).await,
-                    Err(_) => continue,
-                },
-                o = self.control_requests_rx.recv_async(),
-                    if self.pending_disconnect.is_none()
-                        && (!self.control_requests_rx.is_empty()
-                            || !self.control_requests_rx.is_disconnected()) => match o {
-                    Ok(envelope) => {
-                        self.try_admit_existing_normal_requests().await;
-                        self.queued.push_back(envelope);
-                        continue;
-                    }
-                    Err(_) => continue,
-                },
-                o = Self::next_request(
-                    &mut self.pending,
-                    &self.requests_rx,
-                    self.options.pending_throttle
-                ), if self.pending_disconnect.is_none()
-                    && normal_request_admission_allowed
-                    && (!self.pending.is_empty()
-                        || !self.requests_rx.is_empty()
-                        || !self.requests_rx.is_disconnected()) => match o {
-                    Ok(envelope) => {
-                        self.admit_normal_request_batch(envelope).await;
-                        continue;
-                    }
-                    Err(_) => continue,
-                },
-                o = self.network.as_mut().unwrap().readb(&mut self.state, read_batch_size) => {
-                    let batch = match o {
-                        Ok(batch) => batch,
-                        Err(err) => {
-                            return Err(self.complete_failed_read_batch(err).await);
-                        }
-                    };
-                    let outcome = self.complete_read_batch(batch).await?;
-                    if matches!(outcome, ReadBatchOutcome::ResponseWritten) {
-                        self.reset_keepalive_timeout();
-                    }
-                    Ok(self.state.events.pop_front().unwrap())
-                },
-                () = self.keepalive_timeout.as_mut().unwrap_or(no_sleep),
-                    if self.keepalive_timeout.is_some() && !self.effective_keep_alive.is_zero() => {
-                    let (outgoing, _flush_notice) = self
-                        .state
-                        .handle_outgoing_packet_with_notice(Request::PingReq, None)?;
-                    if let Some(outgoing) = outgoing {
-                        self.network.as_mut().unwrap().write(outgoing).await?;
-                    }
-                    self.flush_network().await?;
-                    self.reset_keepalive_timeout();
-                    Ok(self.state.events.pop_front().unwrap())
+            match self.next_ready().await {
+                PollReady::Immediate(envelope) => {
+                    return self.handle_immediate_disconnect(envelope).await;
                 }
-            };
+                PollReady::Control(envelope) => {
+                    self.try_admit_existing_normal_requests().await;
+                    self.queued.push_back(envelope);
+                }
+                PollReady::Request(Ok(envelope)) => self.admit_normal_request_batch(envelope).await,
+                PollReady::Closed | PollReady::Request(Err(_)) => {}
+                PollReady::Network(first) => return self.handle_network_read(first).await,
+                PollReady::KeepAlive => return self.handle_keepalive_ping().await,
+            }
         }
+    }
+
+    /// Prioritize immediate disconnect, then prefer control over normal requests
+    /// within a shared burst budget so incoming packets and keepalive get a turn.
+    /// Only frame acquisition participates in arbitration; protocol transitions
+    /// and response writes finish after the winning read.
+    async fn next_ready(&mut self) -> PollReady {
+        let requests_enabled = (self.normal_request_admission_allowed()
+            || !self.pending.is_empty())
+            && (!self.pending.is_empty()
+                || !self.requests_rx.is_empty()
+                || !self.requests_rx.is_disconnected());
+        // A buffered request needs no receive/read/timer futures. Preserve
+        // control priority and the same burst budget before taking this path.
+        if requests_enabled
+            && self.pending.is_empty()
+            && matches!(self.next_poll_source, PollSource::Request(_))
+        {
+            if let Ok(envelope) = self.immediate_disconnect_rx.try_recv() {
+                return PollReady::Immediate(envelope);
+            }
+            if let Ok(envelope) = self.control_requests_rx.try_recv() {
+                self.next_poll_source = self.next_poll_source.after_ready();
+                return PollReady::Control(envelope);
+            }
+            if let Ok(envelope) = self.requests_rx.try_recv() {
+                self.next_poll_source = self.next_poll_source.after_ready();
+                return PollReady::Request(Ok(envelope));
+            }
+        }
+        let immediate_enabled = !self.immediate_disconnect_rx.is_disconnected();
+        let control_enabled =
+            !self.control_requests_rx.is_empty() || !self.control_requests_rx.is_disconnected();
+        let keepalive_enabled =
+            self.keepalive_timeout.is_some() && !self.effective_keep_alive.is_zero();
+        let keepalive = &mut self.keepalive_timeout;
+        let mut immediate = std::pin::pin!(self.immediate_disconnect_rx.recv_async());
+        let mut control = std::pin::pin!(self.control_requests_rx.recv_async());
+        let mut request = std::pin::pin!(Self::next_request(
+            &mut self.pending,
+            &self.requests_rx,
+            self.options.pending_throttle,
+        ));
+        let mut network = std::pin::pin!(
+            self.network
+                .as_mut()
+                .expect("connected network")
+                .read_frame()
+        );
+        let next_source = &mut self.next_poll_source;
+        poll_fn(|cx| {
+            if immediate_enabled && let Poll::Ready(result) = immediate.as_mut().poll(cx) {
+                return Poll::Ready(result.map_or(PollReady::Closed, PollReady::Immediate));
+            }
+            let mut source = *next_source;
+            for _ in 0..3 {
+                let ready = match source {
+                    PollSource::Request(_) => {
+                        if control_enabled && let Poll::Ready(result) = control.as_mut().poll(cx) {
+                            Poll::Ready(result.map_or(PollReady::Closed, PollReady::Control))
+                        } else if requests_enabled {
+                            request.as_mut().poll(cx).map(PollReady::Request)
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                    PollSource::Network => network.as_mut().poll(cx).map(PollReady::Network),
+                    PollSource::KeepAlive if keepalive_enabled => keepalive
+                        .as_mut()
+                        .expect("enabled keepalive")
+                        .as_mut()
+                        .poll(cx)
+                        .map(|()| PollReady::KeepAlive),
+                    PollSource::KeepAlive => Poll::Pending,
+                };
+                if ready.is_ready() {
+                    *next_source = source.after_ready();
+                    return ready;
+                }
+                source = source.next();
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    fn response_write_deadline(&self) -> Instant {
+        Instant::now()
+            .checked_add(Duration::from_secs(
+                self.options.network_options.connection_timeout(),
+            ))
+            // Match Tokio's far-future clamp only when the configured duration overflows.
+            .unwrap_or_else(|| time::sleep(Duration::MAX).deadline())
+    }
+
+    fn close_timed_out_transport(&mut self) {
+        self.network = None;
+        self.keepalive_timeout = None;
+        self.keepalive_scan_deadline = None;
+    }
+
+    fn defer_connection_error(&mut self, error: ConnectionError) -> Result<Event, ConnectionError> {
+        if matches!(&error, ConnectionError::MqttState(StateError::Io(source)) if source.kind() == io::ErrorKind::TimedOut)
+            || matches!(&error, ConnectionError::DisconnectTimeout)
+        {
+            self.close_timed_out_transport();
+        }
+        if let Some(event) = self.state.events.pop_front() {
+            self.pending_connection_error = Some(Box::new(error));
+            Ok(event)
+        } else {
+            Err(error)
+        }
+    }
+
+    async fn read_network_batch(
+        &mut self,
+        first: IncomingFrame,
+        read_batch_size: usize,
+        deadline: Instant,
+    ) -> Result<(), ConnectionError> {
+        let deadline = self
+            .keepalive_scan_deadline
+            .map_or(deadline, |scan_deadline| scan_deadline.min(deadline));
+        let guard = ResponseWriteDeadlineGuard::new(self, deadline);
+        let eventloop = &mut *guard.eventloop;
+        let network = eventloop.network.as_mut().expect("connected network");
+        // Only the low-level I/O awaits expire. The batch itself remains alive,
+        // retaining protocol state and collected notices through error completion.
+        let batch = network
+            .readb_from(first, &mut eventloop.state, read_batch_size)
+            .await;
+        if matches!(&batch, Err(error) if matches!(&error.source, StateError::Io(source) if source.kind() == io::ErrorKind::TimedOut))
+        {
+            eventloop.close_timed_out_transport();
+        }
+        let result = eventloop.complete_network_read(batch).await;
+        if matches!(&result, Err(ConnectionError::MqttState(StateError::Io(source))) if source.kind() == io::ErrorKind::TimedOut)
+        {
+            eventloop.close_timed_out_transport();
+        }
+        result
+    }
+
+    async fn handle_network_read(
+        &mut self,
+        first: IncomingFrame,
+    ) -> Result<Event, ConnectionError> {
+        let read_batch_size = self.effective_read_batch_size();
+        let deadline = self.response_write_deadline();
+        match self
+            .read_network_batch(first, read_batch_size, deadline)
+            .await
+        {
+            Ok(()) => Ok(self
+                .state
+                .events
+                .pop_front()
+                .expect("successful network read must queue an event")),
+            Err(error) => self.defer_connection_error(error),
+        }
+    }
+
+    async fn complete_network_read(
+        &mut self,
+        batch: Result<ReadBatch, ReadBatchError>,
+    ) -> Result<(), ConnectionError> {
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(err) => return Err(self.complete_failed_read_batch(err).await),
+        };
+        self.complete_read_batch(batch).await?;
+        Ok(())
+    }
+
+    async fn handle_keepalive_ping(&mut self) -> Result<Event, ConnectionError> {
+        let awaiting_pingresp = self.state.await_pingresp();
+        match self.handle_keepalive_ping_inner().await {
+            Err(error) if awaiting_pingresp => self.defer_connection_error(error),
+            result => result,
+        }
+    }
+
+    fn check_keepalive_scan_timeout(&mut self) -> Result<(), ConnectionError> {
+        let Some(deadline) = self.keepalive_scan_deadline else {
+            return Ok(());
+        };
+        if !self.state.await_pingresp() || self.effective_keep_alive.is_zero() {
+            self.keepalive_scan_deadline = None;
+        } else if Instant::now() >= deadline {
+            return Err(StateError::AwaitPingResp.into());
+        }
+        Ok(())
+    }
+
+    async fn scan_keepalive_response(&mut self) -> Result<Option<Event>, ConnectionError> {
+        // Keep one absolute response budget across polls. The packet cap only
+        // bounds each turn's work and queued events; it cannot prove absence.
+        const MAX_READY_PACKETS: usize = 128;
+        let deadline = self
+            .keepalive_scan_deadline
+            .unwrap_or_else(|| self.response_write_deadline());
+        self.keepalive_scan_deadline = Some(deadline);
+        for _ in 0..MAX_READY_PACKETS {
+            // A readiness probe must not mistake a cooperative yield for
+            // an unreadable socket. Processing and writes still cooperate.
+            let Some(first) = tokio::task::unconstrained(
+                self.network
+                    .as_mut()
+                    .expect("connected event loop must have an active network")
+                    .read_frame(),
+            )
+            .now_or_never() else {
+                return Ok(None);
+            };
+            self.read_network_batch(first, 1, deadline).await?;
+            if !self.state.await_pingresp() {
+                self.keepalive_scan_deadline = None;
+                break;
+            }
+        }
+        // Deliver committed events before resuming an unfinished scan. The
+        // expired keepalive timer stays eligible for fair arbitration.
+        Ok(Some(
+            self.state
+                .events
+                .pop_front()
+                .expect("successful network read must queue an event"),
+        ))
+    }
+
+    async fn handle_keepalive_ping_inner(&mut self) -> Result<Event, ConnectionError> {
+        self.check_keepalive_scan_timeout()?;
+        // Fair arbitration can select an expired timer before a readable PINGRESP.
+        if self.state.await_pingresp()
+            && let Some(event) = self.scan_keepalive_response().await?
+        {
+            return Ok(event);
+        }
+        let (outgoing, _flush_notice) = self
+            .state
+            .handle_outgoing_packet_with_notice(Request::PingReq, None)?;
+        if let Some(outgoing) = outgoing {
+            self.network
+                .as_mut()
+                .expect("connected event loop must have an active network")
+                .write(outgoing)
+                .await?;
+        }
+        self.flush_network().await?;
+        self.reset_keepalive_timeout();
+        Ok(self
+            .state
+            .events
+            .pop_front()
+            .expect("successful ping transition must queue an event"))
     }
 
     async fn handle_immediate_disconnect(
@@ -1539,7 +1836,6 @@ impl EventLoop {
                 for notice in qos0_notices {
                     notice.success(PublishResult::Qos0Flushed);
                 }
-                self.reset_keepalive_timeout();
                 Ok(())
             }
             Err(err) => {
@@ -1583,26 +1879,31 @@ impl EventLoop {
         let read = self
             .network
             .as_mut()
-            .unwrap()
-            .readb(&mut self.state, read_batch_size);
+            .expect("disconnect drain requires an active network")
+            .read_frame();
 
-        let batch = if let Some(deadline) = self
+        let deadline = self
             .pending_disconnect
             .as_ref()
-            .and_then(|pending| pending.deadline)
-        {
+            .and_then(|pending| pending.deadline);
+        let read_deadline = match (deadline, self.keepalive_scan_deadline) {
+            (Some(deadline), Some(scan_deadline)) => Some(deadline.min(scan_deadline)),
+            (deadline, scan_deadline) => deadline.or(scan_deadline),
+        };
+        let first = if let Some(read_deadline) = read_deadline {
             select! {
                 o = self.immediate_disconnect_rx.recv_async(), if !self.immediate_disconnect_rx.is_disconnected() => match o {
                     Ok(envelope) => return self.handle_immediate_disconnect(envelope).await.map(Some),
                     Err(_) => return Ok(None),
                 },
-                result = read => match result {
-                    Ok(batch) => batch,
-                    Err(err) => {
-                        return Err(self.complete_failed_read_batch(err).await);
-                    }
+                frame = read => frame,
+                () = time::sleep_until(read_deadline) => {
+                    return Err(if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        ConnectionError::DisconnectTimeout
+                    } else {
+                        StateError::AwaitPingResp.into()
+                    });
                 },
-                () = time::sleep_until(deadline) => return Err(ConnectionError::DisconnectTimeout),
             }
         } else {
             select! {
@@ -1610,20 +1911,29 @@ impl EventLoop {
                     Ok(envelope) => return self.handle_immediate_disconnect(envelope).await.map(Some),
                     Err(_) => return Ok(None),
                 },
-                result = read => match result {
-                    Ok(batch) => batch,
-                    Err(err) => {
-                        return Err(self.complete_failed_read_batch(err).await);
-                    }
-                },
+                frame = read => frame,
             }
         };
 
-        let outcome = self.complete_read_batch(batch).await?;
-        if matches!(outcome, ReadBatchOutcome::ResponseWritten) {
-            self.reset_keepalive_timeout();
+        let write_deadline = self.response_write_deadline();
+        let write_deadline =
+            deadline.map_or(write_deadline, |deadline| deadline.min(write_deadline));
+        match self
+            .read_network_batch(first, read_batch_size, write_deadline)
+            .await
+        {
+            Ok(()) => Ok(None),
+            Err(error) => {
+                let error = if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    && matches!(&error, ConnectionError::MqttState(StateError::Io(source)) if source.kind() == io::ErrorKind::TimedOut)
+                {
+                    ConnectionError::DisconnectTimeout
+                } else {
+                    error
+                };
+                self.defer_connection_error(error).map(Some)
+            }
         }
-        Ok(None)
     }
 
     async fn send_pending_disconnect(&mut self) -> Result<Event, ConnectionError> {
@@ -1658,10 +1968,14 @@ impl EventLoop {
         Ok(self.state.events.pop_front().unwrap())
     }
 
+    // Only a successfully flushed PINGREQ advances this deadline. Application
+    // traffic must not suppress probes or extend the wait for a PINGRESP.
     fn reset_keepalive_timeout(&mut self) {
         if self.effective_keep_alive.is_zero() {
+            self.keepalive_scan_deadline = None;
             return;
         }
+        self.keepalive_scan_deadline = None;
 
         if let Some(timeout) = &mut self.keepalive_timeout {
             timeout
@@ -7034,3 +7348,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "eventloop_response_tests.rs"]
+mod response_tests;

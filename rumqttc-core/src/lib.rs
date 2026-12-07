@@ -229,7 +229,12 @@ impl NetworkOptions {
         self.tcp_recv_buffer_size = Some(size);
     }
 
-    /// set connection timeout in secs
+    /// Set the connection timeout in whole seconds.
+    ///
+    /// Both clients use this budget for protocol response writes and for checking
+    /// buffered PINGRESPs after keep-alive expiry. MQTT 3.1.1 also uses it for
+    /// connection establishment and outbound request flushing. MQTT 5 uses
+    /// `MqttOptions::set_connect_timeout` for connection establishment.
     pub const fn set_connection_timeout(&mut self, timeout: u64) -> &mut Self {
         self.conn_timeout = timeout;
         self
