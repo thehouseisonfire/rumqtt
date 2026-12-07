@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import gc
 import os
 import sys
 import time
 import weakref
+from ctypes import wintypes
 
 import psutil
 from rumqttc import MqttClient, MqttClientOptions, ProtocolVersion
@@ -28,6 +30,43 @@ def native_thread_count() -> int:
     return psutil.Process().num_threads()
 
 
+def windows_driver_count() -> int:
+    """Count dedicated MQTT drivers separately from Windows process helper threads."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows thread descriptions require Windows")
+    # The ctypes stubs only expose these functions when type checking on Windows.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # pyrefly: ignore [missing-attribute]
+    kernel.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenThread.restype = wintypes.HANDLE
+    kernel.GetThreadDescription.argtypes = (wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p))
+    kernel.GetThreadDescription.restype = ctypes.c_long  # HRESULT
+    kernel.LocalFree.argtypes = (ctypes.c_void_p,)
+    kernel.LocalFree.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    count = 0
+    for thread in psutil.Process().threads():
+        handle = kernel.OpenThread(0x0800, False, thread.id)  # THREAD_QUERY_LIMITED_INFORMATION
+        if not handle:
+            error = ctypes.get_last_error()  # pyrefly: ignore [missing-attribute]
+            if error == 87:  # ERROR_INVALID_PARAMETER: the thread exited after enumeration.
+                continue
+            raise ctypes.WinError(error)  # pyrefly: ignore [missing-attribute]
+        description = ctypes.c_void_p()
+        try:
+            result = kernel.GetThreadDescription(handle, ctypes.byref(description))
+            if result < 0:
+                raise OSError(f"GetThreadDescription failed with HRESULT {result:#x}")
+            if ctypes.wstring_at(description).startswith("rumqtt-wrapper-"):
+                count += 1
+        finally:
+            if description:
+                kernel.LocalFree(description)
+            kernel.CloseHandle(handle)
+    return count
+
+
 async def gc_cycle() -> None:
     mqtt = client("python-gc-cycle")
     await mqtt.connect()
@@ -44,6 +83,7 @@ async def gc_cycle() -> None:
 
 
 async def repetition() -> None:
+    windows = sys.platform == "win32"
     # Exercise every shutdown path before measuring. Tokio's blocking pool and platform network
     # support may create a persistent helper thread the first time a particular path is used.
     # The measured loop mixes graceful close and immediate close, so both must be warmed up;
@@ -52,6 +92,8 @@ async def repetition() -> None:
     for lifecycle in ("close", "close_now", "abandon"):
         warmup = client(f"python-repetition-warmup-{lifecycle}")
         await warmup.connect()
+        if windows and lifecycle == "close":
+            assert windows_driver_count() > 0, "connected client has no named MQTT driver"
         if lifecycle == "close":
             await warmup.close()
         elif lifecycle == "close_now":
@@ -74,7 +116,9 @@ async def repetition() -> None:
         gc.collect()
         await asyncio.sleep(0.025)
     await asyncio.sleep(0.1)
-    baseline = native_thread_count()
+    # Windows can retain unrelated process threads after a burst of socket activity.
+    thread_count = windows_driver_count if windows else native_thread_count
+    baseline = 0 if windows else thread_count()
     for lifecycle in ("close", "abandon"):
         references: list[weakref.ReferenceType[MqttClient]] = []
         for index in range(30):
@@ -94,11 +138,12 @@ async def repetition() -> None:
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             gc.collect()
-            if all(reference() is None for reference in references) and native_thread_count() <= baseline:
+            if all(reference() is None for reference in references) and thread_count() <= baseline:
                 break
             await asyncio.sleep(0.025)
         assert all(reference() is None for reference in references), lifecycle
-        assert native_thread_count() <= baseline, lifecycle
+        remaining = thread_count()
+        assert remaining <= baseline, f"{lifecycle}: {remaining} threads remaining, baseline {baseline}"
 
 
 async def module_teardown() -> None:

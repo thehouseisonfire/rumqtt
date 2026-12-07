@@ -216,7 +216,11 @@ fn options(
 #[cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
 fn install_rustls_provider() {
     #[cfg(feature = "use-rustls-ring")]
-    drop(tokio_rustls::rustls::crypto::ring::default_provider().install_default());
+    #[allow(
+        deprecated,
+        reason = "Exercise the explicitly selected Ring TLS backend"
+    )]
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
 
     #[cfg(all(not(feature = "use-rustls-ring"), feature = "use-rustls-aws-lc"))]
     drop(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default());

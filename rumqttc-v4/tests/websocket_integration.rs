@@ -76,7 +76,11 @@ const FIRST_CONNECTION_MESSAGES: usize = 20;
 fn install_test_rustls_provider() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        drop(tokio_rustls::rustls::crypto::ring::default_provider().install_default());
+        #[allow(
+            deprecated,
+            reason = "Exercise the explicitly selected Ring TLS backend"
+        )]
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     });
 }
 
