@@ -175,6 +175,17 @@ rejection, so applications can inspect reason codes and properties. Use
 
 See `examples/tracked_notices_v5.rs` for a runnable async example.
 
+On the synchronous `Client`, `publish_tracked()` waits for queue capacity. `try_publish_tracked()` returns backpressure
+immediately. Both return a `PublishNotice` on admission or a `ClientError` if
+admission fails. Dropping the notice
+leaves the publish active. Drive `Connection::iter()` on another thread while
+waiting for admission or completion. Successful completion means local transport
+flush for `QoS` 0, `PUBACK` for `QoS` 1, and `PUBCOMP` for `QoS` 2 under the tracked
+recovery rules. Both wait methods return `PublishNoticeError` if the operation
+fails before a protocol result. Use `notice.wait()` to inspect the broker's ACK
+details or `notice.wait_completion()` to turn broker rejections into errors.
+See [the synchronous example](examples/sync_tracked_publish_v5.rs).
+
 Resubscribing after reconnect
 ------------------------------
 

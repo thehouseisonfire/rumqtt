@@ -823,6 +823,22 @@ impl AsyncClient {
         Ok(notice)
     }
 
+    fn send_tracked_publish(&self, publish: Publish) -> Result<PublishNotice, ClientError> {
+        let RequestSender::WithNotice {
+            requests: request_tx,
+            ..
+        } = &self.request_tx
+        else {
+            return Err(ClientError::TrackingUnavailable);
+        };
+
+        let (notice_tx, notice) = PublishNoticeTx::new();
+        request_tx
+            .send(RequestEnvelope::tracked_publish(publish, notice_tx))
+            .map_err(map_send_envelope_error)?;
+        Ok(notice)
+    }
+
     fn try_send_tracked_publish(&self, publish: Publish) -> Result<PublishNotice, ClientError> {
         let RequestSender::WithNotice {
             requests: request_tx,
@@ -1003,18 +1019,7 @@ impl AsyncClient {
         T: Into<PublishTopic>,
         P: IntoPublishPayload,
     {
-        let (qos, retain, properties) = options.into_parts();
-        let (topic, needs_validation) = topic.into().into_string_and_validation();
-        let invalid_topic = (needs_validation && !valid_topic(&topic))
-            || empty_topic_without_valid_alias(&topic, properties.as_ref());
-        let mut publish = Publish::new(topic, qos, payload.into_publish_payload(), properties);
-        publish.retain = retain;
-        let request = Request::Publish(publish.clone());
-
-        if invalid_topic {
-            return Err(ClientError::InvalidRequest(Box::new(request)));
-        }
-
+        let publish = prepare_tracked_publish(topic, payload, options)?;
         self.send_tracked_publish_async(publish).await
     }
 
@@ -1096,18 +1101,7 @@ impl AsyncClient {
         T: Into<PublishTopic>,
         P: IntoPublishPayload,
     {
-        let (qos, retain, properties) = options.into_parts();
-        let (topic, needs_validation) = topic.into().into_string_and_validation();
-        let invalid_topic = (needs_validation && !valid_topic(&topic))
-            || empty_topic_without_valid_alias(&topic, properties.as_ref());
-        let mut publish = Publish::new(topic, qos, payload.into_publish_payload(), properties);
-        publish.retain = retain;
-        let request = Request::Publish(publish.clone());
-
-        if invalid_topic {
-            return Err(ClientError::InvalidRequest(Box::new(request)));
-        }
-
+        let publish = prepare_tracked_publish(topic, payload, options)?;
         self.try_send_tracked_publish(publish)
     }
 
@@ -2638,6 +2632,56 @@ impl Client {
         self.client.try_publish(topic, payload, options)
     }
 
+    /// Waits for admission to the publish queue and returns a [`PublishNotice`].
+    ///
+    /// The notice completes after a transport flush for `QoS` 0, `PUBACK` for `QoS` 1,
+    /// or `PUBCOMP` for `QoS` 2 under the tracked-publish recovery rules. A flush confirms only local transport progress.
+    /// Use [`PublishNotice::wait`] to inspect broker results and
+    /// [`PublishNotice::wait_completion`] to report broker rejections as errors.
+    /// Drive the paired [`Connection`] on another thread while waiting for queue capacity
+    /// or calling [`PublishNotice::wait`] or [`PublishNotice::wait_completion`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the publish is invalid or cannot be queued. Otherwise-valid
+    /// publishes return [`ClientError::TrackingUnavailable`] on clients created with
+    /// [`Self::from_sender`].
+    pub fn publish_tracked<T, P>(
+        &self,
+        topic: T,
+        payload: P,
+        options: PublishOptions,
+    ) -> Result<PublishNotice, ClientError>
+    where
+        T: Into<PublishTopic>,
+        P: IntoPublishPayload,
+    {
+        let publish = prepare_tracked_publish(topic, payload, options)?;
+        self.client.send_tracked_publish(publish)
+    }
+
+    /// Attempts to queue a publish immediately and returns a [`PublishNotice`].
+    ///
+    /// See [`Self::publish_tracked`] for completion guarantees and connection polling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the publish is invalid or cannot be queued immediately,
+    /// including when the queue is full. Otherwise-valid publishes return
+    /// [`ClientError::TrackingUnavailable`] on clients created with [`Self::from_sender`].
+    pub fn try_publish_tracked<T, P>(
+        &self,
+        topic: T,
+        payload: P,
+        options: PublishOptions,
+    ) -> Result<PublishNotice, ClientError>
+    where
+        T: Into<PublishTopic>,
+        P: IntoPublishPayload,
+    {
+        self.client.try_publish_tracked(topic, payload, options)
+    }
+
     /// Prepares a MQTT PubAck/PubRec packet for manual acknowledgement.
     ///
     /// Returns `None` for `QoS0` publishes, which do not require acknowledgement.
@@ -3400,6 +3444,26 @@ impl Client {
 }
 
 #[must_use]
+fn prepare_tracked_publish<T: Into<PublishTopic>, P: IntoPublishPayload>(
+    topic: T,
+    payload: P,
+    options: PublishOptions,
+) -> Result<Publish, ClientError> {
+    let (qos, retain, properties) = options.into_parts();
+    let (topic, needs_validation) = topic.into().into_string_and_validation();
+    let invalid_topic = (needs_validation && !valid_topic(&topic))
+        || empty_topic_without_valid_alias(&topic, properties.as_ref());
+    let mut publish = Publish::new(topic, qos, payload.into_publish_payload(), properties);
+    publish.retain = retain;
+
+    if invalid_topic {
+        return Err(ClientError::InvalidRequest(Box::new(Request::Publish(
+            publish,
+        ))));
+    }
+    Ok(publish)
+}
+
 fn empty_topic_without_valid_alias(topic: &str, properties: Option<&PublishProperties>) -> bool {
     topic.is_empty()
         && properties

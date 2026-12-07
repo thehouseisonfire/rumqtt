@@ -179,3 +179,7 @@ required-features = ["tracing-log-compat"]
 name = "tracing_behavior"
 path = "tests/tracing_behavior.rs"
 required-features = ["tracing"]
+
+[[example]]
+name = "sync_tracked_publish"
+path = "examples/sync_tracked_publish.rs"

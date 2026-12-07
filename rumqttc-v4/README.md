@@ -164,6 +164,15 @@ Tracked APIs return notices that resolve with MQTT protocol responses:
 
 See `examples/tracked_notices.rs` for a runnable async example.
 
+On the synchronous `Client`, `publish_tracked()` waits for queue capacity and
+`try_publish_tracked()` returns immediately if the queue is full. Both return a
+`PublishNotice` on admission or a `ClientError` if admission fails. The notice
+reports failures after admission as `PublishNoticeError`. Dropping the notice
+leaves the publish active. Drive `Connection::iter()` on another thread while
+waiting for admission or calling `notice.wait()` or `notice.wait_completion()`.
+Completion means local transport flush for `QoS` 0, `PUBACK` for `QoS` 1, and
+`PUBCOMP` for `QoS` 2. See [the synchronous example](examples/sync_tracked_publish.rs).
+
 Resubscribing after reconnect
 ------------------------------
 
