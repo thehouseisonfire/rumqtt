@@ -1442,6 +1442,13 @@ impl EventLoop {
     }
 
     fn defer_connection_error(&mut self, error: ConnectionError) -> Result<Event, ConnectionError> {
+        // Preserve the error and cleanup contract for broker DISCONNECT.
+        if matches!(
+            error,
+            ConnectionError::MqttState(StateError::ServerDisconnect { .. })
+        ) {
+            return Err(error);
+        }
         if matches!(&error, ConnectionError::MqttState(StateError::Io(source)) if source.kind() == io::ErrorKind::TimedOut)
             || matches!(&error, ConnectionError::DisconnectTimeout)
         {
