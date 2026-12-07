@@ -4068,6 +4068,17 @@ where
 #[derive(Debug, Eq, PartialEq)]
 pub struct RecvError;
 
+/// Error type returned by [`Connection::try_recv`].
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum TryRecvError {
+    /// The event loop has finished processing requests.
+    #[error("the event loop has finished processing requests")]
+    Disconnected,
+    /// No event is ready yet.
+    #[error("no event is ready")]
+    Empty,
+}
+
 /// Error type returned by [`Connection::recv_timeout`]
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RecvTimeoutError {
@@ -4081,8 +4092,8 @@ pub enum RecvTimeoutError {
 
 /// A caller-driven synchronous MQTT connection.
 ///
-/// Call [`Self::recv`], [`Self::recv_timeout`], or iterate with [`Self::iter`]
-/// to drive the connection from synchronous code. After a receive timeout, any pending MQTT
+/// Call [`Self::recv`], [`Self::try_recv`], [`Self::recv_timeout`], or iterate with
+/// [`Self::iter`] to drive the connection from synchronous code. Any pending MQTT
 /// operation resumes on the next receive call. Drop the connection if a
 /// retained poll panics during protocol work.
 ///
@@ -4155,6 +4166,33 @@ impl Connection {
     /// Panics if called from within a Tokio asynchronous execution context.
     pub fn recv(&mut self) -> Result<Result<Event, ConnectionError>, RecvError> {
         resolve_event(self.driver.recv(EventLoop::poll)).ok_or(RecvError)
+    }
+
+    /// Drives the event loop and returns without waiting for an event.
+    ///
+    /// Pending MQTT work and its protocol deadlines carry over to the next receive.
+    /// Call this regularly to service I/O and keep-alive timers. Synchronous work
+    /// inside a poll, such as a custom connector callback, runs on the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryRecvError::Empty`] if no event is ready, or
+    /// [`TryRecvError::Disconnected`] when the event loop has finished processing requests.
+    /// Connection errors are returned in the inner result.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from within a Tokio asynchronous execution context.
+    pub fn try_recv(&mut self) -> Result<Result<Event, ConnectionError>, TryRecvError> {
+        let event = self
+            .driver
+            .try_recv(|mut eventloop| async move {
+                let event = eventloop.poll().await;
+                (eventloop, event)
+            })
+            .ok_or(TryRecvError::Empty)?;
+
+        resolve_event(event).ok_or(TryRecvError::Disconnected)
     }
 
     /// Drives the event loop while waiting up to `duration` for an event.

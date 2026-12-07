@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 use rumqttc::{Client, Connection, Event, Incoming, MqttOptions, Outgoing, PublishOptions};
 use rumqttc::{ClientError, PublishResult, Request};
-use rumqttc::{QoS, RecvTimeoutError};
+use rumqttc::{QoS, RecvTimeoutError, TryRecvError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 const SHORT_WAIT: Duration = Duration::from_millis(2);
@@ -30,12 +30,12 @@ fn assert_timeout(connection: &mut Connection) {
     ));
 }
 
-fn read_connect(listener: &TcpListener, connection: &mut Connection) -> TcpStream {
+fn read_connect(listener: &TcpListener, mut drive: impl FnMut()) -> TcpStream {
     let deadline = Instant::now() + DEADLINE;
     let mut peer = None;
     let mut packet = Vec::new();
     loop {
-        assert_timeout(connection);
+        drive();
         assert!(Instant::now() < deadline, "broker never received CONNECT");
         if peer.is_none() {
             match listener.accept() {
@@ -63,6 +63,63 @@ fn read_connect(listener: &TcpListener, connection: &mut Connection) -> TcpStrea
     }
 }
 
+fn try_recv_until_ready(connection: &mut Connection) -> Event {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        match connection.try_recv() {
+            Ok(event) => return event.unwrap(),
+            Err(TryRecvError::Empty) => {
+                assert!(Instant::now() < deadline, "no event arrived");
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("unexpected receive error: {error}"),
+        }
+    }
+}
+
+#[test]
+fn try_recv_drives_the_original_handshake_and_keepalive_timer() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut options = MqttOptions::new(
+        "try-recv-test",
+        ("127.0.0.1", listener.local_addr().unwrap().port()),
+    );
+    options.set_keep_alive(1);
+    let (_client, mut connection) = Client::builder(options).build();
+
+    let mut broker = read_connect(&listener, || {
+        assert!(matches!(connection.try_recv(), Err(TryRecvError::Empty)));
+        thread::sleep(Duration::from_millis(1));
+    });
+    // The broker withholds CONNACK while calls continue to return Empty.
+    for _ in 0..3 {
+        assert!(matches!(connection.try_recv(), Err(TryRecvError::Empty)));
+    }
+    assert!(connection.eventloop().is_none());
+
+    broker.write_all(CONNACK).unwrap();
+    assert!(matches!(
+        try_recv_until_ready(&mut connection),
+        Event::Incoming(Incoming::ConnAck(_))
+    ));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(matches!(
+        try_recv_until_ready(&mut connection),
+        Event::Outgoing(Outgoing::PingReq)
+    ));
+    broker.write_all(&[0xd0]).unwrap();
+    assert!(matches!(connection.try_recv(), Err(TryRecvError::Empty)));
+    broker.write_all(&[0]).unwrap();
+    assert!(matches!(
+        connection.recv_timeout(DEADLINE).unwrap().unwrap(),
+        Event::Incoming(Incoming::PingResp)
+    ));
+}
+
 #[test]
 fn timeouts_resume_the_handshake_and_iterator_and_preserve_the_live_runtime() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -75,7 +132,7 @@ fn timeouts_resume_the_handshake_and_iterator_and_preserve_the_live_runtime() {
     let (_client, mut connection) = Client::builder(options).build();
     assert!(connection.eventloop().is_some());
 
-    let mut broker = read_connect(&listener, &mut connection);
+    let mut broker = read_connect(&listener, || assert_timeout(&mut connection));
     for _ in 0..3 {
         assert_timeout(&mut connection);
     }
@@ -110,7 +167,7 @@ fn timeouts_resume_the_handshake_and_iterator_and_preserve_the_live_runtime() {
     drop(broker);
     assert!(connection.recv_timeout(DEADLINE).unwrap().is_err());
     assert!(!connection.eventloop().unwrap().diagnostics().connected);
-    let mut broker = read_connect(&listener, &mut connection);
+    let mut broker = read_connect(&listener, || assert_timeout(&mut connection));
     broker.write_all(CONNACK).unwrap();
     let event = connection.recv_timeout(DEADLINE).unwrap().unwrap();
     assert!(matches!(event, Event::Incoming(Incoming::ConnAck(_))));

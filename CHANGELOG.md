@@ -7,9 +7,9 @@
   The public `eventloop` field is replaced by `eventloop()` and `eventloop_mut()`.
   Use `try_into_parts()` to extract the event loop with its original Tokio runtime.
   If a poll is pending, extraction returns the connection. `Connection::try_recv()`
-  and `TryRecvError` have been removed. Explicitly drop thread-local connections
-  with custom resources that require a Tokio context during destruction before
-  the thread exits. See the
+  now drives I/O and timers without waiting for an event and preserves pending
+  MQTT work. Explicitly drop thread-local connections with custom resources
+  that require a Tokio context during destruction before the thread exits. See the
   [synchronous receive migration guide](MIGRATION.md#synchronous-receive).
 
 - Rust v4/v5 examples: Upgrade `pretty_env_logger` to 0.6.

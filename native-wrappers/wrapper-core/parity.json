@@ -1239,6 +1239,12 @@
       "declarations": []
     },
     {
+      "anchor": "native-v4|rumqttc_v4::client::TryRecvError::@macro:attribute:enum:derive (Debug , Eq , PartialEq , thiserror :: Error)#macro",
+      "expected_shape": "derive (Debug , Eq , PartialEq , thiserror :: Error) on # [doc = \" Error type returned by [`Connection::try_recv`].\"] # [derive (Debug , Eq , PartialEq , thiserror :: Error)] pub enum TryRecvError { # [doc = \" The event loop has finished processing requests.\"] # [error (\"the event loop has finished processing requests\")] Disconnected , # [doc = \" No event is ready yet.\"] # [error (\"no event is ready\")] Empty , }",
+      "rationale": "Reviewed the current standard value, formatting, ordering, hashing and serialization/error trait derivations. Opaque macro-import namespaces prevent syntax-only proof of their bindings, so the complete input is anchored. These trait implementations introduce no independent standalone declaration in this inventory; binding, attribute or private-input changes require renewed review.",
+      "declarations": []
+    },
+    {
       "anchor": "native-v4|rumqttc_v4::client::ValidatedTopic::@macro:attribute:struct:derive (Debug , Clone , PartialEq , Eq)#macro",
       "expected_shape": "derive (Debug , Clone , PartialEq , Eq) on # [doc = \" A newtype wrapper that guarantees its inner `String` is a valid MQTT topic.\"] # [doc = \"\"] # [doc = \" This type prevents the cost of repeated validation for topics that are used\"] # [doc = \" frequently. It can only be constructed via [`ValidatedTopic::new`], which\"] # [doc = \" performs a one-time validation check.\"] # [derive (Debug , Clone , PartialEq , Eq)] pub struct ValidatedTopic (String) ;",
       "rationale": "Reviewed the current standard value, formatting, ordering, hashing and serialization/error trait derivations. Opaque macro-import namespaces prevent syntax-only proof of their bindings, so the complete input is anchored. These trait implementations introduce no independent standalone declaration in this inventory; binding, attribute or private-input changes require renewed review.",
@@ -1703,6 +1709,12 @@
     {
       "anchor": "native-v5|rumqttc_v5::client::RecvTimeoutError::@macro:attribute:enum:derive (Debug , Eq , PartialEq , thiserror :: Error)#macro",
       "expected_shape": "derive (Debug , Eq , PartialEq , thiserror :: Error) on # [doc = \" Error type returned by [`Connection::recv_timeout`]\"] # [derive (Debug , Eq , PartialEq , thiserror :: Error)] pub enum RecvTimeoutError { # [doc = \" The event loop has finished processing requests.\"] # [error (\"the event loop has finished processing requests\")] Disconnected , # [doc = \" No event arrived before the supplied duration elapsed.\"] # [error (\"no event arrived within {duration:?}\")] Timeout { duration : Duration } , }",
+      "rationale": "Reviewed the current standard value, formatting, ordering, hashing and serialization/error trait derivations. Opaque macro-import namespaces prevent syntax-only proof of their bindings, so the complete input is anchored. These trait implementations introduce no independent standalone declaration in this inventory; binding, attribute or private-input changes require renewed review.",
+      "declarations": []
+    },
+    {
+      "anchor": "native-v5|rumqttc_v5::client::TryRecvError::@macro:attribute:enum:derive (Debug , Eq , PartialEq , thiserror :: Error)#macro",
+      "expected_shape": "derive (Debug , Eq , PartialEq , thiserror :: Error) on # [doc = \" Error type returned by [`Connection::try_recv`].\"] # [derive (Debug , Eq , PartialEq , thiserror :: Error)] pub enum TryRecvError { # [doc = \" The event loop has finished processing requests.\"] # [error (\"the event loop has finished processing requests\")] Disconnected , # [doc = \" No event is ready yet.\"] # [error (\"no event is ready\")] Empty , }",
       "rationale": "Reviewed the current standard value, formatting, ordering, hashing and serialization/error trait derivations. Opaque macro-import namespaces prevent syntax-only proof of their bindings, so the complete input is anchored. These trait implementations introduce no independent standalone declaration in this inventory; binding, attribute or private-input changes require renewed review.",
       "declarations": []
     },
@@ -6692,6 +6704,7 @@
     {"id": "native-v4|rumqttc_v4::client::InvalidTopic::@macro:attribute:struct:derive (Debug , thiserror :: Error , Clone , PartialEq , Eq)#macro", "surface": "native-v4", "kind": "macro", "shape": "derive (Debug , thiserror :: Error , Clone , PartialEq , Eq) on # [doc = \" An error returned when a topic string fails validation against the MQTT specification.\"] # [derive (Debug , thiserror :: Error , Clone , PartialEq , Eq)] # [error (\"Invalid MQTT topic: '{0}'\")] pub struct InvalidTopic (String) ;", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
     {"id": "native-v4|rumqttc_v4::client::InvalidTopicFilter#struct", "surface": "native-v4", "kind": "struct", "shape": " struct InvalidTopicFilter  form=tuple private_fields=unconditional", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
     {"id": "native-v4|rumqttc_v4::client::InvalidTopicFilter::@macro:attribute:struct:derive (Debug , thiserror :: Error , Clone , PartialEq , Eq)#macro", "surface": "native-v4", "kind": "macro", "shape": "derive (Debug , thiserror :: Error , Clone , PartialEq , Eq) on # [doc = \" An error returned when a topic filter string fails validation against the MQTT specification.\"] # [derive (Debug , thiserror :: Error , Clone , PartialEq , Eq)] # [error (\"Invalid MQTT topic filter: '{0}'\")] pub struct InvalidTopicFilter (String) ;", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
+    {"id": "native-v4|rumqttc_v4::client::Connection::try_recv#method", "surface": "native-v4", "kind": "method", "shape": "  fn try_recv (& mut self) -> Result < Result < Event , ConnectionError > , TryRecvError >", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
     {"id": "native-v4|rumqttc_v4::client::Iter#struct", "surface": "native-v4", "kind": "struct", "shape": " struct Iter < 'a > form=named private_fields=unconditional", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
     {"id": "native-v4|rumqttc_v4::client::ManualAck#enum", "surface": "native-v4", "kind": "enum", "shape": " enum ManualAck ", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
     {"id": "native-v4|rumqttc_v4::client::ManualAck::@macro:attribute:enum:derive (Clone , Debug , PartialEq , Eq)#macro", "surface": "native-v4", "kind": "macro", "shape": "derive (Clone , Debug , PartialEq , Eq) on # [doc = \" Prepared acknowledgement packet for manual acknowledgement mode.\"] # [derive (Clone , Debug , PartialEq , Eq)] pub enum ManualAck { PubAck (PubAck) , PubRec (PubRec) , }", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
@@ -6720,6 +6733,10 @@
     {"id": "native-v4|rumqttc_v4::client::TopicFilter#enum", "surface": "native-v4", "kind": "enum", "shape": " enum TopicFilter ", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
     {"id": "native-v4|rumqttc_v4::client::TopicFilter::Unvalidated#variant", "surface": "native-v4", "kind": "variant", "shape": "0: Unvalidated(::String) = ", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
     {"id": "native-v4|rumqttc_v4::client::TopicFilter::Validated#variant", "surface": "native-v4", "kind": "variant", "shape": "1: Validated(::ValidatedTopicFilter) = ", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
+    {"id": "native-v4|rumqttc_v4::client::TryRecvError#enum", "surface": "native-v4", "kind": "enum", "shape": " enum TryRecvError ", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
+    {"id": "native-v4|rumqttc_v4::client::TryRecvError::@macro:attribute:enum:derive (Debug , Eq , PartialEq , thiserror :: Error)#macro", "surface": "native-v4", "kind": "macro", "shape": "derive (Debug , Eq , PartialEq , thiserror :: Error) on # [doc = \" Error type returned by [`Connection::try_recv`].\"] # [derive (Debug , Eq , PartialEq , thiserror :: Error)] pub enum TryRecvError { # [doc = \" The event loop has finished processing requests.\"] # [error (\"the event loop has finished processing requests\")] Disconnected , # [doc = \" No event is ready yet.\"] # [error (\"no event is ready\")] Empty , }", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
+    {"id": "native-v4|rumqttc_v4::client::TryRecvError::Disconnected#variant", "surface": "native-v4", "kind": "variant", "shape": "0: Disconnected() = ", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
+    {"id": "native-v4|rumqttc_v4::client::TryRecvError::Empty#variant", "surface": "native-v4", "kind": "variant", "shape": "1: Empty() = ", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
     {"id": "native-v4|rumqttc_v4::client::ValidatedTopic#struct", "surface": "native-v4", "kind": "struct", "shape": " struct ValidatedTopic  form=tuple private_fields=unconditional", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
     {"id": "native-v4|rumqttc_v4::client::ValidatedTopic::@macro:attribute:struct:derive (Debug , Clone , PartialEq , Eq)#macro", "surface": "native-v4", "kind": "macro", "shape": "derive (Debug , Clone , PartialEq , Eq) on # [doc = \" A newtype wrapper that guarantees its inner `String` is a valid MQTT topic.\"] # [doc = \"\"] # [doc = \" This type prevents the cost of repeated validation for topics that are used\"] # [doc = \" frequently. It can only be constructed via [`ValidatedTopic::new`], which\"] # [doc = \" performs a one-time validation check.\"] # [derive (Debug , Clone , PartialEq , Eq)] pub struct ValidatedTopic (String) ;", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
     {"id": "native-v4|rumqttc_v4::client::ValidatedTopic::new#method", "surface": "native-v4", "kind": "method", "shape": "  fn new < S : Into < String > > (topic : S) -> Result < Self , InvalidTopic >", "conditions": [], "source": "rumqttc-v4/src/client.rs"},
@@ -7718,6 +7735,7 @@
     {"id": "native-v5|rumqttc_v5::client::InvalidTopic::@macro:attribute:struct:derive (Debug , thiserror :: Error , Clone , PartialEq , Eq)#macro", "surface": "native-v5", "kind": "macro", "shape": "derive (Debug , thiserror :: Error , Clone , PartialEq , Eq) on # [doc = \" An error returned when a topic string fails validation against the MQTT specification.\"] # [derive (Debug , thiserror :: Error , Clone , PartialEq , Eq)] # [error (\"Invalid MQTT topic: '{0}'\")] pub struct InvalidTopic (String) ;", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
     {"id": "native-v5|rumqttc_v5::client::InvalidTopicFilter#struct", "surface": "native-v5", "kind": "struct", "shape": " struct InvalidTopicFilter  form=tuple private_fields=unconditional", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
     {"id": "native-v5|rumqttc_v5::client::InvalidTopicFilter::@macro:attribute:struct:derive (Debug , thiserror :: Error , Clone , PartialEq , Eq)#macro", "surface": "native-v5", "kind": "macro", "shape": "derive (Debug , thiserror :: Error , Clone , PartialEq , Eq) on # [doc = \" An error returned when a topic filter string fails validation against the MQTT specification.\"] # [derive (Debug , thiserror :: Error , Clone , PartialEq , Eq)] # [error (\"Invalid MQTT topic filter: '{0}'\")] pub struct InvalidTopicFilter (String) ;", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
+    {"id": "native-v5|rumqttc_v5::client::Connection::try_recv#method", "surface": "native-v5", "kind": "method", "shape": "  fn try_recv (& mut self) -> Result < Result < Event , ConnectionError > , TryRecvError >", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
     {"id": "native-v5|rumqttc_v5::client::Iter#struct", "surface": "native-v5", "kind": "struct", "shape": " struct Iter < 'a > form=named private_fields=unconditional", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
     {"id": "native-v5|rumqttc_v5::client::ManualAck#enum", "surface": "native-v5", "kind": "enum", "shape": " enum ManualAck ", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
     {"id": "native-v5|rumqttc_v5::client::ManualAck::@macro:attribute:enum:derive (Clone , Debug , PartialEq , Eq)#macro", "surface": "native-v5", "kind": "macro", "shape": "derive (Clone , Debug , PartialEq , Eq) on # [doc = \" Prepared acknowledgement packet for manual acknowledgement mode.\"] # [derive (Clone , Debug , PartialEq , Eq)] pub enum ManualAck { PubAck (PubAck) , PubRec (PubRec) , }", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
@@ -7751,6 +7769,10 @@
     {"id": "native-v5|rumqttc_v5::client::TopicFilter#enum", "surface": "native-v5", "kind": "enum", "shape": " enum TopicFilter ", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
     {"id": "native-v5|rumqttc_v5::client::TopicFilter::Unvalidated#variant", "surface": "native-v5", "kind": "variant", "shape": "0: Unvalidated(::String) = ", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
     {"id": "native-v5|rumqttc_v5::client::TopicFilter::Validated#variant", "surface": "native-v5", "kind": "variant", "shape": "1: Validated(::ValidatedTopicFilter) = ", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
+    {"id": "native-v5|rumqttc_v5::client::TryRecvError#enum", "surface": "native-v5", "kind": "enum", "shape": " enum TryRecvError ", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
+    {"id": "native-v5|rumqttc_v5::client::TryRecvError::@macro:attribute:enum:derive (Debug , Eq , PartialEq , thiserror :: Error)#macro", "surface": "native-v5", "kind": "macro", "shape": "derive (Debug , Eq , PartialEq , thiserror :: Error) on # [doc = \" Error type returned by [`Connection::try_recv`].\"] # [derive (Debug , Eq , PartialEq , thiserror :: Error)] pub enum TryRecvError { # [doc = \" The event loop has finished processing requests.\"] # [error (\"the event loop has finished processing requests\")] Disconnected , # [doc = \" No event is ready yet.\"] # [error (\"no event is ready\")] Empty , }", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
+    {"id": "native-v5|rumqttc_v5::client::TryRecvError::Disconnected#variant", "surface": "native-v5", "kind": "variant", "shape": "0: Disconnected() = ", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
+    {"id": "native-v5|rumqttc_v5::client::TryRecvError::Empty#variant", "surface": "native-v5", "kind": "variant", "shape": "1: Empty() = ", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
     {"id": "native-v5|rumqttc_v5::client::ValidatedTopic#struct", "surface": "native-v5", "kind": "struct", "shape": " struct ValidatedTopic  form=tuple private_fields=unconditional", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
     {"id": "native-v5|rumqttc_v5::client::ValidatedTopic::@macro:attribute:struct:derive (Debug , Clone , PartialEq , Eq)#macro", "surface": "native-v5", "kind": "macro", "shape": "derive (Debug , Clone , PartialEq , Eq) on # [doc = \" A newtype wrapper that guarantees its inner `String` is a valid MQTT topic.\"] # [doc = \"\"] # [doc = \" This type prevents the cost of repeated validation for topics that are used\"] # [doc = \" frequently. It can only be constructed via [`ValidatedTopic::new`], which\"] # [doc = \" performs a one-time validation check.\"] # [doc = \"\"] # [doc = \" Use this when publishing repeatedly to the same topic to avoid per-call\"] # [doc = \" validation overhead in publish APIs that accept [`PublishTopic`].\"] # [derive (Debug , Clone , PartialEq , Eq)] pub struct ValidatedTopic (String) ;", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
     {"id": "native-v5|rumqttc_v5::client::ValidatedTopic::new#method", "surface": "native-v5", "kind": "method", "shape": "  fn new < S : Into < String > > (topic : S) -> Result < Self , InvalidTopic >", "conditions": [], "source": "rumqttc-v5/src/client.rs"},
@@ -8685,7 +8707,10 @@
         "native-v4|rumqttc_v4::client::RecvError#struct",
         "native-v4|rumqttc_v4::client::RecvTimeoutError#enum",
         "native-v4|rumqttc_v4::client::RecvTimeoutError::Disconnected#variant",
-        "native-v4|rumqttc_v4::client::RecvTimeoutError::Timeout#variant"
+        "native-v4|rumqttc_v4::client::RecvTimeoutError::Timeout#variant",
+        "native-v4|rumqttc_v4::client::TryRecvError#enum",
+        "native-v4|rumqttc_v4::client::TryRecvError::Disconnected#variant",
+        "native-v4|rumqttc_v4::client::TryRecvError::Empty#variant"
       ],
       "targets": [],
       "disposition": "pending",
@@ -8992,6 +9017,7 @@
         "native-v4|rumqttc_v4::client::Connection::recv#method",
         "native-v4|rumqttc_v4::client::Connection::recv_timeout#method",
         "native-v4|rumqttc_v4::client::Connection::try_into_parts#method",
+        "native-v4|rumqttc_v4::client::Connection::try_recv#method",
         "native-v4|rumqttc_v4::client::Iter#struct",
         "native-v4|rumqttc_v4::eventloop::EventLoop#struct",
         "native-v4|rumqttc_v4::eventloop::EventLoop::abandon_session_for_recovery#method [cfg (feature = \"session-recovery\")]",
@@ -9239,7 +9265,10 @@
         "native-v5|rumqttc_v5::client::RecvError#struct",
         "native-v5|rumqttc_v5::client::RecvTimeoutError#enum",
         "native-v5|rumqttc_v5::client::RecvTimeoutError::Disconnected#variant",
-        "native-v5|rumqttc_v5::client::RecvTimeoutError::Timeout#variant"
+        "native-v5|rumqttc_v5::client::RecvTimeoutError::Timeout#variant",
+        "native-v5|rumqttc_v5::client::TryRecvError#enum",
+        "native-v5|rumqttc_v5::client::TryRecvError::Disconnected#variant",
+        "native-v5|rumqttc_v5::client::TryRecvError::Empty#variant"
       ],
       "targets": [],
       "disposition": "pending",
@@ -9703,6 +9732,7 @@
         "native-v5|rumqttc_v5::client::Connection::recv#method",
         "native-v5|rumqttc_v5::client::Connection::recv_timeout#method",
         "native-v5|rumqttc_v5::client::Connection::try_into_parts#method",
+        "native-v5|rumqttc_v5::client::Connection::try_recv#method",
         "native-v5|rumqttc_v5::client::Iter#struct",
         "native-v5|rumqttc_v5::eventloop::EventLoop#struct",
         "native-v5|rumqttc_v5::eventloop::EventLoop::abandon_session_for_recovery#method [cfg (feature = \"session-recovery\")]",
@@ -22745,6 +22775,7 @@
         "native-v4|rumqttc_v4::client::PublishOptions::@macro:attribute:struct:derive (Debug , Clone , Copy , PartialEq , Eq)#macro",
         "native-v4|rumqttc_v4::client::RecvError::@macro:attribute:struct:derive (Debug , Eq , PartialEq)#macro",
         "native-v4|rumqttc_v4::client::RecvTimeoutError::@macro:attribute:enum:derive (Debug , Eq , PartialEq , thiserror :: Error)#macro",
+        "native-v4|rumqttc_v4::client::TryRecvError::@macro:attribute:enum:derive (Debug , Eq , PartialEq , thiserror :: Error)#macro",
         "native-v4|rumqttc_v4::client::ValidatedTopic::@macro:attribute:struct:derive (Debug , Clone , PartialEq , Eq)#macro",
         "native-v4|rumqttc_v4::client::ValidatedTopicFilter::@macro:attribute:struct:derive (Debug , Clone , PartialEq , Eq)#macro",
         "native-v4|rumqttc_v4::disconnect::DisconnectNotice::@macro:attribute:struct:derive (Debug)#macro [cfg (feature = \"ordered-shutdown\")]",
@@ -22836,6 +22867,7 @@
         "native-v5|rumqttc_v5::client::PublishOptions::@macro:attribute:struct:derive (Debug , Clone , PartialEq , Eq)#macro",
         "native-v5|rumqttc_v5::client::RecvError::@macro:attribute:struct:derive (Debug , Eq , PartialEq)#macro",
         "native-v5|rumqttc_v5::client::RecvTimeoutError::@macro:attribute:enum:derive (Debug , Eq , PartialEq , thiserror :: Error)#macro",
+        "native-v5|rumqttc_v5::client::TryRecvError::@macro:attribute:enum:derive (Debug , Eq , PartialEq , thiserror :: Error)#macro",
         "native-v5|rumqttc_v5::client::ValidatedTopic::@macro:attribute:struct:derive (Debug , Clone , PartialEq , Eq)#macro",
         "native-v5|rumqttc_v5::client::ValidatedTopicFilter::@macro:attribute:struct:derive (Debug , Clone , PartialEq , Eq)#macro",
         "native-v5|rumqttc_v5::disconnect::DisconnectNotice::@macro:attribute:struct:derive (Debug)#macro [cfg (feature = \"ordered-shutdown\")]",

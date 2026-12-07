@@ -1,5 +1,6 @@
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::ops::AsyncFnOnce;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::runtime::{EnterGuard, Handle, Runtime};
@@ -75,6 +76,33 @@ impl<L, E> SyncDriver<L, E> {
     where
         F: Future<Output = (Box<L>, E)> + Send + 'static,
     {
+        self.drive_owned_poll(poll, async |pending| timeout(duration, pending).await)
+    }
+
+    pub fn try_recv<F>(&mut self, poll: impl FnOnce(Box<L>) -> F) -> Option<E>
+    where
+        F: Future<Output = (Box<L>, E)> + Send + 'static,
+    {
+        self.drive_owned_poll(poll, async |pending| {
+            // Yield from the root future on the connection's current-thread runtime
+            // so the scheduler can check I/O and timers even when events are queued.
+            tokio::task::yield_now().await;
+            match poll_fn(|cx| Poll::Ready(pending.poll(cx))).await {
+                Poll::Ready(event) => Ok(event),
+                Poll::Pending => Err(()),
+            }
+        })
+        .ok()
+    }
+
+    fn drive_owned_poll<F, T>(
+        &mut self,
+        poll: impl FnOnce(Box<L>) -> F,
+        drive: impl AsyncFnOnce(&mut PollFuture<L, E>) -> Result<(Box<L>, E), T>,
+    ) -> Result<E, T>
+    where
+        F: Future<Output = (Box<L>, E)> + Send + 'static,
+    {
         let runtime = self.runtime.as_ref().expect("connection owns its runtime");
         let (eventloop, event) = runtime.block_on(async {
             let mut slot = self.poll.take();
@@ -87,9 +115,9 @@ impl<L, E> SyncDriver<L, E> {
                 }
             }
             let mut pending = slot.expect("event loop poll previously panicked");
-            // The timeout borrows the poll. Return it to storage on timeout,
+            // The receive borrows the poll. Return it to storage after driving it,
             // or let unwinding drop it while the runtime is still entered.
-            let result = timeout(duration, &mut pending).await;
+            let result = drive(&mut pending).await;
             self.poll = Some(pending);
             result
         })?;
@@ -132,6 +160,32 @@ mod tests {
         fn drop(&mut self) {
             self.0.send(Handle::try_current().map(|_| ())).unwrap();
         }
+    }
+
+    #[test]
+    fn try_recv_keeps_the_pending_poll_without_waiting_for_a_timer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let mut driver = SyncDriver::new((), runtime);
+        let poll = |eventloop| async move {
+            let started = tokio::time::Instant::now();
+            let mut first_poll = true;
+            poll_fn(|_| {
+                if std::mem::take(&mut first_poll) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            (eventloop, started.elapsed())
+        };
+
+        assert_eq!(driver.try_recv(poll), None);
+        assert_eq!(driver.try_recv(poll), Some(Duration::ZERO));
     }
 
     #[test]

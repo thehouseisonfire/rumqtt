@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rumqttc::{Client, Connection, MqttOptions, RecvTimeoutError};
+use rumqttc::{Client, Connection, MqttOptions, RecvTimeoutError, TryRecvError};
 
 #[test]
 fn synchronous_connection_reports_shutdown_through_all_receive_methods() {
@@ -10,6 +10,10 @@ fn synchronous_connection_reports_shutdown_through_all_receive_methods() {
     let (client, mut connection) =
         Client::builder(MqttOptions::new("facade-test", "localhost")).build();
     client.try_disconnect_now().unwrap();
+    assert_eq!(
+        connection.try_recv().unwrap_err(),
+        TryRecvError::Disconnected
+    );
     let error = connection.recv_timeout(Duration::from_secs(1)).unwrap_err();
     assert_eq!(error, RecvTimeoutError::Disconnected);
     assert_eq!(

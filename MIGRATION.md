@@ -63,21 +63,18 @@ If an unbounded request channel is intentional, use `.unbounded()` explicitly.
 
 ## Synchronous receive
 
-Use `Connection::recv_timeout(duration)` when synchronous code needs a bounded
-wait. A timeout preserves the pending MQTT operation and its protocol deadlines.
-Call `recv_timeout` again, call `recv`, or resume the connection iterator to
-continue the same operation. Use and drop the connection from synchronous code.
-
-`Connection::try_recv()` and `TryRecvError` have been removed. For nonblocking
-event consumption, drive MQTT with `AsyncClient` on an active runtime and
-forward events to a channel. Synchronous applications can also drive
-`Connection::iter()` on an application-owned thread and read from that channel.
-A zero-duration `recv_timeout` still uses a Tokio timer.
+Use `Connection::try_recv()` to drive MQTT and check for events without waiting.
+Call it regularly to service I/O and keep-alive timers. Use
+`Connection::recv_timeout(duration)` when synchronous code needs a bounded wait.
+Both methods preserve the pending MQTT operation and its protocol deadlines.
+The next receive call or iterator step resumes that operation. Use and drop the
+connection from synchronous code.
 
 Replace reads of the public `connection.eventloop` field with
 `connection.eventloop()`. Use `connection.eventloop_mut()` to configure or
 modify it. Both accessors return `None` while a poll is suspended after a
-receive timeout. Resume the poll before accessing the event loop.
+receive timeout or `TryRecvError::Empty`. Resume the poll before accessing the
+event loop.
 
 To take ownership, use `connection.try_into_parts()`. It yields the event loop
 and its Tokio runtime when the loop is available, or returns the connection
