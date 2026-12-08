@@ -9,6 +9,16 @@
 
 ---
 
+## [rumqttc-next 0.35.0-alpha-1] - 08-12-2026
+
+### Changed
+
+- Update `async-tungstenite` to 0.35 for WebSocket transports.
+- Update `scram-rs` to 0.25 for MQTT 5 SCRAM authentication.
+- Update `pretty_env_logger` to 0.6 for the client examples.
+
+---
+
 ## [rumqttc-next 0.35.0-alpha] - 07-12-2026
 
 ### Added

@@ -88,7 +88,9 @@ fn rustls_crypto_provider() -> Result<Arc<CryptoProvider>, Error> {
     let provider: Option<CryptoProvider> = {
         #[cfg(all(feature = "use-rustls-ring", not(feature = "use-rustls-aws-lc")))]
         {
-            Some(rustls::crypto::ring::default_provider())
+            #[allow(deprecated, reason = "Honor the explicitly selected Ring TLS backend")]
+            let provider = rustls::crypto::ring::default_provider();
+            Some(provider)
         }
 
         #[cfg(all(feature = "use-rustls-aws-lc", not(feature = "use-rustls-ring")))]

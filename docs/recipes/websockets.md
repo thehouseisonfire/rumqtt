@@ -3,7 +3,7 @@
 Enable the `websocket` feature for `ws://` and `wss://` broker transports.
 
 ```toml
-rumqttc-v5-next = { version = "0.35.0-alpha", features = ["websocket"] }
+rumqttc-v5-next = { version = "0.35.0-alpha-1", features = ["websocket"] }
 ```
 
 ## Plain WebSockets
