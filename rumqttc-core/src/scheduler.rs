@@ -80,8 +80,8 @@ impl<T> OutboundScheduler<T> {
     {
         let mut can_bypass = true;
 
-        for index in 0..self.queue.len() {
-            let request = classify(&self.queue[index]);
+        for (index, item) in self.queue.iter().enumerate() {
+            let request = classify(item);
             match (request.class, request.readiness) {
                 (_, RequestReadiness::Ready) if index == 0 => {
                     return Some(index);
