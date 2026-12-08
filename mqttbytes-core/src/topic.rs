@@ -8,11 +8,7 @@ pub fn has_wildcards(s: &str) -> bool {
 #[must_use]
 pub fn valid_topic(topic: &str) -> bool {
     // topic can't contain wildcards
-    if topic.contains('+') || topic.contains('#') {
-        return false;
-    }
-
-    true
+    !has_wildcards(topic)
 }
 
 /// Checks if the filter is valid
@@ -93,11 +89,7 @@ pub fn matches(topic: &str, filter: &str) -> bool {
     }
 
     // topic has remaining elements and filter's last element isn't "#"
-    if topics.next().is_some() {
-        return false;
-    }
-
-    true
+    topics.next().is_none()
 }
 
 #[cfg(test)]
