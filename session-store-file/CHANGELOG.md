@@ -7,22 +7,24 @@
 - Add v4/v5 `BlockingSessionFileStore` for owned worker execution, bounded
   serialized/decoded loads, and explicit ordered close that joins engine threads.
   Add close to asynchronous stores. Both facades share the existing native
-  codec, namespaces, key encodings and atomic-blob-store 0.1.2 engine.
+  codec, namespaces, key encodings, and atomic-blob-store engine.
 
-- Depend on independently maintained `atomic-blob-store` 0.1.2.
+- Depend on the independently maintained `atomic-blob-store` crate.
 - Add `rumqttc-session-store-file-next`, whose independent additive `v4` and
   `v5` features support either or both clients while retaining their existing
   on-disk namespaces, key encodings, and checkpoint envelopes.
 - Add Unix and Windows file-backed persistent session stores for MQTT v4 and v5,
   backed by a shared protocol-neutral, checksummed, bounded, cancellation-safe
-  core using `atomic-write-file` 0.3.0 on Unix and native `windows-sys` 0.61
-  wide-path commits on Windows. Add inspection, quarantine, operator clear, and
-  cancellation-safe owned-staging cleanup APIs.
+  core. Add inspection, quarantine, operator clear, and cancellation-safe
+  owned-staging cleanup APIs.
 - Add reproducible persistent-session envelope, codec, durable file-store,
   coordination, checkpoint-growth, and MQTT QoS 1/QoS 2 benchmarks with
   machine-readable latency distributions and persistence-disabled baselines.
 
 ### Changed
+
+- Require `atomic-blob-store` 0.1.4 for file-backed sessions, including its
+  shared writer for Windows saves on supported paths.
 
 - Upgrade the file-store examples to `pretty_env_logger` 0.6.
 
