@@ -13,6 +13,7 @@
   [synchronous receive migration guide](MIGRATION.md#synchronous-receive).
 
 - Rust v4/v5 examples: Upgrade `pretty_env_logger` to 0.6.
+- Rust v4/v5 TLS examples: Use Rustls's explicit crypto provider builder.
 - Native wrappers: Update the Windows bindings dependency to `windows-sys` 0.101.
 - C packaging: Install `rumqttc.dll` with Cargo's Windows import library so
   shared consumers can load it. Release archives keep the versioned DLL and its

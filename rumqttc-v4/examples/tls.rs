@@ -19,7 +19,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         rustls_native_certs::load_native_certs().expect("could not load platform certs"),
     );
 
-    let client_config = ClientConfig::builder()
+    let provider = rumqttc_core::rustls_crypto_provider()?;
+    let client_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(root_cert_store)
         .with_no_client_auth();
 
