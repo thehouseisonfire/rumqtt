@@ -45,13 +45,15 @@ def test_benchmark_drains_failed_attempts_before_connect_completes():
                     event_delivery_timeout=1,
                 )
             )
-            observed = {"failed_attempts": 0}
+            observed: dict[str, object] = {"failed_attempts": 0}
             try:
                 await asyncio.wait_for(connect_and_observe(client, observed), 10)
                 assert attempts == 4
                 assert observed["failed_attempts"] == 3
-                assert observed["first_attempt_error"]["code"]
-                assert observed["last_attempt_error"]["code"]
+                for key in ("first_attempt_error", "last_attempt_error"):
+                    error = observed[key]
+                    assert isinstance(error, dict)
+                    assert error["code"]
                 assert (await client.diagnostics()).connected
             finally:
                 await client.close_now()
