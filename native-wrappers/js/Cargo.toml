@@ -22,7 +22,7 @@ bytes = "1.5"
 futures-util = "0.3"
 napi = { version = "3.12.1", default-features = false, features = ["napi8", "tokio_rt"] }
 napi-derive = "3.5.2"
-rumqttc-wrapper-core-next = { path = "../wrapper-core", version = "0.34.0-alpha" }
+rumqttc-wrapper-core-next = { path = "../wrapper-core", version = "0.35.0-alpha-1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.40", features = ["sync"] }

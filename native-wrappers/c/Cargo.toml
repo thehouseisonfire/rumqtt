@@ -42,7 +42,7 @@ publish-buffer-proof = ["dep:cc"]
 
 [dependencies]
 bytes = "1.12.1"
-rumqttc-wrapper-core-next = { path = "../wrapper-core", version = "0.34.0-alpha", default-features = false }
+rumqttc-wrapper-core-next = { path = "../wrapper-core", version = "0.35.0-alpha-1", default-features = false }
 tokio = { version = "1.40", features = ["sync"] }
 
 [dev-dependencies]
