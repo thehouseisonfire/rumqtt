@@ -79,6 +79,12 @@ Execution order rotates across repetitions. Resource snapshots use `psutil`;
 raw JSON preserves run labels, binary/library/source hashes, environment,
 failures and samples.
 
+The Python consumer drains each client's events during startup and waits for
+both `connect()` and its initial Connected event. Each client has a 15-second
+startup deadline. Failed startups record the client ID, the number of failed
+attempts observed, and the first and last attempt errors when available. The
+matrix also samples the consumer's resources if it is still running.
+
 The matrix supports both MQTT versions, 1/10/100/1,000 clients, QoS 0/1/2 and:
 
 - `idle`: connected clients, a 200 ms resource-sampling interval, and 200 ms work;

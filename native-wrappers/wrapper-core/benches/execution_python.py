@@ -11,6 +11,7 @@ from pathlib import Path
 from rumqttc import (
     MqttClient,
     MqttClientOptions,
+    MqttError,
     ProtocolVersion,
     PublishOptions,
     QoS,
@@ -23,8 +24,10 @@ from rumqttc import (
     _native,
 )
 
+CLIENT_STARTUP_TIMEOUT = 15
 
-async def until_event(client, wanted):
+
+async def until_event(client, wanted, *, startup_attempts=None):
     while True:
         response = json.loads(await client._native.next_event())
         event = response.get("event", {})
@@ -32,6 +35,22 @@ async def until_event(client, wanted):
             raise RuntimeError(f"Event stream ended before {wanted}: {response}")
         if event.get("type") == wanted:
             return
+        if startup_attempts is not None and event.get("type") == "disconnected" and event.get("phase") == "attempt":
+            startup_attempts["failed_attempts"] += 1
+            startup_attempts.setdefault("first_attempt_error", event["error"])
+            startup_attempts["last_attempt_error"] = event["error"]
+
+
+async def connect_and_observe(client, startup_attempts):
+    # The connection observer and the bounded event queue are independent. Keep
+    # draining failed attempts while connect() waits for the first success.
+    connected = asyncio.create_task(until_event(client, "connected", startup_attempts=startup_attempts))
+    try:
+        await client.connect()
+        await connected
+    finally:
+        connected.cancel()
+        await asyncio.gather(connected, return_exceptions=True)
 
 
 async def main():
@@ -61,32 +80,42 @@ async def main():
     clients = []
     started = time.perf_counter_ns()
     for index in range(count):
+        client_id = f"execution-python-{index}"
         client = MqttClient(
             MqttClientOptions(
                 protocol=ProtocolVersion.MQTT_3_1_1 if protocol == 1 else ProtocolVersion.MQTT_5_0,
                 broker_host="localhost" if transport_name in ["tls", "wss"] else "127.0.0.1",
                 broker_port=port,
                 transport=transport,
-                client_id=f"execution-python-{index}",
+                client_id=client_id,
                 event_capacity=1024,
             )
         )
         if contexts:
             client._native._benchmark_set_execution(contexts[index % len(contexts)])
+        startup_attempts = {"failed_attempts": 0}
         try:
-            await client.connect()
+            await asyncio.wait_for(connect_and_observe(client, startup_attempts), CLIENT_STARTUP_TIMEOUT)
         except Exception as error:
-            print(
-                json.dumps({"phase": "failed_start", "started_clients": len(clients), "error": str(error)}), flush=True
-            )
+            failure = {
+                "phase": "failed_start",
+                "started_clients": len(clients),
+                "client_id": client_id,
+                "error": str(error),
+                **startup_attempts,
+            }
+            if isinstance(error, asyncio.TimeoutError):
+                failure["error"] = f"client startup timed out after {CLIENT_STARTUP_TIMEOUT} seconds"
+                failure["error_code"] = "STARTUP_TIMEOUT"
+            elif isinstance(error, MqttError):
+                failure["error_code"] = error.code
+            print(json.dumps(failure), flush=True)
             await asyncio.gather(*(owner.close_now() for owner in [*clients, client]), return_exceptions=True)
             for context in contexts:
                 context.shutdown()
                 await asyncio.to_thread(context.join, 30000)
             return
         clients.append(client)
-        # connect() observes a connection watch; the initial event remains in the event queue.
-        await until_event(client, "connected")
         if scenario == "incoming":
             await client.subscribe([Subscription("execution/traffic", QoS.AT_MOST_ONCE)])
     print(json.dumps({"phase": "ready", "startup_ns": time.perf_counter_ns() - started}), flush=True)
@@ -165,4 +194,5 @@ async def main():
     await asyncio.to_thread(sys.stdin.readline)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

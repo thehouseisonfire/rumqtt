@@ -23,6 +23,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -185,6 +186,9 @@ def run_case(
                 process = psutil.Process(child.pid)
                 result["startup"] = message()
                 if result["startup"]["phase"] == "failed_start":
+                    # The consumer may finish its cleanup before we can sample it.
+                    with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                        result["failed_start_resources"] = snapshot(process)
                     error = result["startup"].get("error", "").lower()
                     resource_error = any(
                         message in error
