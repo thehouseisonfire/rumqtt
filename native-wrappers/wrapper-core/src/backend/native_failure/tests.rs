@@ -493,9 +493,9 @@ fn native_tls_opaque_backend_errors_remain_unknown_without_backend_text() {
     let Err(source) = native_tls::Certificate::from_pem(b"secret invalid certificate") else {
         panic!("invalid fixture certificate was accepted");
     };
-    let error = mapped5(rumqttc_v5::ConnectionError::Tls(
-        rumqttc_v5::TlsError::NativeTls(source),
-    ));
+    let error = mapped5(rumqttc_v5::ConnectionError::Tls(rumqttc_v5::TlsError::Io(
+        io::Error::other(source),
+    )));
     let details = error.native_failure().unwrap();
     assert_eq!((details.domain, details.code), (D::Tls, C::Unknown));
     assert_eq!(details.os_error, None);

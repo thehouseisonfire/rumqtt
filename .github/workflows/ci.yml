@@ -260,12 +260,15 @@ jobs:
             cargo hack --each-feature --exclude-all-features test -p rumqttc-core-next
             cargo hack --each-feature --exclude-all-features test -p rumqttc-next
 
-      - name: Test native-tls WSS integration
+      - name: Test Rustls WSS and application-supplied TLS
         run: |
-            cargo test --manifest-path rumqttc-v4/Cargo.toml --no-default-features --features "websocket,use-native-tls" --lib transport::tests::wss_default_config_uses_native_tls_when_rustls_is_disabled -- --exact
-            cargo test --manifest-path rumqttc-v5/Cargo.toml --no-default-features --features "websocket,use-native-tls" --lib transport::tests::wss_default_config_uses_native_tls_when_rustls_is_disabled -- --exact
-            cargo test --manifest-path rumqttc-v4/Cargo.toml --no-default-features --features "websocket,use-native-tls" --test websocket_integration
-            cargo test --manifest-path rumqttc-v5/Cargo.toml --no-default-features --features "websocket,use-native-tls" --test websocket_integration
+            cargo test --locked -p rumqttc-v4-next -p rumqttc-v5-next --features websocket --lib transport::tests
+            cargo test --locked -p rumqttc-v4-next -p rumqttc-v5-next --features websocket --test websocket_integration
+            cargo test --locked -p rumqttc-v4-next -p rumqttc-v5-next --no-default-features --features "custom-tls,websocket" --test custom_tls
+
+      - name: Test Rustls platform verifier configuration
+        run: |
+            cargo test --locked -p rumqttc-core-next --features rustls-platform-verifier --test platform_verifier
 
       - name: Verify rustls provider conflict guard
         run: |
@@ -302,7 +305,8 @@ jobs:
             cargo check -p rumqttc-next --no-default-features --features session-recovery
             cargo check -p rumqttc-next --no-default-features --features "session-recovery,ordered-shutdown,tracing"
             cargo check -p rumqttc-next --no-default-features --features websocket
-            cargo check -p rumqttc-next --no-default-features --features use-native-tls
+            cargo check -p rumqttc-next --no-default-features --features custom-tls
+            cargo check -p rumqttc-next --features rustls-platform-verifier
             cargo check -p rumqttc-next --no-default-features --features "auth-scram,url"
 
       - name: Check workspace

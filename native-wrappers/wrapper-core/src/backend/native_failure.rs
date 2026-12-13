@@ -114,7 +114,19 @@ const fn rustls(error: &rustls::Error) -> Details {
 fn tls(error: &rumqttc_core::TlsError, budget: &mut usize) -> Details {
     use rumqttc_core::TlsError as E;
     match error {
-        E::Io(error) => merge(Details::new(D::Tls, C::Io), source_details(error, budget)),
+        E::Io(error) => {
+            #[cfg(feature = "use-native-tls")]
+            if let Some(source) = error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<native_tls::Error>())
+            {
+                return merge(
+                    Details::new(D::Tls, C::Unknown),
+                    source_details(source, budget),
+                );
+            }
+            merge(Details::new(D::Tls, C::Io), source_details(error, budget))
+        }
         #[cfg(feature = "use-rustls-no-provider")]
         E::TLS(error) => merge(
             Details::new(D::Tls, C::TlsProtocol),
@@ -131,11 +143,6 @@ fn tls(error: &rumqttc_core::TlsError, budget: &mut usize) -> Details {
         | E::NoValidClientCertInChain
         | E::NoValidKeyInChain => Details::new(D::Tls, C::Configuration),
         E::Addr(_) | E::UnsupportedBackendConfiguration => Details::new(D::Tls, C::Configuration),
-        #[cfg(feature = "use-native-tls")]
-        E::NativeTls(error) => merge(
-            Details::new(D::Tls, C::Unknown),
-            source_details(error, budget),
-        ),
     }
 }
 

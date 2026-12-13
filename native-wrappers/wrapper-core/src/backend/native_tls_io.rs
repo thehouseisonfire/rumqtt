@@ -2,11 +2,35 @@
 //! (OpenSSL's `BIO_CTRL_FLUSH` turns `WouldBlock` into a fatal handshake error).
 //! Defer BIO flushes to the next read/handshake boundary, and expose truthful
 //! asynchronous flush and shutdown through the outer stream.
-use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::{future::Future, io};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use rumqttc_core::{DynAsyncReadWrite, TlsConfiguration, TlsHandshakeConnector};
+
+#[derive(Debug)]
+struct Connector(tokio_native_tls::TlsConnector);
+
+pub(super) fn configuration(connector: native_tls::TlsConnector) -> TlsConfiguration {
+    TlsConfiguration::Connector(Arc::new(Connector(connector.into())))
+}
+
+impl TlsHandshakeConnector for Connector {
+    fn connect(
+        &self,
+        server_name: String,
+        _port: u16,
+        _deadline: Option<std::time::Instant>,
+        stream: DynAsyncReadWrite,
+    ) -> Pin<Box<dyn Future<Output = io::Result<DynAsyncReadWrite>> + Send>> {
+        let connector = self.0.clone();
+        Box::pin(async move {
+            Ok(Box::new(connect(&connector, &server_name, stream).await?) as DynAsyncReadWrite)
+        })
+    }
+}
 
 // Some native TLS backends omit the underlying I/O error from their source
 // chain, or discard it entirely. Keep it independently during the handshake.
@@ -115,7 +139,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for BioStream<S> {
     }
 }
 
-pub(super) struct NativeIo<S> {
+struct NativeIo<S> {
     tls: tokio_native_tls::TlsStream<BioStream<S>>,
     tls_shutdown_done: bool,
 }
@@ -164,11 +188,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for NativeIo<S> {
     }
 }
 
-pub(super) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     connector: &tokio_native_tls::TlsConnector,
     domain: &str,
     stream: S,
-) -> Result<NativeIo<S>, super::Error> {
+) -> io::Result<NativeIo<S>> {
     let capture = Arc::new(Mutex::new(None));
     let result = connector
         .connect(
@@ -190,9 +214,9 @@ pub(super) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         drop(result);
         let error = Arc::try_unwrap(error)
             .unwrap_or_else(|error| io::Error::new(error.kind(), SharedIoError(error)));
-        return Err(error.into());
+        return Err(error);
     }
-    let mut tls = result?;
+    let mut tls = result.map_err(io::Error::other)?;
     tls.get_mut().get_mut().get_mut().handshake_error = None;
     let mut stream = NativeIo {
         tls,
@@ -292,7 +316,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let Err(super::super::Error::Io(error)) = result else {
+                let Err(error) = result else {
                     panic!("handshake did not preserve the original I/O error");
                 };
                 assert_eq!(error.kind(), kind);

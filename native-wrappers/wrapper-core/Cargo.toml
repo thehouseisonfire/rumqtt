@@ -30,7 +30,7 @@ use-rustls-no-provider = ["rumqttc_v4/use-rustls-no-provider", "rumqttc_v5/use-r
 tls12 = ["rustls?/tls12"]
 use-rustls-ring = ["use-rustls-no-provider", "rumqttc_v4/use-rustls-ring", "rumqttc_v5/use-rustls-ring"]
 use-rustls-aws-lc = ["use-rustls-no-provider", "rumqttc_v4/use-rustls-aws-lc", "rumqttc_v5/use-rustls-aws-lc"]
-use-native-tls = ["rumqttc_v4/use-native-tls", "rumqttc_v5/use-native-tls", "dep:native-tls", "dep:openssl-sys"]
+use-native-tls = ["rumqttc_v4/custom-tls", "rumqttc_v5/custom-tls", "dep:native-tls", "dep:tokio-native-tls", "dep:openssl-sys"]
 websocket = ["rumqttc_v4/websocket", "rumqttc_v5/websocket", "dep:http", "dep:async-tungstenite"]
 http-proxy = ["rumqttc_v4/http-proxy", "rumqttc_v5/http-proxy", "dep:async-http-proxy"]
 socks-proxy = ["rumqttc_v4/socks-proxy", "rumqttc_v5/socks-proxy", "dep:tokio-socks"]
@@ -70,6 +70,7 @@ thiserror = "2.0.8"
 tokio = { version = "1.40", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
 tokio-socks = { version = "0.5.3", optional = true }
 native-tls = { version = "0.2.18", optional = true, features = ["alpn"] }
+tokio-native-tls = { version = "0.3.1", optional = true }
 http = { version = "1", optional = true }
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 

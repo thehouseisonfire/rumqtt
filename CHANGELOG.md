@@ -2,6 +2,15 @@
 
 ### Changed
 
+- **Breaking change for Rust TLS clients.** Rustls is the only built-in TLS
+  engine in v4, v5, and the MQTT 5 facade. The `use-native-tls` feature,
+  native configuration variants, and `tokio_native_tls` re-export are removed.
+  Enable `custom-tls` to use a `TlsHandshakeConnector` without Rustls. The
+  `rustls-platform-verifier` feature adds opt-in OS certificate verification
+  through `TlsConfiguration::try_rustls_with_platform_verifier`. The native
+  wrappers provide their native backend through an internal connector.
+  See the [TLS migration guide](MIGRATION.md#migrating-from-use-native-tls).
+
 - **Breaking change for synchronous Rust v4/v5 clients.** `Connection::recv_timeout()`
   now preserves the in-flight MQTT operation and its protocol deadlines.
   The public `eventloop` field is replaced by `eventloop()` and `eventloop_mut()`.

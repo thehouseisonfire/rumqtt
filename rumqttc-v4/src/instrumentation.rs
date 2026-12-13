@@ -199,7 +199,7 @@ const fn connection_error_kind(error: &ConnectionError) -> &'static str {
         ConnectionError::Websocket(_)
         | ConnectionError::WsConnect(_)
         | ConnectionError::ResponseValidation(_) => "websocket",
-        #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+        #[cfg(feature = "custom-tls")]
         ConnectionError::Tls(_) => "tls",
         ConnectionError::ConnectionRefused(_) => "refused",
         ConnectionError::SessionStore(_) => "session_store",
@@ -232,7 +232,7 @@ const fn connection_error_kind(error: &ConnectionError) -> &'static str {
         ConnectionError::Websocket(_)
         | ConnectionError::WsConnect(_)
         | ConnectionError::ResponseValidation(_) => "websocket",
-        #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+        #[cfg(feature = "custom-tls")]
         ConnectionError::Tls(_) => "tls",
         ConnectionError::ConnectionRefused(_) => "refused",
         ConnectionError::SessionStore(_) => "session_store",

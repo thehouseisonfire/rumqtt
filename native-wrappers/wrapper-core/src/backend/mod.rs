@@ -10,6 +10,8 @@ mod auth;
 pub mod configuration;
 mod diagnostics;
 mod native_failure;
+#[cfg(feature = "use-native-tls")]
+mod native_tls_io;
 mod observation;
 mod reconnect;
 mod redirect;

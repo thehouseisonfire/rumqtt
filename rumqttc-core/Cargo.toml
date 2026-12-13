@@ -16,7 +16,7 @@ readme = "README.md"
 name = "rumqttc_core"
 
 [package.metadata.docs.rs]
-features = ["use-rustls", "use-rustls-no-provider", "use-native-tls", "websocket", "proxy", "http-proxy", "socks-proxy"]
+features = ["use-rustls", "use-rustls-no-provider", "custom-tls", "rustls-platform-verifier", "websocket", "proxy", "http-proxy", "socks-proxy"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
@@ -27,10 +27,11 @@ wrapper-tracing = ["dep:tracing"]
 ordered-shutdown = []
 default = ["use-rustls"]
 use-rustls = ["use-rustls-aws-lc"]
-use-rustls-no-provider = ["dep:tokio-rustls", "dep:rustls-webpki", "dep:rustls-pki-types", "dep:rustls-native-certs", "async-tungstenite?/tokio-rustls-native-certs"]
+use-rustls-no-provider = ["custom-tls", "dep:tokio-rustls", "dep:rustls-webpki", "dep:rustls-pki-types", "dep:rustls-native-certs", "async-tungstenite?/tokio-rustls-native-certs"]
 use-rustls-ring = ["use-rustls-no-provider", "tokio-rustls/ring", "rustls-webpki/ring"]
 use-rustls-aws-lc = ["use-rustls-no-provider", "tokio-rustls/aws_lc_rs", "rustls-webpki/aws-lc-rs"]
-use-native-tls = ["dep:tokio-native-tls", "dep:native-tls", "async-tungstenite?/tokio-native-tls"]
+custom-tls = []
+rustls-platform-verifier = ["use-rustls-no-provider", "dep:rustls-platform-verifier"]
 websocket = ["dep:async-tungstenite", "dep:futures-io", "dep:http"]
 proxy = ["http-proxy", "socks-proxy"]
 http-proxy = ["dep:async-http-proxy"]
@@ -49,9 +50,7 @@ tokio-rustls = { version = "0.26.0", optional = true, default-features = false }
 rustls-webpki = { version = "0.103.12", optional = true }
 rustls-pki-types = { version = "1.14.0", optional = true }
 rustls-native-certs = { version = "0.8.1", optional = true }
-# native-tls
-tokio-native-tls = { version = "0.3.1", optional = true }
-native-tls = { version = "0.2.12", optional = true }
+rustls-platform-verifier = { version = "0.7.1", optional = true }
 # websockets
 async-tungstenite = { version = "0.35.0", default-features = false, features = ["tokio-runtime", "futures-03-sink"], optional = true }
 futures-io = { version = "0.3", optional = true }

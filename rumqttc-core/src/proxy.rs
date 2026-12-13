@@ -4,10 +4,7 @@ use crate::{default_socket_connect, socket_address};
 use std::fmt;
 use std::io;
 
-#[cfg(all(
-    feature = "http-proxy",
-    any(feature = "use-rustls-no-provider", feature = "use-native-tls")
-))]
+#[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
 use crate::{TlsConfiguration, tls};
 
 /// Protocol used to establish a proxy tunnel.
@@ -16,10 +13,7 @@ use crate::{TlsConfiguration, tls};
 pub enum ProxyProtocol {
     #[cfg(feature = "http-proxy")]
     Http,
-    #[cfg(all(
-        feature = "http-proxy",
-        any(feature = "use-rustls-no-provider", feature = "use-native-tls")
-    ))]
+    #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
     Https,
     #[cfg(feature = "socks-proxy")]
     Socks5,
@@ -29,10 +23,7 @@ pub enum ProxyProtocol {
 enum ProxyKind {
     #[cfg(feature = "http-proxy")]
     Http,
-    #[cfg(all(
-        feature = "http-proxy",
-        any(feature = "use-rustls-no-provider", feature = "use-native-tls")
-    ))]
+    #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
     Https(TlsConfiguration),
     #[cfg(feature = "socks-proxy")]
     Socks5,
@@ -43,10 +34,7 @@ impl fmt::Debug for ProxyKind {
         match self {
             #[cfg(feature = "http-proxy")]
             Self::Http => formatter.write_str("Http"),
-            #[cfg(all(
-                feature = "http-proxy",
-                any(feature = "use-rustls-no-provider", feature = "use-native-tls")
-            ))]
+            #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
             Self::Https(_) => formatter.write_str("Https"),
             #[cfg(feature = "socks-proxy")]
             Self::Socks5 => formatter.write_str("Socks5"),
@@ -101,10 +89,7 @@ pub enum ProxyError {
     #[error("SOCKS5 proxy connect: {0}.")]
     Socks5(#[from] tokio_socks::Error),
 
-    #[cfg(all(
-        feature = "http-proxy",
-        any(feature = "use-rustls-no-provider", feature = "use-native-tls")
-    ))]
+    #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
     #[error("TLS connect: {0}.")]
     Tls(#[from] tls::Error),
 }
@@ -117,10 +102,7 @@ impl Proxy {
     }
 
     /// Creates an unauthenticated HTTPS CONNECT proxy configuration.
-    #[cfg(all(
-        feature = "http-proxy",
-        any(feature = "use-rustls-no-provider", feature = "use-native-tls")
-    ))]
+    #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
     pub fn https<S: Into<String>>(host: S, port: u16, tls_config: TlsConfiguration) -> Self {
         Self::new(ProxyKind::Https(tls_config), host, port)
     }
@@ -165,10 +147,7 @@ impl Proxy {
         match self.kind {
             #[cfg(feature = "http-proxy")]
             ProxyKind::Http => ProxyProtocol::Http,
-            #[cfg(all(
-                feature = "http-proxy",
-                any(feature = "use-rustls-no-provider", feature = "use-native-tls")
-            ))]
+            #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
             ProxyKind::Https(_) => ProxyProtocol::Https,
             #[cfg(feature = "socks-proxy")]
             ProxyKind::Socks5 => ProxyProtocol::Socks5,
@@ -203,10 +182,7 @@ impl Proxy {
         network_options: NetworkOptions,
         socket_connector: Option<SocketConnector>,
     ) -> Result<Box<dyn AsyncReadWrite>, ProxyError> {
-        #[cfg(all(
-            feature = "http-proxy",
-            any(feature = "use-rustls-no-provider", feature = "use-native-tls")
-        ))]
+        #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
         let deadline = network_options.connection_deadline();
         let proxy_addr = socket_address(&self.host, self.port);
         let tcp: Box<dyn AsyncReadWrite> = if let Some(connector) = socket_connector {
@@ -218,10 +194,7 @@ impl Proxy {
         match self.kind {
             #[cfg(feature = "http-proxy")]
             ProxyKind::Http => http_connect(tcp, broker_addr, broker_port, self.credentials).await,
-            #[cfg(all(
-                feature = "http-proxy",
-                any(feature = "use-rustls-no-provider", feature = "use-native-tls")
-            ))]
+            #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
             ProxyKind::Https(tls_config) => {
                 let tcp = tls::tls_connect_with_deadline(
                     &self.host,

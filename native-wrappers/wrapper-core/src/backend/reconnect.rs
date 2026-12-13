@@ -40,6 +40,13 @@ fn io_retry(error: &io::Error) -> bool {
     {
         return false;
     }
+    #[cfg(feature = "use-native-tls")]
+    if let Some(source) = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<native_tls::Error>())
+    {
+        return nested_io(source);
+    }
     !matches!(
         error.kind(),
         io::ErrorKind::InvalidInput
@@ -297,6 +304,23 @@ mod tests {
         )));
         assert!(!v5(&rumqttc_v5::ConnectionError::Tls(
             rumqttc_v5::TlsError::UnsupportedBackendConfiguration
+        )));
+    }
+
+    #[cfg(feature = "use-native-tls")]
+    #[test]
+    fn opaque_native_tls_failures_remain_terminal() {
+        let native_error = || {
+            let Err(error) = native_tls::Certificate::from_pem(b"invalid certificate") else {
+                panic!("invalid fixture certificate was accepted");
+            };
+            error
+        };
+        assert!(!v4(&rumqttc_v4::ConnectionError::Tls(
+            io::Error::other(native_error()).into()
+        )));
+        assert!(!v5(&rumqttc_v5::ConnectionError::Tls(
+            io::Error::other(native_error()).into()
         )));
     }
 

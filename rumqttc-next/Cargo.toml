@@ -16,7 +16,7 @@ readme = "README.md"
 name = "rumqttc"
 
 [package.metadata.docs.rs]
-features = ["bounded-publish", "use-rustls", "use-rustls-no-provider", "use-native-tls", "websocket", "proxy", "http-proxy", "socks-proxy", "auth-scram", "url", "stream", "tracing", "tracing-log-compat"]
+features = ["bounded-publish", "use-rustls", "use-rustls-no-provider", "custom-tls", "rustls-platform-verifier", "websocket", "proxy", "http-proxy", "socks-proxy", "auth-scram", "url", "stream", "tracing", "tracing-log-compat"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
@@ -30,7 +30,8 @@ use-rustls = ["rumqttc_v5/use-rustls"]
 use-rustls-no-provider = ["rumqttc_v5/use-rustls-no-provider"]
 use-rustls-ring = ["rumqttc_v5/use-rustls-ring"]
 use-rustls-aws-lc = ["rumqttc_v5/use-rustls-aws-lc"]
-use-native-tls = ["rumqttc_v5/use-native-tls"]
+custom-tls = ["rumqttc_v5/custom-tls"]
+rustls-platform-verifier = ["rumqttc_v5/rustls-platform-verifier"]
 websocket = ["rumqttc_v5/websocket"]
 proxy = ["rumqttc_v5/proxy"]
 http-proxy = ["rumqttc_v5/http-proxy"]

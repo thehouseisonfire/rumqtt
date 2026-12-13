@@ -12,8 +12,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio::net::{TcpSocket, TcpStream};
-#[cfg(feature = "use-native-tls")]
-use tokio_native_tls::native_tls::TlsConnector;
 #[cfg(feature = "use-rustls-no-provider")]
 use tokio_rustls::rustls::ClientConfig;
 
@@ -31,12 +29,14 @@ pub use connection_observation::{
     AttemptOutcome, ConnectionObservation, ConnectionObservationSnapshot, ConnectionRoute,
 };
 pub use dial::default_socket_connect;
+#[cfg(feature = "rustls-platform-verifier")]
+pub use rustls_platform_verifier;
 #[cfg(feature = "session-recovery")]
 #[doc(hidden)]
 pub mod session_recovery;
 mod transport_error;
 pub use transport_error::TerminalTransportError;
-#[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+#[cfg(feature = "custom-tls")]
 mod tls;
 #[cfg(feature = "websocket")]
 mod websockets;
@@ -44,21 +44,11 @@ mod websockets;
 #[cfg(any(feature = "http-proxy", feature = "socks-proxy"))]
 pub use proxy::{Proxy, ProxyError, ProxyProtocol};
 pub use scheduler::{OutboundScheduler, RequestClass, RequestReadiness, ScheduledRequest};
-#[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+#[cfg(feature = "custom-tls")]
 pub use tls::Error as TlsError;
-#[cfg(all(
-    feature = "websocket",
-    feature = "use-native-tls",
-    not(feature = "use-rustls-no-provider")
-))]
+#[cfg(all(feature = "websocket", feature = "use-rustls-no-provider"))]
 pub use tls::websocket_tls_connector;
-#[cfg(all(
-    feature = "websocket",
-    feature = "use-rustls-no-provider",
-    not(feature = "use-native-tls")
-))]
-pub use tls::websocket_tls_connector;
-#[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+#[cfg(feature = "custom-tls")]
 pub use tls::{tls_connect, tls_connect_with_deadline};
 // Shared construction primitives for native adapters. Keep provider selection
 // and platform-root loading identical to the client convenience constructors.
@@ -114,8 +104,11 @@ pub type SocketConnector = Arc<
 >;
 
 /// Per-connection TLS setup on an already connected base transport.
-/// Implementations must finish all authentication checks before returning the stream.
-#[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+///
+/// Implementations must authenticate the supplied server name and finish all
+/// authentication checks before returning the stream. The connection attempt
+/// can drop the returned future on timeout or cancellation.
+#[cfg(feature = "custom-tls")]
 pub trait TlsHandshakeConnector: std::fmt::Debug + Send + Sync {
     fn connect(
         &self,
@@ -128,7 +121,7 @@ pub trait TlsHandshakeConnector: std::fmt::Debug + Send + Sync {
 
 /// TLS configuration method
 #[derive(Clone, Debug)]
-#[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+#[cfg(feature = "custom-tls")]
 pub enum TlsConfiguration {
     /// Connection-local TLS policy and authentication checks.
     Connector(Arc<dyn TlsHandshakeConnector>),
@@ -141,28 +134,13 @@ pub enum TlsConfiguration {
         /// tls `client_authentication`
         client_auth: Option<(Vec<u8>, Vec<u8>)>,
     },
-    #[cfg(feature = "use-native-tls")]
-    SimpleNative {
-        /// ca certificate
-        ca: Vec<u8>,
-        /// pkcs12 binary der and
-        /// password for use with der
-        client_auth: Option<(Vec<u8>, String)>,
-    },
     #[cfg(feature = "use-rustls-no-provider")]
     /// Injected rustls `ClientConfig` for TLS, to allow more customisation.
     Rustls(Arc<ClientConfig>),
-    #[cfg(feature = "use-native-tls")]
-    /// Use default native-tls configuration
-    Native,
-    #[cfg(feature = "use-native-tls")]
-    /// Injected native-tls `TlsConnector` for TLS, to allow more customisation.
-    NativeConnector(TlsConnector),
 }
 
-#[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+#[cfg(feature = "use-rustls-no-provider")]
 impl TlsConfiguration {
-    #[cfg(feature = "use-rustls-no-provider")]
     #[must_use]
     /// Builds a rustls client configuration backed by the platform root store.
     ///
@@ -174,7 +152,6 @@ impl TlsConfiguration {
         Self::try_default_rustls().expect("could not build rustls platform cert configuration")
     }
 
-    #[cfg(feature = "use-rustls-no-provider")]
     /// Tries to build a rustls client configuration backed by the platform root store.
     ///
     /// # Errors
@@ -195,13 +172,34 @@ impl TlsConfiguration {
     /// Returns [`TlsError`] when native roots cannot be loaded, client-authentication material is
     /// malformed or empty, the certificate and key are incompatible, or no crypto provider is
     /// available.
-    #[cfg(feature = "use-rustls-no-provider")]
     pub fn try_rustls_with_native_roots(
         client_auth: Option<(Vec<u8>, Vec<u8>)>,
     ) -> Result<Self, TlsError> {
         let roots = tls::rustls_native_root_store()?;
         let config = tls::rustls_client_config(roots, client_auth)?;
         Ok(Self::Rustls(config))
+    }
+
+    /// Builds a Rustls configuration that delegates broker certificate verification
+    /// to the platform where supported. On Linux and BSD, verification uses `WebPKI`
+    /// with the system CA bundle. On Android, initialize the platform verifier
+    /// before connecting with the re-exported `rustls_platform_verifier::android` API.
+    ///
+    /// The optional client identity contains a PEM certificate chain and private key.
+    /// Platform verification may perform synchronous OS or network I/O during a
+    /// handshake. A connection timeout cannot interrupt that work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsError`] if the provider or platform verifier cannot be initialized,
+    /// or if the supplied client identity is invalid.
+    #[cfg(feature = "rustls-platform-verifier")]
+    pub fn try_rustls_with_platform_verifier(
+        client_auth: Option<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Self, TlsError> {
+        Ok(Self::Rustls(tls::rustls_platform_client_config(
+            client_auth,
+        )?))
     }
 
     /// Tries to build a complete rustls client configuration backed by PEM CA certificates.
@@ -214,7 +212,6 @@ impl TlsConfiguration {
     /// Returns [`TlsError`] when the CA input has no usable certificate, any PEM input is
     /// malformed, client-authentication material is empty or incompatible, or no crypto provider
     /// is available.
-    #[cfg(feature = "use-rustls-no-provider")]
     pub fn try_rustls_with_pem_roots(
         ca: &[u8],
         client_auth: Option<(Vec<u8>, Vec<u8>)>,
@@ -223,33 +220,12 @@ impl TlsConfiguration {
         let config = tls::rustls_client_config(roots, client_auth)?;
         Ok(Self::Rustls(config))
     }
-
-    #[cfg(feature = "use-native-tls")]
-    #[must_use]
-    /// Builds a native-tls configuration from PEM CA bytes and optional
-    /// PKCS#12 client identity data.
-    pub const fn simple_native(ca: Vec<u8>, client_auth: Option<(Vec<u8>, String)>) -> Self {
-        Self::SimpleNative { ca, client_auth }
-    }
-
-    #[cfg(feature = "use-native-tls")]
-    #[must_use]
-    pub const fn default_native() -> Self {
-        Self::Native
-    }
 }
 
-#[cfg(all(feature = "use-rustls-no-provider", not(feature = "use-native-tls")))]
+#[cfg(feature = "use-rustls-no-provider")]
 impl Default for TlsConfiguration {
     fn default() -> Self {
         Self::default_rustls()
-    }
-}
-
-#[cfg(all(feature = "use-native-tls", not(feature = "use-rustls-no-provider")))]
-impl Default for TlsConfiguration {
-    fn default() -> Self {
-        Self::default_native()
     }
 }
 
@@ -257,13 +233,6 @@ impl Default for TlsConfiguration {
 impl From<ClientConfig> for TlsConfiguration {
     fn from(config: ClientConfig) -> Self {
         Self::Rustls(Arc::new(config))
-    }
-}
-
-#[cfg(feature = "use-native-tls")]
-impl From<TlsConnector> for TlsConfiguration {
-    fn from(connector: TlsConnector) -> Self {
-        Self::NativeConnector(connector)
     }
 }
 
@@ -504,7 +473,7 @@ pub async fn connect_socket_addr(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+    #[cfg(feature = "use-rustls-no-provider")]
     use super::TlsConfiguration;
     use super::{NetworkOptions, connect_socket_addr, default_socket_connect, socket_address};
     use std::io;
@@ -591,32 +560,6 @@ mod tests {
         assert!(matches!(
             TlsConfiguration::try_default_rustls(),
             Err(super::TlsError::CryptoProviderUnavailable)
-        ));
-    }
-
-    #[cfg(feature = "use-native-tls")]
-    #[test]
-    fn default_native_returns_native_variant() {
-        assert!(matches!(
-            TlsConfiguration::default_native(),
-            TlsConfiguration::Native
-        ));
-    }
-
-    #[cfg(feature = "use-native-tls")]
-    #[test]
-    fn simple_native_returns_simple_native_variant() {
-        let config = TlsConfiguration::simple_native(
-            Vec::from("Test CA"),
-            Some((vec![1, 2, 3], String::from("secret"))),
-        );
-
-        assert!(matches!(
-            config,
-            TlsConfiguration::SimpleNative {
-                ca,
-                client_auth: Some((identity, password))
-            } if ca == b"Test CA" && identity == vec![1, 2, 3] && password == "secret"
         ));
     }
 

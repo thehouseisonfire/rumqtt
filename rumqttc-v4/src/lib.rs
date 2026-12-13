@@ -43,7 +43,7 @@ mod session;
 mod state;
 mod transport;
 
-#[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+#[cfg(feature = "custom-tls")]
 mod tls;
 
 #[cfg(feature = "websocket")]
@@ -98,9 +98,11 @@ pub use rumqttc_core::NetworkOptions;
 #[cfg(feature = "websocket")]
 pub use rumqttc_core::WebSocketRequestContext;
 pub use rumqttc_core::default_socket_connect;
+#[cfg(feature = "rustls-platform-verifier")]
+pub use rumqttc_core::rustls_platform_verifier;
 pub use rumqttc_core::{ConnectionObservation, ConnectionObservationSnapshot, ConnectionRoute};
-#[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
-pub use rumqttc_core::{TlsConfiguration, TlsHandshakeConnector};
+#[cfg(feature = "custom-tls")]
+pub use rumqttc_core::{DynAsyncReadWrite, TlsConfiguration, TlsHandshakeConnector};
 pub use session::{
     PersistedAckMode, PersistedFilter, PersistedIncomingQos2, PersistedPubRel, PersistedPublish,
     PersistedQoS, PersistedRequest, PersistedSession, PersistedSubscribe, PersistedUnsubscribe,
@@ -137,10 +139,8 @@ pub mod bench_instrumentation {
         publish.write_prevalidated(buffer)
     }
 }
-#[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+#[cfg(feature = "custom-tls")]
 pub use tls::Error as TlsError;
-#[cfg(feature = "use-native-tls")]
-pub use tokio_native_tls;
 #[cfg(feature = "use-rustls-no-provider")]
 pub use tokio_rustls;
 pub use transport::Transport;
@@ -338,10 +338,7 @@ impl Broker {
         }
     }
 
-    #[cfg(all(
-        any(feature = "use-rustls-no-provider", feature = "use-native-tls"),
-        feature = "websocket"
-    ))]
+    #[cfg(all(feature = "custom-tls", feature = "websocket"))]
     fn secure_websocket<S: Into<String>>(url: S) -> Result<Self, OptionError> {
         let url = url.into();
         let uri = url
@@ -586,10 +583,7 @@ impl MqttOptions {
         }
     }
 
-    #[cfg(all(
-        any(feature = "use-rustls-no-provider", feature = "use-native-tls"),
-        feature = "websocket"
-    ))]
+    #[cfg(all(feature = "custom-tls", feature = "websocket"))]
     /// Create [`MqttOptions`] for a secure websocket endpoint with explicit TLS configuration.
     ///
     /// # Errors
@@ -606,10 +600,7 @@ impl MqttOptions {
         Ok(options)
     }
 
-    #[cfg(all(
-        any(feature = "use-rustls-no-provider", feature = "use-native-tls"),
-        feature = "websocket"
-    ))]
+    #[cfg(all(feature = "use-rustls-no-provider", feature = "websocket"))]
     /// Create [`MqttOptions`] for a secure websocket endpoint with the default TLS configuration.
     ///
     /// # Errors
@@ -758,13 +749,13 @@ impl MqttOptions {
             .expect("Cannot set empty client id when clean session is false")
     }
 
-    #[cfg(not(any(feature = "use-rustls-no-provider", feature = "use-native-tls")))]
+    #[cfg(not(feature = "custom-tls"))]
     pub const fn set_transport(&mut self, transport: Transport) -> &mut Self {
         self.transport = transport;
         self
     }
 
-    #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+    #[cfg(feature = "custom-tls")]
     pub fn set_transport(&mut self, transport: Transport) -> &mut Self {
         self.transport = transport;
         self
@@ -1316,7 +1307,7 @@ impl MqttOptionsBuilder {
     }
 
     /// Set the transport.
-    #[cfg(not(any(feature = "use-rustls-no-provider", feature = "use-native-tls")))]
+    #[cfg(not(feature = "custom-tls"))]
     #[must_use]
     pub const fn transport(mut self, transport: Transport) -> Self {
         self.options.set_transport(transport);
@@ -1324,7 +1315,7 @@ impl MqttOptionsBuilder {
     }
 
     /// Set the transport.
-    #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+    #[cfg(feature = "custom-tls")]
     #[must_use]
     pub fn transport(mut self, transport: Transport) -> Self {
         self.options.set_transport(transport);
@@ -1528,16 +1519,13 @@ impl MqttOptionsBuilder {
 const fn broker_transport_matches(broker: &Broker, transport: &Transport) -> bool {
     match transport {
         Transport::Tcp => matches!(broker.inner, BrokerInner::Tcp { .. }),
-        #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+        #[cfg(feature = "custom-tls")]
         Transport::Tls(_) => matches!(broker.inner, BrokerInner::Tcp { .. }),
         #[cfg(unix)]
         Transport::Unix => matches!(broker.inner, BrokerInner::Unix { .. }),
         #[cfg(feature = "websocket")]
         Transport::Ws => matches!(broker.inner, BrokerInner::Websocket { secure: false, .. }),
-        #[cfg(all(
-            any(feature = "use-rustls-no-provider", feature = "use-native-tls"),
-            feature = "websocket"
-        ))]
+        #[cfg(all(feature = "custom-tls", feature = "websocket"))]
         Transport::Wss(_) => matches!(broker.inner, BrokerInner::Websocket { .. }),
     }
 }
@@ -1626,10 +1614,7 @@ pub enum OptionError {
     Parse(#[from] url::ParseError),
 }
 
-#[cfg(all(
-    any(feature = "use-rustls-no-provider", feature = "use-native-tls"),
-    feature = "websocket"
-))]
+#[cfg(all(feature = "use-rustls-no-provider", feature = "websocket"))]
 #[derive(Debug, thiserror::Error)]
 pub enum WebsocketTlsOptionsError {
     #[error(transparent)]

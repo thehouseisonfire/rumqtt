@@ -1,7 +1,3 @@
-#[cfg(feature = "use-native-tls")]
-#[path = "native_tls_io.rs"]
-mod native_tls_io;
-
 #[cfg(feature = "use-rustls-no-provider")]
 use tokio_rustls::TlsConnector as RustlsConnector;
 #[cfg(feature = "use-rustls-no-provider")]
@@ -17,12 +13,6 @@ use std::convert::TryFrom;
 use std::sync::Arc;
 
 use crate::{AsyncReadWrite, TlsConfiguration};
-
-#[cfg(feature = "use-native-tls")]
-use tokio_native_tls::TlsConnector as NativeTlsConnector;
-
-#[cfg(feature = "use-native-tls")]
-use tokio_native_tls::native_tls::{Error as NativeTlsError, Identity};
 
 use std::io;
 use std::net::AddrParseError;
@@ -72,9 +62,6 @@ pub enum Error {
     /// No valid key found
     #[error("No valid key in chain")]
     NoValidKeyInChain,
-    #[cfg(feature = "use-native-tls")]
-    #[error("Native TLS error {0}")]
-    NativeTls(#[from] NativeTlsError),
     /// Unsupported or not-enabled TLS backend for the given configuration
     #[error("TLS configuration is unsupported by the enabled TLS backends")]
     UnsupportedBackendConfiguration,
@@ -175,7 +162,29 @@ pub fn rustls_client_config(
     roots: RootCertStore,
     client_auth: Option<(Vec<u8>, Vec<u8>)>,
 ) -> Result<Arc<ClientConfig>, Error> {
-    let builder = rustls_client_config_builder()?.with_root_certificates(roots);
+    finish_rustls_client_config(
+        rustls_client_config_builder()?.with_root_certificates(roots),
+        client_auth,
+    )
+}
+
+#[cfg(feature = "rustls-platform-verifier")]
+pub fn rustls_platform_client_config(
+    client_auth: Option<(Vec<u8>, Vec<u8>)>,
+) -> Result<Arc<ClientConfig>, Error> {
+    use rustls_platform_verifier::BuilderVerifierExt;
+
+    finish_rustls_client_config(
+        rustls_client_config_builder()?.with_platform_verifier()?,
+        client_auth,
+    )
+}
+
+#[cfg(feature = "use-rustls-no-provider")]
+fn finish_rustls_client_config(
+    builder: ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
+    client_auth: Option<(Vec<u8>, Vec<u8>)>,
+) -> Result<Arc<ClientConfig>, Error> {
     let config = if let Some((certificate, key)) = client_auth {
         let certificates =
             CertificateDer::pem_slice_iter(&certificate).collect::<Result<Vec<_>, _>>()?;
@@ -218,111 +227,20 @@ pub fn rustls_connector(tls_config: &TlsConfiguration) -> Result<RustlsConnector
             Arc::new(config)
         }
         TlsConfiguration::Rustls(tls_client_config) => Arc::clone(tls_client_config),
-        #[allow(unreachable_patterns)]
-        _ => return Err(Error::UnsupportedBackendConfiguration),
+        TlsConfiguration::Connector(_) => return Err(Error::UnsupportedBackendConfiguration),
     };
 
     Ok(RustlsConnector::from(config))
 }
 
-#[cfg(feature = "use-native-tls")]
-// The number of unsupported configuration variants depends on the enabled backends.
-#[allow(clippy::match_wildcard_for_single_variants)]
-pub fn native_tls_connector(tls_config: &TlsConfiguration) -> Result<NativeTlsConnector, Error> {
-    let connector = match tls_config {
-        TlsConfiguration::SimpleNative { ca, client_auth } => {
-            let cert = native_tls::Certificate::from_pem(ca)?;
-
-            let mut connector_builder = native_tls::TlsConnector::builder();
-            connector_builder.add_root_certificate(cert);
-
-            if let Some((der, password)) = client_auth {
-                let identity = Identity::from_pkcs12(der, password)?;
-                connector_builder.identity(identity);
-            }
-
-            connector_builder.build()?
-        }
-        TlsConfiguration::Native => native_tls::TlsConnector::new()?,
-        TlsConfiguration::NativeConnector(connector) => connector.to_owned(),
-        #[allow(unreachable_patterns)]
-        _ => return Err(Error::UnsupportedBackendConfiguration),
-    };
-
-    Ok(connector.into())
-}
-
-/// Returns the appropriate TLS connector for websocket connections based on the
-/// TLS configuration.
-#[cfg(all(
-    feature = "websocket",
-    feature = "use-native-tls",
-    not(feature = "use-rustls-no-provider")
-))]
-/// Builds the native-TLS connector used by secure WebSocket transports.
+/// Builds a Rustls connector from a built-in TLS configuration.
 ///
 /// # Errors
 ///
-/// Returns [`Error::NativeTls`] if certificates, identities, or the platform
-/// connector cannot be built, and [`Error::UnsupportedBackendConfiguration`]
-/// for a non-native TLS configuration.
-pub fn websocket_tls_connector(
-    tls_config: &TlsConfiguration,
-) -> Result<tokio_native_tls::TlsConnector, Error> {
-    match tls_config {
-        TlsConfiguration::Native
-        | TlsConfiguration::NativeConnector(_)
-        | TlsConfiguration::SimpleNative { .. } => {
-            // For native-tls, we need to use the sync connector for websockets
-            let connector = match tls_config {
-                TlsConfiguration::SimpleNative { ca, client_auth } => {
-                    let cert = native_tls::Certificate::from_pem(ca)?;
-                    let mut connector_builder = native_tls::TlsConnector::builder();
-                    connector_builder.add_root_certificate(cert);
-
-                    if let Some((der, password)) = client_auth {
-                        let identity = Identity::from_pkcs12(der, password)?;
-                        connector_builder.identity(identity);
-                    }
-
-                    connector_builder.build()?
-                }
-                TlsConfiguration::Native => native_tls::TlsConnector::new()?,
-                TlsConfiguration::NativeConnector(connector) => connector.to_owned(),
-                _ => return Err(Error::UnsupportedBackendConfiguration),
-            };
-            Ok(connector.into())
-        }
-        #[allow(unreachable_patterns)]
-        _ => Err(Error::UnsupportedBackendConfiguration),
-    }
-}
-
-/// Returns the appropriate TLS connector for websocket connections based on the
-/// TLS configuration.
-#[cfg(all(
-    feature = "websocket",
-    feature = "use-rustls-no-provider",
-    not(feature = "use-native-tls")
-))]
-/// Builds the rustls connector used by secure WebSocket transports.
-///
-/// # Errors
-///
-/// Returns an error if the rustls configuration is invalid, its certificates
-/// or private key cannot be parsed, no crypto provider is available, or the
-/// selected TLS configuration is unsupported.
-pub fn websocket_tls_connector(
-    tls_config: &TlsConfiguration,
-) -> Result<tokio_rustls::TlsConnector, Error> {
-    match tls_config {
-        TlsConfiguration::Simple { .. } | TlsConfiguration::Rustls(_) => {
-            let connector = rustls_connector(tls_config)?;
-            Ok(connector)
-        }
-        #[allow(unreachable_patterns)]
-        _ => Err(Error::UnsupportedBackendConfiguration),
-    }
+/// Returns an error if the TLS configuration is invalid or supplied by a custom connector.
+#[cfg(all(feature = "websocket", feature = "use-rustls-no-provider"))]
+pub fn websocket_tls_connector(tls_config: &TlsConfiguration) -> Result<RustlsConnector, Error> {
+    rustls_connector(tls_config)
 }
 
 /// Establishes a TLS stream on top of an already connected transport.
@@ -364,43 +282,6 @@ pub async fn tls_connect_with_deadline(
             let domain = ServerName::try_from(addr)?.to_owned();
             Box::new(connector.connect(domain, tcp).await?)
         }
-        #[cfg(feature = "use-native-tls")]
-        TlsConfiguration::Native
-        | TlsConfiguration::NativeConnector(_)
-        | TlsConfiguration::SimpleNative { .. } => {
-            let connector = native_tls_connector(tls_config)?;
-            Box::new(native_tls_io::connect(&connector, addr, tcp).await?)
-        }
-        #[allow(unreachable_patterns)]
-        _ => return Err(Error::UnsupportedBackendConfiguration),
     };
     Ok(tls)
-}
-
-#[cfg(all(test, feature = "use-rustls-no-provider", feature = "use-native-tls"))]
-mod tests {
-    use super::{Error, native_tls_connector, rustls_connector};
-    use crate::TlsConfiguration;
-
-    #[test]
-    fn rustls_connector_rejects_native_tls_configuration() {
-        assert!(matches!(
-            rustls_connector(&TlsConfiguration::Native),
-            Err(Error::UnsupportedBackendConfiguration)
-        ));
-    }
-
-    #[test]
-    fn native_tls_connector_rejects_rustls_configuration() {
-        let configuration = TlsConfiguration::Simple {
-            ca: Vec::new(),
-            alpn: None,
-            client_auth: None,
-        };
-
-        assert!(matches!(
-            native_tls_connector(&configuration),
-            Err(Error::UnsupportedBackendConfiguration)
-        ));
-    }
 }

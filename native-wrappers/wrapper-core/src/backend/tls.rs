@@ -289,7 +289,7 @@ fn build_native_tls(config: &crate::TlsConfig) -> Result<rumqttc_v4::TlsConfigur
         .map(|value| std::str::from_utf8(value).map_err(|_| invalid()))
         .collect::<Result<_>>()?;
     builder.request_alpns(&alpn);
-    Ok(rumqttc_v4::TlsConfiguration::NativeConnector(
+    Ok(super::native_tls_io::configuration(
         builder.build().map_err(|_| invalid())?,
     ))
 }

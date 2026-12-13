@@ -11,8 +11,9 @@ deployment.
 
 | Capability | v4 package | v5 package | Required features | Recipe |
 | --- | --- | --- | --- | --- |
-| TLS with platform roots | `rumqttc-v4-next` | `rumqttc-v5-next` / `rumqttc-next` | default `use-rustls` or `use-native-tls` | [TLS](./tls.md) |
-| TLS with custom CA/client cert | `rumqttc-v4-next` | `rumqttc-v5-next` / `rumqttc-next` | `use-rustls` or `use-native-tls` | [TLS](./tls.md) |
+| TLS with platform roots | `rumqttc-v4-next` | `rumqttc-v5-next` / `rumqttc-next` | default `use-rustls` | [TLS](./tls.md) |
+| TLS with OS certificate verification | `rumqttc-v4-next` | `rumqttc-v5-next` / `rumqttc-next` | `rustls-platform-verifier` | [TLS](./tls.md) |
+| TLS with custom CA/client cert | `rumqttc-v4-next` | `rumqttc-v5-next` / `rumqttc-next` | `use-rustls` | [TLS](./tls.md) |
 | WebSocket transport | `rumqttc-v4-next` | `rumqttc-v5-next` / `rumqttc-next` | `websocket` | [WebSockets](./websockets.md) |
 | Secure WebSockets | `rumqttc-v4-next` | `rumqttc-v5-next` / `rumqttc-next` | `websocket` plus TLS feature | [WebSockets](./websockets.md) |
 | WebSocket headers | `rumqttc-v4-next` | `rumqttc-v5-next` / `rumqttc-next` | `websocket` | [WebSockets](./websockets.md) |

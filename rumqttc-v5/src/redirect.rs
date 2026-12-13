@@ -156,12 +156,7 @@ impl RedirectReference {
             Some(RedirectScheme::Ws | RedirectScheme::Wss) if !cfg!(feature = "websocket") => {
                 Err(RedirectTargetError::WebsocketUnavailable)
             }
-            Some(RedirectScheme::Mqtts | RedirectScheme::Wss)
-                if !cfg!(any(
-                    feature = "use-rustls-no-provider",
-                    feature = "use-native-tls"
-                )) =>
-            {
+            Some(RedirectScheme::Mqtts | RedirectScheme::Wss) if !cfg!(feature = "custom-tls") => {
                 Err(RedirectTargetError::TlsUnavailable)
             }
             _ => Ok(()),
@@ -958,10 +953,7 @@ impl RedirectReference {
         match self.scheme() {
             None => {
                 matches!(transport, Transport::Tcp)
-                    || cfg!(any(
-                        feature = "use-rustls-no-provider",
-                        feature = "use-native-tls"
-                    )) && transport.redirect_identity() == "tls"
+                    || cfg!(feature = "custom-tls") && transport.redirect_identity() == "tls"
             }
             Some(RedirectScheme::Mqtt) => matches!(transport, Transport::Tcp),
             Some(RedirectScheme::Mqtts) => transport.redirect_identity() == "tls",
@@ -1132,9 +1124,9 @@ mod tests {
         Transport::tls(Vec::new(), None, None)
     }
 
-    #[cfg(all(feature = "use-native-tls", not(feature = "use-rustls-no-provider")))]
+    #[cfg(all(feature = "custom-tls", not(feature = "use-rustls-no-provider")))]
     fn test_tls_transport() -> Transport {
-        Transport::tls_with_default_config()
+        Transport::tls_with_config(crate::tls::test_tls_config())
     }
 
     #[cfg(all(feature = "websocket", feature = "use-rustls-no-provider"))]
@@ -1144,11 +1136,11 @@ mod tests {
 
     #[cfg(all(
         feature = "websocket",
-        feature = "use-native-tls",
+        feature = "custom-tls",
         not(feature = "use-rustls-no-provider")
     ))]
     fn test_wss_transport() -> Transport {
-        Transport::wss_with_default_config()
+        Transport::wss_with_config(crate::tls::test_tls_config())
     }
 
     #[test]
@@ -1351,7 +1343,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+    #[cfg(feature = "custom-tls")]
     #[test]
     fn materializes_secure_mqtt_with_explicit_tls() {
         let mqtt = parse_server_references(Some("mqtt://plain.example"))
@@ -1374,10 +1366,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(
-        feature = "websocket",
-        any(feature = "use-rustls-no-provider", feature = "use-native-tls")
-    ))]
+    #[cfg(all(feature = "websocket", feature = "custom-tls"))]
     #[test]
     fn materializes_secure_websocket_with_explicit_tls() {
         let reference = parse_server_references(Some("wss://secure.example/mqtt?tenant=green"))
@@ -1391,7 +1380,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(feature = "use-rustls-no-provider", feature = "use-native-tls")))]
+    #[cfg(not(feature = "custom-tls"))]
     #[test]
     fn reports_disabled_tls_feature_when_selected() {
         let reference = parse_server_references(Some("mqtts://secure.example"))

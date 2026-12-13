@@ -17,7 +17,7 @@ readme = "README.md"
 name = "rumqttc"
 
 [package.metadata.docs.rs]
-features = ["bounded-publish", "use-rustls", "use-rustls-no-provider", "use-native-tls", "websocket", "proxy", "http-proxy", "socks-proxy", "auth-scram", "url", "stream", "tracing", "tracing-log-compat", "system-srv-resolver"]
+features = ["bounded-publish", "use-rustls", "use-rustls-no-provider", "custom-tls", "rustls-platform-verifier", "websocket", "proxy", "http-proxy", "socks-proxy", "auth-scram", "url", "stream", "tracing", "tracing-log-compat", "system-srv-resolver"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
@@ -31,10 +31,11 @@ default = ["use-rustls"]
 bench-instrumentation = ["mqttbytes-v5/bench-instrumentation"]
 system-srv-resolver = ["dep:hickory-resolver"]
 use-rustls = ["use-rustls-aws-lc"]
-use-rustls-no-provider = ["dep:tokio-rustls", "dep:rustls-webpki", "dep:rustls-pki-types", "dep:rustls-native-certs", "async-tungstenite?/tokio-rustls-native-certs", "rumqttc-core/use-rustls-no-provider"]
+use-rustls-no-provider = ["custom-tls", "dep:tokio-rustls", "dep:rustls-webpki", "dep:rustls-pki-types", "dep:rustls-native-certs", "async-tungstenite?/tokio-rustls-native-certs", "rumqttc-core/use-rustls-no-provider"]
 use-rustls-ring = ["use-rustls-no-provider", "tokio-rustls/ring", "rustls-webpki/ring", "rumqttc-core/use-rustls-ring"]
 use-rustls-aws-lc = ["use-rustls-no-provider", "tokio-rustls/aws_lc_rs", "rustls-webpki/aws-lc-rs", "rumqttc-core/use-rustls-aws-lc"]
-use-native-tls = ["dep:tokio-native-tls", "dep:native-tls", "async-tungstenite?/tokio-native-tls", "rumqttc-core/use-native-tls"]
+custom-tls = ["rumqttc-core/custom-tls"]
+rustls-platform-verifier = ["use-rustls-no-provider", "rumqttc-core/rustls-platform-verifier"]
 websocket = ["dep:async-tungstenite", "dep:futures-io", "rumqttc-core/websocket"]
 proxy = ["http-proxy", "socks-proxy"]
 http-proxy = ["rumqttc-core/http-proxy"]
@@ -71,9 +72,6 @@ rustls-pki-types = { version = "1.14.0", optional = true }
 rustls-native-certs = { version = "0.8.1", optional = true }
 # websockets
 async-tungstenite = { version = "0.35.0", default-features = false, features = ["tokio-runtime", "futures-03-sink"], optional = true }
-# native-tls
-tokio-native-tls = { version = "0.3.1", optional = true }
-native-tls = { version = "0.2.12", optional = true }
 # url
 percent-encoding = { version = "2", optional = true }
 url = { version = "2", default-features = false, optional = true }

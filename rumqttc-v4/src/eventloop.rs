@@ -43,7 +43,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use {std::path::Path, tokio::net::UnixStream};
 
-#[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+#[cfg(feature = "custom-tls")]
 use crate::tls;
 
 #[cfg(feature = "websocket")]
@@ -54,10 +54,7 @@ use {
     http::HeaderValue,
 };
 
-#[cfg(all(
-    any(feature = "use-rustls-no-provider", feature = "use-native-tls"),
-    feature = "websocket"
-))]
+#[cfg(all(feature = "custom-tls", feature = "websocket"))]
 use crate::websockets::split_url_with_default_port;
 
 #[cfg(any(feature = "http-proxy", feature = "socks-proxy"))]
@@ -269,7 +266,7 @@ pub enum ConnectionError {
     #[cfg(feature = "websocket")]
     #[error("Websocket Connect: {0}")]
     WsConnect(#[from] http::Error),
-    #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+    #[cfg(feature = "custom-tls")]
     #[error("TLS: {0}")]
     Tls(#[from] tls::Error),
     #[error("I/O: {0}")]
@@ -2766,11 +2763,7 @@ async fn network_connect(
     options: &MqttOptions,
     network_options: NetworkOptions,
 ) -> Result<Network, ConnectionError> {
-    #[cfg(any(
-        feature = "websocket",
-        feature = "use-rustls-no-provider",
-        feature = "use-native-tls"
-    ))]
+    #[cfg(any(feature = "websocket", feature = "custom-tls"))]
     let connection_deadline = network_options.connection_deadline();
     let transport = options.transport();
 
@@ -2799,10 +2792,7 @@ async fn network_connect(
                 .websocket_url()
                 .ok_or(ConnectionError::BrokerTransportMismatch)?,
         )?,
-        #[cfg(all(
-            any(feature = "use-rustls-no-provider", feature = "use-native-tls"),
-            feature = "websocket"
-        ))]
+        #[cfg(all(feature = "custom-tls", feature = "websocket"))]
         Transport::Wss(_) => split_url_with_default_port(
             options
                 .broker()
@@ -2845,7 +2835,7 @@ async fn network_connect(
             options.max_incoming_packet_size,
             options.max_outgoing_packet_size,
         ),
-        #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
+        #[cfg(feature = "custom-tls")]
         Transport::Tls(tls_config) => {
             let socket = tls::tls_connect_with_deadline(
                 &domain,
@@ -2879,10 +2869,7 @@ async fn network_connect(
                 options.max_outgoing_packet_size,
             )
         }
-        #[cfg(all(
-            any(feature = "use-rustls-no-provider", feature = "use-native-tls"),
-            feature = "websocket"
-        ))]
+        #[cfg(all(feature = "custom-tls", feature = "websocket"))]
         Transport::Wss(tls_config) => {
             let request = prepare_websocket_request(
                 options,

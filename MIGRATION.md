@@ -306,23 +306,29 @@ options.set_transport(Transport::tls_with_config(
 ));
 ```
 
-When native TLS is enabled:
+### Migrating from `use-native-tls`
 
-```rust,ignore
-use rumqttc::{MqttOptions, TlsConfiguration, Transport};
+Rustls is now the built-in TLS engine in the v4 and v5 Rust clients and the
+`rumqttc-next` facade.
 
-let mut options = MqttOptions::new("tls-client", ("broker.example.com", 8883));
-options.set_transport(Transport::tls_with_config(
-    TlsConfiguration::default_native(),
-));
-```
-
-If both rustls and native-tls are enabled in a dependency graph,
-`TlsConfiguration` deliberately does not implement `Default`. Cargo features
-are additive, so a transitive dependency can produce this combination even
-when the application did not enable both features directly. Choose the backend
-explicitly with `TlsConfiguration::default_rustls()`,
-`TlsConfiguration::default_native()`, or a concrete custom configuration.
+- Replace `default_native()` with `try_default_rustls()` for system CA trust.
+  For OS certificate policy on supported platforms, enable
+  `rustls-platform-verifier` and use `try_rustls_with_platform_verifier(None)`.
+- The default Rustls build negotiates TLS 1.3. For a TLS 1.2-only broker,
+  explicitly enable `tokio-rustls/tls12` in your application as shown in the
+  [TLS recipe](docs/recipes/tls.md#tls-12-brokers), or keep your native engine
+  through `custom-tls`. This applies to both Rustls trust configurations.
+- Replace `simple_native(...)` with `try_rustls_with_pem_roots(...)` for
+  PEM-only CA trust. To preserve system CA trust alongside your custom CA,
+  build a Rustls `ClientConfig` with both sets of roots and pass it through
+  `TlsConfiguration::Rustls`. To migrate a PKCS#12 identity, provision its
+  certificate chain and private key as PEM.
+- Replace `TlsConfiguration::NativeConnector` with
+  `TlsConfiguration::Connector(Arc::new(adapter))` when a deployment requires
+  a native TLS engine. Enable `custom-tls` with default Cargo features disabled
+  to supply an engine without pulling in Rustls. Implement
+  `TlsHandshakeConnector` using the existing connected stream, verify the
+  supplied server name, and finish authentication before returning the stream.
 
 ## WebSocket and WSS
 

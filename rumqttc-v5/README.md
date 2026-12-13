@@ -381,41 +381,27 @@ independent A/AAAA resolution or start connecting before system resolution finis
 
 ## TLS Support
 
-rumqttc supports two TLS backends:
-
-- **`use-rustls`** (default): Uses [rustls](https://github.com/rustls/rustls) with `aws-lc` as the crypto provider and native platform certificates
-- **`use-native-tls`**: Uses the platform's native TLS implementation (Secure Transport on macOS, `SChannel` on Windows, OpenSSL on Linux)
-
-### TLS Feature Flags
+Rustls is the built-in TLS backend. The default `use-rustls` feature selects
+AWS-LC and uses system CA certificates with `WebPKI` for verification.
 
 | Feature | Description |
 |---------|-------------|
-| `use-rustls` | Enable rustls with `aws-lc` provider (recommended default) |
-| `use-rustls-no-provider` | Enable rustls without selecting a crypto provider |
-| `use-rustls-aws-lc` | Enable rustls with `aws-lc` provider |
-| `use-rustls-ring` | Enable rustls with `ring` provider |
-| `use-native-tls` | Enable native-tls backend |
+| `use-rustls` | Enable Rustls with AWS-LC by default |
+| `use-rustls-no-provider` | Enable Rustls with an application-selected crypto provider |
+| `use-rustls-aws-lc` | Enable Rustls with AWS-LC |
+| `use-rustls-ring` | Enable Rustls with ring |
+| `rustls-platform-verifier` | Enable opt-in OS certificate verification with Rustls |
+| `custom-tls` | Enable application-supplied TLS connectors, including builds without Rustls |
 
-`use-rustls-aws-lc` and `use-rustls-ring` are mutually exclusive. Enabling both results in a compile error.
+`use-rustls-aws-lc` and `use-rustls-ring` are mutually exclusive.
+Use `TlsConfiguration::try_rustls_with_platform_verifier(...)` to select OS
+certificate verification explicitly. For a custom TLS engine, implement
+`TlsHandshakeConnector` and pass `TlsConfiguration::Connector` to
+`Transport::tls_with_config(...)` or `MqttOptions::websocket_with_tls_config(...)`.
+The WebSocket handshake runs after the selected TLS handshake.
 
-### Important: Using Both TLS Features
-
-When both `use-rustls-no-provider` and `use-native-tls` features are enabled:
-
-- `TlsConfiguration` does not implement `Default`; this prevents an ambiguous
-  backend choice after Cargo feature unification
-- Configure TLS explicitly with `MqttOptions::set_transport(Transport::tls_with_config(...))`
-- Prefer `MqttOptions::websocket_with_tls_config("client-id", "wss://...", tls_config)` for secure websockets
-- For lower-level overrides, `Broker::websocket("ws://...")` plus `MqttOptions::set_transport(Transport::wss_with_config(...))` remains supported
-
-Secure websocket connections upgrade the TCP stream using the selected `TlsConfiguration` before the websocket handshake, so backend selection follows the provided TLS configuration.
-
-In dual-backend dependency graphs, avoid relying on `TlsConfiguration::default()`, because default backend selection must be explicit.
-Use `TlsConfiguration::default_rustls()` or `TlsConfiguration::default_native()` (when available) or pass an explicit configuration to
-`Transport::tls_with_config(...)` / `Transport::wss_with_config(...)`.
-
-Native-tls WSS can use platform roots via `TlsConfiguration::default_native()` or a custom CA / identity via
-`TlsConfiguration::simple_native(...)`.
+See the [TLS recipes](../docs/recipes/tls.md) for trust policies and client
+certificate configuration.
 
 ### WebSocket Broker Targets
 

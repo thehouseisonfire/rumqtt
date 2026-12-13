@@ -1,16 +1,10 @@
-#![cfg(any(
-    feature = "use-rustls-ring",
-    feature = "use-rustls-aws-lc",
-    feature = "use-native-tls"
-))]
+#![cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
 
 use bytes::BytesMut;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, PKCS_RSA_SHA256,
 };
-#[cfg(feature = "use-native-tls")]
-use rumqttc::TlsConfiguration;
 use rumqttc::mqttbytes::v5::{ConnAck, ConnAckProperties, ConnectReturnCode, Packet};
 use rumqttc::{
     ConnectionError, Event, EventLoop, MqttOptions, RedirectDecision, RedirectFailure,
@@ -25,8 +19,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-#[cfg(feature = "use-native-tls")]
-use tokio_native_tls::{TlsAcceptor as NativeTlsAcceptor, native_tls::Identity};
 #[cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
 use tokio_rustls::{
     TlsAcceptor as RustlsTlsAcceptor,
@@ -261,30 +253,6 @@ async fn spawn_rustls_server(
     (port, task)
 }
 
-#[cfg(feature = "use-native-tls")]
-fn native_acceptor(cert: &[u8], key: &[u8]) -> NativeTlsAcceptor {
-    let identity = Identity::from_pkcs8(cert, key).unwrap();
-    NativeTlsAcceptor::from(tokio_native_tls::native_tls::TlsAcceptor::new(identity).unwrap())
-}
-
-#[cfg(feature = "use-native-tls")]
-async fn spawn_native_server(
-    acceptor: NativeTlsAcceptor,
-    code: ConnectReturnCode,
-) -> (u16, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        if let Ok(mut stream) = acceptor.accept(stream).await
-            && read_connect(&mut stream).await.is_ok()
-        {
-            stream.write_all(&connack(code, None)).await.unwrap();
-        }
-    });
-    (port, task)
-}
-
 async fn assert_success(mut eventloop: EventLoop, tasks: Vec<tokio::task::JoinHandle<()>>) {
     drive_redirect(&mut eventloop).await;
     assert!(matches!(
@@ -360,59 +328,6 @@ async fn rustls_mqtt_failure_does_not_advance_srv_candidates() {
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let options = options(
         Transport::tls(certs.ca_pem, None, None),
-        origin_port,
-        &[
-            (SECOND.to_owned(), first_port),
-            ("unused.secure.test".to_owned(), 9),
-        ],
-        attempts.clone(),
-    );
-    assert_mqtt_failure(EventLoop::new(options, 10), vec![origin, first]).await;
-    assert_eq!(attempts.lock().unwrap().len(), 2);
-}
-
-#[cfg(feature = "use-native-tls")]
-#[tokio::test]
-async fn native_tls_authenticates_the_srv_target_and_retries_identity_failure() {
-    let certs = certificates();
-    let (origin_port, origin) = spawn_origin().await;
-    let (first_port, first) = spawn_native_server(
-        native_acceptor(&certs.owner_cert_pem, &certs.owner_key_pem),
-        ConnectReturnCode::Success,
-    )
-    .await;
-    let (second_port, second) = spawn_native_server(
-        native_acceptor(&certs.target_cert_pem, &certs.target_key_pem),
-        ConnectReturnCode::Success,
-    )
-    .await;
-    let attempts = Arc::new(Mutex::new(Vec::new()));
-    let options = options(
-        Transport::tls_with_config(TlsConfiguration::simple_native(certs.ca_pem, None)),
-        origin_port,
-        &[
-            (FIRST.to_owned(), first_port),
-            (SECOND.to_owned(), second_port),
-        ],
-        attempts.clone(),
-    );
-    assert_success(EventLoop::new(options, 10), vec![origin, first, second]).await;
-    assert_eq!(attempts.lock().unwrap().len(), 3);
-}
-
-#[cfg(feature = "use-native-tls")]
-#[tokio::test]
-async fn native_tls_mqtt_failure_does_not_advance_srv_candidates() {
-    let certs = certificates();
-    let (origin_port, origin) = spawn_origin().await;
-    let (first_port, first) = spawn_native_server(
-        native_acceptor(&certs.target_cert_pem, &certs.target_key_pem),
-        ConnectReturnCode::NotAuthorized,
-    )
-    .await;
-    let attempts = Arc::new(Mutex::new(Vec::new()));
-    let options = options(
-        Transport::tls_with_config(TlsConfiguration::simple_native(certs.ca_pem, None)),
         origin_port,
         &[
             (SECOND.to_owned(), first_port),

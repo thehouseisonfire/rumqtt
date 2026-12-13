@@ -1062,7 +1062,7 @@ async fn wrap_client(
             .add_root_certificate(native_tls::Certificate::from_pem(&fixture.roots).unwrap())
             .min_protocol_version(Some(native_tls::Protocol::Tlsv13))
             .max_protocol_version(Some(native_tls::Protocol::Tlsv13));
-        let config = rumqttc_core::TlsConfiguration::NativeConnector(builder.build().unwrap());
+        let config = super::native_tls_io::configuration(builder.build().unwrap());
         rumqttc_core::tls_connect("localhost", 8883, &config, stream)
             .await
             .map_err(io::Error::other)
@@ -1198,7 +1198,7 @@ fn native_config(fixture: &Fixture) -> rumqttc_core::TlsConfiguration {
         .add_root_certificate(native_tls::Certificate::from_pem(&fixture.roots).unwrap())
         .min_protocol_version(Some(native_tls::Protocol::Tlsv13))
         .max_protocol_version(Some(native_tls::Protocol::Tlsv13));
-    rumqttc_core::TlsConfiguration::NativeConnector(builder.build().unwrap())
+    super::native_tls_io::configuration(builder.build().unwrap())
 }
 fn tls_config(fixture: &Fixture, reactor: Option<&Arc<Reactor>>) -> rumqttc_core::TlsConfiguration {
     reactor.map_or_else(
