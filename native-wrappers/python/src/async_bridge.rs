@@ -49,7 +49,7 @@ impl generic::ContextExt for Runtime {
     }
 }
 
-pub(crate) fn future_into_py<F, T>(py: Python<'_>, future: F) -> PyResult<Bound<'_, PyAny>>
+pub fn future_into_py<F, T>(py: Python<'_>, future: F) -> PyResult<Bound<'_, PyAny>>
 where
     F: Future<Output = PyResult<T>> + Send + 'static,
     T: for<'py> IntoPyObject<'py> + Send + 'static,
@@ -63,7 +63,7 @@ where
 }
 
 #[pyfunction]
-pub(crate) fn stop_async_delivery(py: Python<'_>) {
+pub fn stop_async_delivery(py: Python<'_>) {
     // Active completion callbacks may still be waiting for the GIL.
     py.detach(|| {
         *DELIVER_COMPLETIONS
