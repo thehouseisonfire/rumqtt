@@ -141,9 +141,8 @@ async def main():
     producers = [asyncio.create_task(busy_publish()) for _ in range(8)] if scenario == "hotspot" else []
     started = time.perf_counter_ns()
     if scenario == "reconnect":
-        # Use each client's native event stream to await the next connection generation.
-        for client in clients:
-            await until_event(client, "connected")
+        # Drain each bounded queue while other clients are still reconnecting.
+        await asyncio.gather(*(until_event(client, "connected") for client in clients))
     elif scenario == "idle":
         await asyncio.sleep(0.2)
     else:

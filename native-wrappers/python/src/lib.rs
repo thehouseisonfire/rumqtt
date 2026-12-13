@@ -1,3 +1,4 @@
+mod async_bridge;
 mod client;
 mod command;
 mod completion;
@@ -124,6 +125,7 @@ fn rumqttc_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
     module.add_class::<client::NativeMqttClient>()?;
     module.add_class::<completion::NativeCompletion>()?;
+    module.add_function(wrap_pyfunction!(async_bridge::stop_async_delivery, module)?)?;
     #[cfg(feature = "benchmark-testing")]
     module.add("_TOKIO_BLOCKING_THREADS", configured_blocking_threads)?;
     #[cfg(feature = "benchmark-testing")]

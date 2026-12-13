@@ -61,8 +61,8 @@ machine-readable output and does not replace the documented official profile.
 | Work per round | 5,000 QoS 1 self-publishes in four-message waves |
 | Reconnects | After warm-up round 5 and measured rounds 5, 10, 15, and 20 |
 | Subscription churn | One temporary-topic subscribe/SUBACK and unsubscribe/UNSUBACK per round |
-| Continuous sampling | `memory.current` nominally every 100 ms |
-| Boundary measurement | Verify logical idle; settle 250 ms; median of five subsequent samples |
+| Continuous sampling | `memory.current` with a 50 ms pause between sampling iterations |
+| Boundary measurement | Verify logical idle; settle 250 ms on the host boot clock; median of five subsequent samples |
 | Repetitions | Three fresh runs per client |
 
 Mosquitto uses the same configuration and pinned image as the low-memory

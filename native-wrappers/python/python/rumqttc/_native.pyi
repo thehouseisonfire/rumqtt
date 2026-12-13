@@ -1,5 +1,7 @@
 from collections.abc import Awaitable
 
+def stop_async_delivery() -> None: ...
+
 class NativeCompletion:
     @property
     def operation_id(self) -> int: ...

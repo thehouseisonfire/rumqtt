@@ -53,6 +53,8 @@
   latency.
 - Wrapper-core: Reclaim string panic payloads caught at custom transport boundaries
   while keeping opaque host payload destructors outside driver teardown.
+- Python: Stop native asyncio completion delivery before interpreter teardown
+  to prevent a crash when connection or event observations are still pending.
 - Wrapper validation: Load the Windows certificate provider explicitly in each
   platform trust fixture command, including preflight checks and cleanup. Gate
   the native integration overflow burst on observed subscription completion and

@@ -7,6 +7,8 @@ readonly BROKER_CONFIG="$ROOT_DIR/tests/low-memory/mosquitto.conf"
 readonly REPORT_TOOL="$ROOT_DIR/tests/low-memory/memory_stability_report.py"
 readonly BROKER_IMAGE="eclipse-mosquitto:2.0.22@sha256:212f89e1eaeb2c322d6441b64396e3346026674db8fa9c27beac293405c32b3c"
 readonly WARMUP_ROUNDS=5
+readonly SAMPLE_INTERVAL_MS=50
+printf -v sample_interval_seconds '0.%03d' "$SAMPLE_INTERVAL_MS"
 
 client_selection="both"
 repeat=3
@@ -173,7 +175,7 @@ printf '%s\n' \
     "  \"messages_per_round\": $messages_per_round," \
     "  \"memory_limit_bytes\": $memory_bytes," \
     '  "memory_swap_limit_bytes": 0,' \
-    '  "sample_interval_ms": 100,' \
+    "  \"sample_interval_ms\": $SAMPLE_INTERVAL_MS," \
     '  "round_settle_ms": 250,' \
     '  "round_sample_count": 5' \
     '}' >"$results_dir/config.json"
@@ -248,6 +250,13 @@ log_field() {
     }' <<<"$line"
 }
 
+# Use Linux boot time for elapsed measurements. The wall clock can step during a run.
+read_uptime_ms() {
+    local uptime
+    read -r uptime _ </proc/uptime
+    printf -v "$1" '%d' "$((10#${uptime%.*} * 1000 + 10#${uptime#*.} * 10))"
+}
+
 run_client() {
     local protocol="$1"
     local image="$2"
@@ -267,6 +276,7 @@ run_client() {
     local pid=""
     local start_ms
     local end_ms
+    local sample_ms
     local elapsed
     local unix_ms
     local current
@@ -324,7 +334,7 @@ run_client() {
         --env "MESSAGES_PER_ROUND=$messages_per_round" \
         "$image" >/dev/null
 
-    start_ms="$(date +%s%3N)"
+    read_uptime_ms start_ms
     docker start "$container" >/dev/null
     docker logs --follow "$container" >"$client_log" 2>&1 &
     log_pid=$!
@@ -354,7 +364,8 @@ run_client() {
 
     while [[ -n "$pid" && -d "/proc/$pid" ]]; do
         unix_ms="$(date +%s%3N)"
-        elapsed=$((unix_ms - start_ms))
+        read_uptime_ms sample_ms
+        elapsed=$((sample_ms - start_ms))
         if [[ -n "$cgroup_path" && -r "$cgroup_path/memory.current" ]]; then
             current="$(<"$cgroup_path/memory.current")"
             printf '%s,%s,%s\n' "$elapsed" "$unix_ms" "$current" >>"$samples"
@@ -401,7 +412,8 @@ run_client() {
                 fi
             fi
         done
-        sleep 0.1
+        # Leave time for log processing and cgroup snapshots within the settled sampling window.
+        sleep "$sample_interval_seconds"
     done
 
     wait "$wait_pid" || true
@@ -409,7 +421,7 @@ run_client() {
     for restart_pid in "${restart_pids[@]}"; do
         wait "$restart_pid" || true
     done
-    end_ms="$(date +%s%3N)"
+    read_uptime_ms end_ms
     exit_code="$(<"$run_dir/exit-code.txt")"
     oom_killed="$(docker inspect --format '{{.State.OOMKilled}}' "$container")"
     docker inspect "$container" >"$run_dir/docker-inspect.json"

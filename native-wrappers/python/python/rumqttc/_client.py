@@ -88,6 +88,7 @@ def _abandon(native: _native.NativeMqttClient) -> None:
 def _shutdown_clients() -> None:
     global _finalizing
     _finalizing = True
+    _native.stop_async_delivery()
     clients = list(_live_clients)
     for client in clients:
         client._native.abandon()

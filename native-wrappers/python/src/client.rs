@@ -289,7 +289,7 @@ pub fn future<F>(py: Python<'_>, state: Arc<State>, value: F) -> PyResult<Bound<
 where
     F: std::future::Future<Output = String> + Send + 'static,
 {
-    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+    crate::async_bridge::future_into_py(py, async move {
         Ok(AssertUnwindSafe(value)
             .catch_unwind()
             .await
@@ -306,7 +306,7 @@ where
         + Send
         + 'static,
 {
-    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+    crate::async_bridge::future_into_py(py, async move {
         Ok(AssertUnwindSafe(value)
             .catch_unwind()
             .await

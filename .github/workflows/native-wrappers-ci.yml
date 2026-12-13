@@ -465,9 +465,9 @@ jobs:
         run: |
           cmake -S c/tests/native -B target/rumqttc-c-native-valgrind
           cmake --build target/rumqttc-c-native-valgrind
-          leak_tests='rumqttc-native-(integration|stress|store-ownership|auth-overlap|'
-          leak_tests+='callback-races|event-queue|event-properties|wire-options|auth$|'
-          leak_tests+='close-options|store-write-failure|custom-transport)'
+          leak_tests='^rumqttc-native-(integration|stress|store-ownership|auth-overlap|'
+          leak_tests+='callback-races|event-queue|event-properties|wire-options|auth|'
+          leak_tests+='close-options|store-write-failure|custom-transport)$'
           ctest --test-dir target/rumqttc-c-native-valgrind -R "$leak_tests" --output-on-failure
 
       - name: Clean up platform trust after interrupted fixtures
@@ -536,9 +536,9 @@ jobs:
         run: |
           cmake -S c/tests/native -B target/rumqttc-c-native-leaks
           cmake --build target/rumqttc-c-native-leaks
-          leak_tests='rumqttc-native-(integration|stress|store-ownership|auth-overlap|'
-          leak_tests+='callback-races|event-queue|event-properties|wire-options|auth$|'
-          leak_tests+='close-options|store-write-failure|custom-transport)'
+          leak_tests='^rumqttc-native-(integration|stress|store-ownership|auth-overlap|'
+          leak_tests+='callback-races|event-queue|event-properties|wire-options|auth|'
+          leak_tests+='close-options|store-write-failure|custom-transport)$'
           ctest --test-dir target/rumqttc-c-native-leaks -R "$leak_tests" --output-on-failure
 
       - name: Build and run sanitized native suite (Windows)
