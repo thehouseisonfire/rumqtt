@@ -12,10 +12,11 @@ rumqttc-v5-next = { version = "0.34.0-alpha", features = ["socks-proxy"] }
 Enable the `http-proxy` feature. Configure `MqttOptions::set_proxy(...)` with a
 proxy constructor and optional credentials.
 
-For HTTP and HTTPS proxies, configure internationalized broker names in their
-ASCII (IDNA) form. Use `xn--caf-dma.example` as the broker host for
-`café.example`. CONNECT rejects raw Unicode broker names before sending the
-request to the proxy.
+For TCP broker targets, HTTP and HTTPS CONNECT forward names such as
+`café.example` to proxies that accept raw UTF-8 hostnames. Use the ASCII
+(IDNA) form `xn--caf-dma.example` for proxies that require it or when using
+the built-in Rustls backend for broker TLS. WebSocket broker URLs always
+require ASCII hostnames, for example `ws://xn--caf-dma.example/mqtt`.
 
 Compile-checked examples:
 

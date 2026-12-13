@@ -55,8 +55,9 @@ struct ProxyCredentials {
 
 /// Configuration for an HTTP, HTTPS, or SOCKS5 proxy.
 ///
-/// For HTTP and HTTPS proxies, configure internationalized broker names in
-/// ASCII (IDNA) form, such as `xn--caf-dma.example` for `café.example`.
+/// HTTP and HTTPS CONNECT send Unicode broker names as UTF-8 to proxies that
+/// accept them. For broader interoperability, use the ASCII (IDNA) form, such
+/// as `xn--caf-dma.example` for `café.example`.
 #[derive(Clone)]
 pub struct Proxy {
     kind: ProxyKind,

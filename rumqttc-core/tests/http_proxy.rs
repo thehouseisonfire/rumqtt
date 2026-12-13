@@ -115,6 +115,17 @@ async fn connect_preserves_uri_registered_names() {
 }
 
 #[tokio::test]
+async fn connect_preserves_raw_unicode_broker_names() {
+    for host in ["café.example", "cafe\u{0301}.example", "例え.テスト"] {
+        assert!(
+            proxy_exchange(host, host, b"HTTP/1.1 200 OK\r\n\r\n")
+                .await
+                .is_ok()
+        );
+    }
+}
+
+#[tokio::test]
 async fn connect_preserves_scoped_ipv6_targets() {
     for (host, expected_host) in [
         ("[fe80::1%25]", "[fe80::1%25]"),
@@ -190,7 +201,15 @@ async fn invalid_targets_never_write_a_connect_request() {
         "broker?query",
         "broker#fragment",
         "broker name",
-        "café.example",
+        "café.example:1883",
+        "café.example/path",
+        "café@example",
+        "[café.example]",
+        "café\u{00a0}example",
+        "café\u{2028}example",
+        "café\u{009f}example",
+        "café%2é.example",
+        "café\r\nX-Injected: yes",
         "broker%2",
         "broker%ZZ",
         "broker\r\nX-Injected: yes",

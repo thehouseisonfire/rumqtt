@@ -9,7 +9,7 @@ use crate::DynAsyncReadWrite;
 
 const MAX_RESPONSE_BYTES: usize = 4096;
 const MAX_RESPONSE_HEADERS: usize = 16;
-const URI_SUB_DELIMITERS: &[u8] = b"!$&'()*+,;=";
+const URI_SUB_DELIMITERS: &str = "!$&'()*+,;=";
 
 /// Failure while establishing an HTTP CONNECT tunnel.
 #[derive(Debug, thiserror::Error)]
@@ -39,8 +39,14 @@ pub(super) async fn connect(
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    // RFC 3986 registered names permit these sub-delimiters.
-    let authority = if is_uri_name(host, URI_SUB_DELIMITERS) {
+    // Some proxies accept raw UTF-8 broker names in the CONNECT authority.
+    let authority = if is_name(host, |character| {
+        if character.is_ascii() {
+            is_unreserved_or_sub_delimiter(character)
+        } else {
+            !character.is_whitespace() && !character.is_control()
+        }
+    }) {
         format!("{host}:{port}")
     } else if is_ipv6_literal(ipv6) {
         format!("[{ipv6}]:{port}")
@@ -80,35 +86,35 @@ fn is_ipv6_literal(host: &str) -> bool {
 
     // Raw zones can contain URI sub-delimiters, for example in "%eth+0".
     // A bare "%25" can be the raw numeric scope 25.
-    (!zone.is_empty()
-        && zone
-            .bytes()
-            .all(|byte| is_unreserved(byte) || URI_SUB_DELIMITERS.contains(&byte)))
+    (!zone.is_empty() && zone.chars().all(is_unreserved_or_sub_delimiter))
         || zone
             .strip_prefix("25")
-            .is_some_and(|zone| is_uri_name(zone, b""))
+            .is_some_and(|zone| is_name(zone, is_unreserved))
 }
 
-const fn is_unreserved(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+const fn is_unreserved(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '-' | '.' | '_' | '~')
 }
 
-fn is_uri_name(name: &str, sub_delimiters: &[u8]) -> bool {
+fn is_unreserved_or_sub_delimiter(character: char) -> bool {
+    is_unreserved(character) || URI_SUB_DELIMITERS.contains(character)
+}
+
+fn is_name(name: &str, allow_character: impl Fn(char) -> bool) -> bool {
     if name.is_empty() {
         return false;
     }
 
-    let mut bytes = name.as_bytes();
-    while let Some((&byte, rest)) = bytes.split_first() {
-        bytes = match (byte, rest) {
-            (b'%', [high, low, tail @ ..])
-                if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() =>
-            {
-                tail
-            }
-            _ if is_unreserved(byte) || sub_delimiters.contains(&byte) => rest,
+    let mut characters = name.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '%' => match (characters.next(), characters.next()) {
+                (Some(high), Some(low)) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {}
+                _ => return false,
+            },
+            _ if allow_character(character) => {}
             _ => return false,
-        };
+        }
     }
     true
 }

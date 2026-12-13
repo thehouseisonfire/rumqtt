@@ -16,9 +16,9 @@
   tunnel bytes received alongside the response headers. CONNECT accepts URI
   registered names and tolerates leading empty lines in proxy responses.
   Proxies that support scoped IPv6 destinations receive the configured zone
-  identifier, including raw names such as `%eth+0`. Configure
-  internationalized broker names in ASCII (IDNA) form,
-  such as `xn--caf-dma.example` for `café.example`. `ProxyError::Http` now carries
+  identifier, including raw names such as `%eth+0`. CONNECT forwards Unicode
+  broker names as UTF-8 for proxies that accept them. Use the ASCII (IDNA) form
+  for broader interoperability. `ProxyError::Http` now carries
   `rumqttc_core::HttpProxyError`.
 
 - **Breaking change for synchronous Rust v4/v5 clients.** `Connection::recv_timeout()`
