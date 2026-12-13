@@ -161,6 +161,10 @@ Linux verification:
   example was skipped because that C library feature was disabled. The run allowed
   one retry per test, but no retries were needed.
 
-macOS/Windows execution remains pending. Activation on an idle connection with
-keepalive disabled may remain pending indefinitely; snapshots make that state
-observable. Connection profiles activate before the next natural origin attempt.
+The native runtime limits and batching tests and the configuration rotation
+example also passed on macOS and Windows at `a33db31c`.
+[Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)
+
+Activation on an idle connection with keepalive disabled may remain pending
+indefinitely. Snapshots expose that state. Connection profiles activate before
+the next natural origin attempt.

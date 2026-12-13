@@ -170,8 +170,9 @@ Validation on Linux:
 - `native-wrappers/c/tests/abi/check.sh all`, documentation generation, Rust
   formatting, and all 221 optional error-output coverage checks passed.
 
-Windows/macOS execution is left to the existing CI platform matrix, which now
-also requires the enabled native logging consumer to run successfully.
+The native logging consumer and example also passed with logging enabled on
+macOS and Windows at `a33db31c`.
+[Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)
 
 The isolation follow-up passed all 38 v4/v5 client feature-test and standard
 feature-lint configurations. CI now rejects `wrapper-tracing` in standalone

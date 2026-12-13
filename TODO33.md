@@ -22,9 +22,9 @@ reconciliation across both placements, with separate task and runtime teardown.
 
 The measured Linux resource benefit justifies opt-in shared execution for
 many-client workloads. Dedicated execution remains available for its simpler
-ownership and scheduling isolation. The decision and latency regressions are
-recorded in [the execution comparison](native-wrappers/wrapper-core/benches/execution.md);
-macOS/Windows measurements remain pending.
+ownership and scheduling isolation. The decision, latency tradeoffs, and
+cross-platform TCP results are documented in the
+[execution comparison](native-wrappers/wrapper-core/benches/execution.md).
 
 ## Implementation requirements
 
@@ -77,9 +77,11 @@ macOS/Windows measurements remain pending.
 
 ## Verification and completion
 
-- [ ] Compare both protocols at 1, 10, 100, and 1,000 clients using TODO10's
-  resource, throughput, fairness, and teardown methodology. Include blocking-pool
-  threads and supported operating systems; record regressions as well as benefits.
+- [x] Compare both protocols at 1, 10, 100, and 1,000 clients over TCP on Linux,
+  macOS, and Windows using release C and asyncio consumers. Record resource use,
+  throughput, latency, and teardown, including workloads with a hot client.
+- [ ] Extend the comparison to WS/WSS and workloads that exercise the blocking
+  pool. Include blocking-worker counts and record regressions as well as benefits.
 - [x] Verify capacity, shutdown/start races, failed start, task panic/cancellation,
   callback retention, release ordering, final-owner cleanup, and repeated creation
   without leaked tasks or workers. Verify timeout followed by successful teardown.
@@ -132,10 +134,8 @@ shared-placement behavioral suites, native ownership/unload consumers and
 mixed-protocol example are implemented. Dedicated execution remains the default.
 The Python shared selector exists only in `benchmark-testing` builds.
 [Execution measurements](native-wrappers/wrapper-core/benches/execution.md)
-record the architecture comparison and the remaining platform evidence. CI
-runs shared behavior and real C/asyncio resource workloads on Linux, macOS and
-Windows. Linux release measurements cover both protocols and 1/10/100/1,000
-clients through real C and public asyncio consumers, including the private shard
-comparison. Unexecuted macOS/Windows measurements and local WS/WSS listener
-measurements remain outstanding evidence, even though their workflow and harness
-are implemented. The platform-wide verification checkbox therefore stays open.
+record the Linux architecture comparison, including the private shard prototype.
+CI retains raw TCP samples for dedicated and shared execution on Linux, macOS,
+and Windows. The runs cover both MQTT versions at 1, 10, 100, and 1,000 clients.
+WS/WSS and workloads that exercise the blocking pool still need measurement.
+[CI run and artifacts](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)

@@ -15427,7 +15427,7 @@
       ],
       "disposition": "partial",
       "rationale": "The readiness surface is adapted through the listed C APIs; individual exact field projections are recorded separately.",
-      "restrictions": "Experimental disabled-by-default feature. C owns notification contexts and borrowed/duplicated platform handles; notifications do not consume results or drive MQTT. Original performance gate remains unmet; native non-Linux execution is outstanding.",
+      "restrictions": "Experimental opt-in feature. C owns notification contexts and exposes borrowed or duplicated platform handles. Readiness signals without consuming observations or driving MQTT.",
       "evidence": [
         {
           "path": "native-wrappers/c/tests/native/native_readiness.c",
@@ -22284,7 +22284,7 @@
       ],
       "disposition": "partial",
       "rationale": "Remaining readiness C declarations adapt the named core contracts; they do not establish Rust representation equivalence.",
-      "restrictions": "Experimental disabled-by-default feature. C owns notification contexts and borrowed/duplicated platform handles; notifications do not consume results or drive MQTT. Original performance gate remains unmet; native non-Linux execution is outstanding.",
+      "restrictions": "Experimental opt-in feature. C owns notification contexts and exposes borrowed or duplicated platform handles. Readiness signals without consuming observations or driving MQTT.",
       "evidence": [
         {
           "path": "native-wrappers/c/tests/native/native_readiness.c",
@@ -23024,7 +23024,7 @@
       "name": "Experimental host readiness",
       "disposition": "partial",
       "rationale": "Disabled-by-default readiness integrates observation handles without driving MQTT.",
-      "validation_limits": "Linux correctness/ABI validation; original throughput/p99 gates remain unmet, with macOS/Windows execution outstanding."
+      "validation_limits": "Native C consumers, examples, and ABI checks passed on Linux, macOS, and Windows. The throughput/p99 gate and native stalled-reactor coverage remain open."
     },
     {
       "name": "Incoming IDs and precise protocol observations",
@@ -23054,13 +23054,13 @@
       "name": "Maintained file stores",
       "disposition": "supported",
       "rationale": "Optional maintained stores and inactive-key administration are implemented with leases, bounded work and joined teardown.",
-      "validation_limits": "Local validation; native Windows/macOS execution remains pending CI."
+      "validation_limits": "Native restart, Rust/C interoperability, example, and unload tests passed on Linux, macOS, and Windows. Filesystem guarantees are platform-specific."
     },
     {
       "name": "Owned immutable C publish buffers",
       "disposition": "supported",
       "rationale": "C immutable application-owned buffers are implemented with retained handles, final release callbacks and immediate, tracked and deferred admission through the existing native Bytes publish path. Borrowed-view APIs still copy.",
-      "validation_limits": "Ownership and controlled-transport tests plus native C fixtures provide evidence. Topics/properties still copy; no end-to-end zero-copy or RSS bound is claimed. Platform execution and performance remain separate checks."
+      "validation_limits": "Native C consumers passed on Linux, macOS, and Windows. Performance measurements cover Linux. Topics and properties still copy, and caller-owned storage is outside the logical publish budget."
     },
     {
       "name": "Caller pumping and runtime injection",

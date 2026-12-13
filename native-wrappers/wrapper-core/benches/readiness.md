@@ -279,9 +279,11 @@ runnable readiness example, and unload test all passed without skips. The larger
 rerun in this pass; its historical failure above remains recorded. The C invalidation test now exercises
 paginated collection with an extended record stride and verifies that extension bytes remain untouched.
 
-macOS and Windows adapters cross-compiled, and native tests are wired into their
-CI jobs. Neither platform was executed here. This completion-focused benchmark
-does not measure event bursts, long-lived retained-result memory, realistic
-reactor work, or peer tail latency under a hot source. Those measurements and
-native platform execution remain necessary before closing TODO42's acceptance
-items. No default enablement or performance-gate waiver is implied.
+The macOS and Windows CI jobs at `a33db31c` passed the readiness-enabled native
+consumer, host-loop example, and ABI checks.
+[Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)
+
+[TODO42](../../../TODO42.md#verification-and-completion) still tracks native
+stalled-reactor coverage and measurements for event bursts, long-lived retained
+results, host wake latency, and peer tail latency under a hot source. Readiness
+remains experimental and opt-in.

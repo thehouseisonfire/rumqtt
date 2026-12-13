@@ -87,13 +87,12 @@ change without changing declarations. Focused behavior tests provide that eviden
 
 ## Review scope decisions
 
-Reconcile [TODO41.md](TODO41.md) through [TODO51.md](TODO51.md) against the current
-implementation and evidence. TODO41 and TODO43 through TODO48 are implemented
-with their documented validation limits. TODO42 is experimental opt-in readiness
-with an unmet performance gate; TODO49 is parked, TODO50 is implemented with
-platform execution outstanding, and TODO51 remains planned. Preserve these
-distinctions rather than labeling every item pending or requiring deferred work.
-Planning documents provide context, not executable audit inputs.
+TODO41, TODO43 through TODO48, and the maintained file stores and owned publish
+buffers in TODO50 and TODO51 are implemented. The readiness feature in TODO42
+has passed native consumer checks on Linux, macOS, and Windows. It remains
+experimental and opt-in while its performance gate is open. The application-owned
+TLS connector in TODO49 is parked. The audit reads boundary decisions from the
+reviewed ledger. The TODOs provide context for reviewers.
 
 Preserve the following boundaries when recording the remaining differences:
 

@@ -184,5 +184,7 @@ Validation on Linux:
   implementations were not changed.
 - Rust formatting, optional error-output coverage, and `git diff --check` passed.
 
-macOS/Windows native execution remains in the existing CI platform matrix.
-TODO42 host readiness notifications remain separate work.
+The native deferred-admission consumer also passed on macOS and Windows at
+`a33db31c`. The opt-in host readiness feature in [TODO42](TODO42.md) can signal
+pending-admission outcomes.
+[Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)

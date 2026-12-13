@@ -1,8 +1,7 @@
 # Owned Immutable C Publish Buffers
 
-Status: implemented and validated on Linux. The ownership/performance gate passes.
-Native Windows/macOS execution is configured in the existing CI matrix and has
-not been run locally.
+Owned immutable publish buffers are implemented and passed the ownership and
+performance gate on Linux. The native C consumer also passed on macOS and Windows.
 
 ## Goal
 
@@ -249,6 +248,7 @@ Validation on Linux:
 - The performance evidence validator passes and rejects missing/duplicate samples.
   Rust formatting, Python lint/format checks and `git diff --check` pass.
 
-Windows/macOS execution remains CI evidence to collect, not a local validation
-claim. The public feature is implemented. Application pool/backing storage remains
-host-managed and is not bounded by logical publish counters.
+The native C publish-buffer test passed on macOS and Windows at `a33db31c`.
+The performance measurements were collected on Linux. Application pools and
+backing storage stay host-managed, outside the logical publish budget.
+[Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)

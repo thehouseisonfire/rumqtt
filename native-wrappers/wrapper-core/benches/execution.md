@@ -308,12 +308,18 @@ separate evidence. No hard callback or scheduler deadline is promised.
 Rust behavioral suites pass in dedicated and shared placement, including the
 composed TLS/native-TLS/WebSocket/proxy/ordered-shutdown/tracing profile, with
 real C ownership and unloading tests. Real C/asyncio TLS smoke runs pass for
-both protocols. The local Mosquitto build has no WebSocket listener support;
-WS/WSS listener attempts failed before MQTT traffic and provide no transport
-performance evidence. macOS/Windows release measurements remain pending.
-The three-platform CI workflow is implemented and retains raw artifacts, but
-has not been run from this local workspace. TODO33's platform-wide measurement
-checkbox remains open until that evidence exists.
+both protocols. Local WS/WSS runs stopped before MQTT traffic because that
+Mosquitto build lacks WebSocket listener support.
+
+The [December 13, 2026 execution jobs](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)
+passed on Linux, macOS, and Windows at `148e0661`. Each job ran release C and
+asyncio consumers with dedicated and shared execution over TCP, using both MQTT
+versions, 1/10/100/1,000 clients, and the six workload scenarios. The
+`execution-measurements-*` artifacts contain raw samples from one repetition
+and five rounds per case. The multi-repetition Linux results and private shard
+comparison above provide the evidence used for the architecture decision.
+[TODO33](../../../TODO33.md#verification-and-completion) tracks the remaining
+WS/WSS and blocking-pool measurements.
 
 Local validation also passed workspace Rust tests, all 19 wrapper-core feature
 profiles, the shared composed-feature suite, strict workspace Clippy, native

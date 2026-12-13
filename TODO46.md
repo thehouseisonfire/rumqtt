@@ -1,7 +1,7 @@
 # C First-Connection Observer
 
-Status: implemented, including optional readiness integration. Linux validation
-is complete, with one transient TLS test timeout documented below.
+The C observer and its optional readiness integration are implemented. Native
+consumer tests passed on Linux, macOS, and Windows.
 
 ## Goal
 
@@ -132,9 +132,11 @@ the remaining nine profiles were rerun. Ring initially hit a one-second driver
 join timeout in the unchanged TLS cancellation test
 `deferred_pending_hooks_cancel_without_blocking_driver_join_and_drop_owned_work`.
 That test passed in isolation and the full Ring suite passed on rerun without
-code changes. This transient failure is recorded rather than treated as a clean
-first-pass matrix result. Native macOS/Windows execution is left to the existing
-CI jobs; Linux evidence does not claim execution on those platforms.
+code changes.
+
+The native first-connection and readiness consumers also passed on macOS and
+Windows at `a33db31c`.
+[Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)
 
 Key validation commands (from the repository root):
 

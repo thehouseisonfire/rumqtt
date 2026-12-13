@@ -32,10 +32,11 @@ and another supported architecture; no public shard API is shipped.
 
 [Execution measurements](native-wrappers/wrapper-core/benches/execution.md)
 record raw samples, artifact hashes, methodology, regressions, ownership and
-teardown contracts. Linux measurements are complete; macOS/Windows release
-measurements and local WS/WSS measurements remain outstanding. CI retains
-real C/asyncio artifacts on all three operating systems. This decision supports
-an opt-in mode, not a cross-platform latency promise or replacement of the default.
+teardown contracts. Release-build TCP scaling runs completed on Linux, macOS,
+and Windows through real C and asyncio consumers. WS/WSS measurements are
+still open.
+[CI run and artifacts](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)
+
 Python's shared selector is benchmark-only; production Python/JavaScript startup
 continues to use dedicated execution.
 
@@ -80,7 +81,7 @@ Begin this investigation only after:
 - one consumer exercises an asynchronous host runtime, preferably the
   JavaScript wrapper from `TODO6.md` or a Python asyncio wrapper;
 - one consumer exercises explicit native ownership and teardown, preferably
-  the C wrapper from `TODO7.md`;
+  the [C wrapper](native-wrappers/c/README.md#ownership-and-threading);
 - both wrappers test connect, reconnect, event consumption, graceful close,
   immediate close, forgotten clients, and host finalization; and
 - the dedicated-thread implementation has a repeatable benchmark and resource

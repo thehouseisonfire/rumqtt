@@ -1,8 +1,8 @@
 # Optional C File-Backed Session Stores and Administration
 
-Status: implemented and validated locally. Native Windows/macOS execution remains
-pending CI. Both stages share the same ownership, admission, and joined-teardown
-contracts. See
+Both stages are implemented. Linux, macOS, and Windows passed native restart,
+Rust/C interoperability, example, and unload tests. Both stages share the same
+ownership, admission, and joined-teardown contracts. See
 [`native-wrappers/file-session-stores.md`](native-wrappers/file-session-stores.md)
 for the supported API contract and deployment limits.
 
@@ -148,9 +148,9 @@ administer inactive keys without reimplementing persistence or weakening leases.
 - Duplicate independent opens return `InUse`, including conflicting options.
   Retained handles share the owner. Canonical roots use filesystem identity on
   Unix and Windows; external writers still require application exclusion.
-- `atomic-blob-store` remains at 0.1.2. Its blocking facade runs on explicitly
-  owned file workers; the maintained adapter exposes ordered close. No sibling
-  dependency changes or alternate checkpoint format are introduced.
+- The adapter uses `atomic-blob-store` 0.1.4. Its blocking facade runs on
+  explicitly owned file workers. The maintained adapter exposes ordered close
+  and uses the existing checkpoint format.
 - Store limits count native serialized bytes. Attachment limits also count the
   eight-byte wrapper envelope, which is removed before persistence. Output and
   decoded storage have explicit bounds; reservations adapt to actual checkpoint
@@ -193,13 +193,17 @@ Local validation on Linux:
 - Optional/composed Clippy passes with warnings denied. Default wrapper Clippy
   also passes with pedantic/nursery lints. Native-client each-feature Clippy
   passes all 43 configurations.
-- The unchanged atomic-blob-store 0.1.2 engine passes three save/streaming/clear
-  failpoint tests and its subprocess interruption/commit-state test.
-- The Windows GNU target cross-check passes. Native Windows/macOS restart,
-  cleanup, example and unload execution is configured in CI; it has not been
-  executed locally. Filesystem guarantees remain platform-specific.
+- The original validation used `atomic-blob-store` 0.1.2. That version passed
+  three save/streaming/clear failpoint tests and its subprocess
+  interruption/commit-state test.
+- The Windows GNU target cross-check passed.
 - The six-row checkpoint harness records conversion, save/load latency and
   cumulative allocation cost independently of MQTT/network throughput.
+
+The macOS and Windows CI jobs at `a33db31c` passed the native restart,
+interoperability, example, and unload tests, along with the store cleanup tests
+for each platform. Filesystem guarantees are platform-specific.
+[Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)
 
 Both the client and native-wrapper workspaces pass `cargo check --workspace`;
 optional file-store documentation builds, all three workspaces pass formatting,

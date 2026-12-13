@@ -184,5 +184,7 @@ restoration, resumed/refused tracked QoS 1/2, alias renegotiation, stale manual-
 generations, application SRV selection and sync/async identity changes.
 Native redirect tests also reject expired/invalid profiles before changing
 origin options/store, and prioritize shutdown admitted by a failing callback.
-Cross-platform execution remains pending in existing CI; synchronous callbacks
-still cannot be preempted.
+The native redirect matrix and authority tests also passed on macOS and Windows
+at `a33db31c`. Synchronous redirect callbacks must return promptly because the
+driver cannot preempt them.
+[Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)

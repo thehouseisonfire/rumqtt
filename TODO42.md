@@ -1,9 +1,9 @@
 # C Wrapper Readiness Notifications for Host Event Loops
 
-Status: implemented behind the disabled-by-default `readiness` feature; Linux
-correctness/ABI validation passed. The performance acceptance gate is not met,
-and native macOS/Windows execution remains outstanding. TODO46 connection-observer
-integration is implemented; its validation is recorded in TODO46.
+Readiness is implemented as an experimental, opt-in feature. Native C consumer,
+example, and ABI checks passed on Linux, macOS, and Windows. The performance
+gate and a native stalled-reactor test remain open. First-connection observers
+are covered in [TODO46](TODO46.md).
 
 Direction: retain experimental opt-in support and perform one bounded pass over
 measured administration and host-loop costs. Preserve the original 5% throughput
@@ -19,10 +19,10 @@ reactor without periodic polling or a blocking observer thread per client.
 
 ## Foundation and scope
 
-Core completion, pending-admission, and connection cells already retain results
-and have asynchronous wakeups. Event consumers asynchronously receive from
-separate event and terminal channels; receiving consumes those observations.
-C exposes polling and timed waits but no non-consuming readiness bridge.
+Before readiness, core completion, pending-admission, and connection cells
+already retained results and provided asynchronous wakeups. C exposed polling
+and timed waits. Receiving from the event and terminal channels consumed those
+observations.
 
 Keep MQTT on dedicated or shared managed execution from [TODO33.md](TODO33.md).
 Deliver client-event/terminal, MQTT-completion, and [TODO41.md](TODO41.md)
@@ -122,11 +122,12 @@ is relevant evidence for keeping scheduling and lifecycle machinery small.
   storage, and any overflow rescan. Test pending-handle release while registered,
   final deregistration racing admission, retained results after client destruction,
   and event-source invalidation without keeping execution alive.
-- [ ] Exercise many clients/completions through real POSIX and Windows consumers.
-  Demonstrate no lost work, bounded resources, and peer MQTT progress under a
-  stalled host reactor, including the affected client's backpressure termination.
-  Record actual platform execution separately from wiring; do not claim adapter
-  support from cross-compilation alone.
+- [x] Exercise multiple clients and completions through native POSIX and Windows
+  consumers. The fixture shares one notification context across 12 clients for
+  each MQTT version and execution mode.
+- [ ] Exercise a stalled host reactor through native C consumers. Verify bounded
+  resources, delivery of ready observations, peer MQTT progress, and the stalled
+  client's backpressure termination.
 - [x] Verify descriptor/handle ownership, unload safety, late signal rejection,
   concurrent context close/deregistration, and signal quiescence. Run C/C++ header
   and ABI checks. Successful client join alone does not authorize unloading while
@@ -155,12 +156,15 @@ The complete [C example](native-wrappers/c/examples/readiness.c) and
 [host protocol](native-wrappers/c/README.md#host-event-loop-readiness-optional) cover the
 observation/rearm and teardown sequences.
 
-Linux passed the core feature matrix, C default/minimal/composed test suites,
-native readiness consumer and example, C/C++ header and ABI checks, and the
-three readiness package-consumer profiles. Cross-compilation passed for macOS
-and Windows; actual execution is pending their CI jobs. The broader native
-package suite's `native-auth-invalid` assertion also reproduced against the
-pre-change baseline and remains a separate validation limitation.
+Linux passed the core feature matrix, C default/minimal/composed suites, native
+consumer and example, C/C++ header and ABI checks, and the three readiness
+package-consumer profiles. The macOS and Windows jobs at `a33db31c` also passed
+the feature-enabled native consumer, example, and readiness ABI checks.
+[Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)
+
+During the original Linux validation, the broader native package suite hit a
+`native-auth-invalid` assertion that also reproduced against the pre-change
+baseline.
 
 [Measurements and raw datasets](native-wrappers/wrapper-core/benches/readiness.md)
 record two 80-run Linux comparisons. Active readiness replaced roughly 482–493
@@ -168,9 +172,8 @@ idle polling waits per 500 ms with one OS wait and added two descriptors per
 context without adding threads. The follow-up throughput losses against busy
 polling were 40–48% with one client and 5.8–8.2% with 32 clients, exceeding the
 predefined 5% gate; p99 evidence is also noisy and crosses the predefined gate
-in some cases. The performance checkbox remains open. Event-burst, hot-peer,
-retained-memory, and native platform measurements are still required before
-claiming the plan's acceptance criteria are satisfied.
+in some cases. Event bursts, hot-peer latency, retained memory, and host wake
+latency still need measurement.
 
 The bounded follow-up sizes subscriber storage to observed fan-out while preserving
 the registration, enumeration, and publication/revision/close protocol. Free-slot
@@ -179,6 +182,4 @@ public API or context storage was added.
 The example bounds dispatch and drains ready work before rearming. The benchmark
 keeps the original `active` workload and adds `reactor` and blocking-completion
 comparisons, sparse context capacity, simulated host computation, and active CPU
-accounting. These diagnostics do not replace the original acceptance gates or
-establish actual host wake latency, hot-peer performance, retained-result memory,
-or native macOS/Windows correctness. See the measurement report for evidence.
+accounting. The original acceptance gates still apply to those open measurements.
