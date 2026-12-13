@@ -188,13 +188,10 @@ fn proxy(error: &rumqttc_core::ProxyError, budget: &mut usize) -> Details {
         ),
         #[cfg(feature = "http-proxy")]
         E::Http(error) => {
-            use async_http_proxy::HttpError as H;
-            #[allow(unreachable_patterns)] // Retain UNKNOWN for future dependency variants.
+            use rumqttc_core::HttpProxyError as H;
             match error {
-                H::IoError(error) => {
-                    merge(Details::new(D::Proxy, C::Io), source_details(error, budget))
-                }
-                H::HttpCode200(status) => {
+                H::Io(error) => merge(Details::new(D::Proxy, C::Io), source_details(error, budget)),
+                H::Status(status) => {
                     let mut details = Details::new(
                         D::Proxy,
                         match status {
@@ -206,12 +203,9 @@ fn proxy(error: &rumqttc_core::ProxyError, budget: &mut usize) -> Details {
                     details.http_status = Some(*status);
                     details
                 }
-                H::EndOfFile => Details::new(D::Proxy, C::PeerClosed),
-                H::HttpParseError(_)
-                | H::MaximumResponseHeaderLengthExceeded(_)
-                | H::NoHttpCode
-                | H::NoHttpReason
-                | H::HttpReasonConnectionEstablished(_) => {
+                H::UnexpectedEof => Details::new(D::Proxy, C::PeerClosed),
+                H::InvalidTarget => Details::new(D::Proxy, C::Configuration),
+                H::MalformedResponse | H::ResponseHeadersTooLarge => {
                     Details::new(D::Proxy, C::MalformedPacket)
                 }
                 _ => Details::new(D::Proxy, C::Unknown),

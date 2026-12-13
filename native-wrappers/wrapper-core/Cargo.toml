@@ -32,7 +32,7 @@ use-rustls-ring = ["use-rustls-no-provider", "rumqttc_v4/use-rustls-ring", "rumq
 use-rustls-aws-lc = ["use-rustls-no-provider", "rumqttc_v4/use-rustls-aws-lc", "rumqttc_v5/use-rustls-aws-lc"]
 use-native-tls = ["rumqttc_v4/custom-tls", "rumqttc_v5/custom-tls", "dep:native-tls", "dep:tokio-native-tls", "dep:openssl-sys"]
 websocket = ["rumqttc_v4/websocket", "rumqttc_v5/websocket", "dep:http", "dep:async-tungstenite"]
-http-proxy = ["rumqttc_v4/http-proxy", "rumqttc_v5/http-proxy", "dep:async-http-proxy"]
+http-proxy = ["rumqttc_v4/http-proxy", "rumqttc_v5/http-proxy"]
 socks-proxy = ["rumqttc_v4/socks-proxy", "rumqttc_v5/socks-proxy", "dep:tokio-socks"]
 proxy = ["http-proxy", "socks-proxy"]
 system-srv-resolver = ["rumqttc_v5/system-srv-resolver"]
@@ -51,7 +51,6 @@ file-session-store = ["dep:windows-sys", "windows-sys/Win32_Storage_FileSystem",
 
 [dependencies]
 rumqttc-session-store-file-next = { path = "../../session-store-file/adapter", version = "0.34.0-alpha", default-features = false, features = ["v4", "v5"], optional = true }
-async-http-proxy = { version = "1.2.5", default-features = false, optional = true }
 arc-swap = { version = "1", optional = true }
 fastrand = "2.5"
 async-tungstenite = { version = "0.35", default-features = false, features = ["handshake"], optional = true }

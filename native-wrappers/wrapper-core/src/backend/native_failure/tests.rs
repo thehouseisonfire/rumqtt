@@ -394,14 +394,15 @@ fn reconnect_snapshot_equality_includes_native_evidence() {
 
 #[cfg(feature = "http-proxy")]
 #[test]
-fn http_proxy_status_and_nested_io_have_safe_typed_mappings() {
+fn http_proxy_status_codes_keep_safe_typed_mappings() {
     for (status, code) in [
+        (401, C::ProxyAuthentication),
         (407, C::ProxyAuthentication),
         (403, C::ProxyPolicy),
         (503, C::ProxyUnavailable),
     ] {
         let error = mapped5(rumqttc_v5::ConnectionError::Proxy(
-            rumqttc_core::ProxyError::Http(async_http_proxy::HttpError::HttpCode200(status)),
+            rumqttc_core::ProxyError::Http(rumqttc_core::HttpProxyError::Status(status)),
         ));
         let details = error.native_failure().unwrap();
         assert_eq!(details.http_status, Some(status));

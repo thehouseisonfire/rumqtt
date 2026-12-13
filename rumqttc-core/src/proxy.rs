@@ -4,6 +4,11 @@ use crate::{default_socket_connect, socket_address};
 use std::fmt;
 use std::io;
 
+#[cfg(feature = "http-proxy")]
+mod http;
+#[cfg(feature = "http-proxy")]
+pub use http::HttpProxyError;
+
 #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
 use crate::{TlsConfiguration, tls};
 
@@ -49,6 +54,9 @@ struct ProxyCredentials {
 }
 
 /// Configuration for an HTTP, HTTPS, or SOCKS5 proxy.
+///
+/// For HTTP and HTTPS proxies, configure internationalized broker names in
+/// ASCII (IDNA) form, such as `xn--caf-dma.example` for `café.example`.
 #[derive(Clone)]
 pub struct Proxy {
     kind: ProxyKind,
@@ -84,7 +92,7 @@ pub enum ProxyError {
     Io(#[from] io::Error),
     #[cfg(feature = "http-proxy")]
     #[error("HTTP proxy connect: {0}.")]
-    Http(#[from] async_http_proxy::HttpError),
+    Http(#[from] HttpProxyError),
     #[cfg(feature = "socks-proxy")]
     #[error("SOCKS5 proxy connect: {0}.")]
     Socks5(#[from] tokio_socks::Error),
@@ -171,6 +179,9 @@ impl Proxy {
 
     /// Connects to a broker through this proxy.
     ///
+    /// Callers enforce the overall connection deadline. The MQTT event loops
+    /// include proxy negotiation in their connection timeout.
+    ///
     /// # Errors
     ///
     /// Returns [`ProxyError`] if the proxy socket, TLS handshake, or proxy
@@ -193,7 +204,11 @@ impl Proxy {
 
         match self.kind {
             #[cfg(feature = "http-proxy")]
-            ProxyKind::Http => http_connect(tcp, broker_addr, broker_port, self.credentials).await,
+            ProxyKind::Http => {
+                http::connect(tcp, broker_addr, broker_port, self.credentials.as_ref())
+                    .await
+                    .map_err(ProxyError::from)
+            }
             #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
             ProxyKind::Https(tls_config) => {
                 let tcp = tls::tls_connect_with_deadline(
@@ -204,7 +219,9 @@ impl Proxy {
                     deadline,
                 )
                 .await?;
-                http_connect(tcp, broker_addr, broker_port, self.credentials).await
+                http::connect(tcp, broker_addr, broker_port, self.credentials.as_ref())
+                    .await
+                    .map_err(ProxyError::from)
             }
             #[cfg(feature = "socks-proxy")]
             ProxyKind::Socks5 => {
@@ -224,28 +241,6 @@ impl Proxy {
             }
         }
     }
-}
-
-#[cfg(feature = "http-proxy")]
-async fn http_connect(
-    mut stream: Box<dyn AsyncReadWrite>,
-    host: &str,
-    port: u16,
-    credentials: Option<ProxyCredentials>,
-) -> Result<Box<dyn AsyncReadWrite>, ProxyError> {
-    if let Some(credentials) = credentials {
-        async_http_proxy::http_connect_tokio_with_basic_auth(
-            &mut stream,
-            host,
-            port,
-            &credentials.username,
-            &credentials.password,
-        )
-        .await?;
-    } else {
-        async_http_proxy::http_connect_tokio(&mut stream, host, port).await?;
-    }
-    Ok(stream)
 }
 
 #[cfg(all(test, feature = "socks-proxy"))]

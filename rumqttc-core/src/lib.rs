@@ -41,6 +41,8 @@ mod tls;
 #[cfg(feature = "websocket")]
 mod websockets;
 
+#[cfg(feature = "http-proxy")]
+pub use proxy::HttpProxyError;
 #[cfg(any(feature = "http-proxy", feature = "socks-proxy"))]
 pub use proxy::{Proxy, ProxyError, ProxyProtocol};
 pub use scheduler::{OutboundScheduler, RequestClass, RequestReadiness, ScheduledRequest};

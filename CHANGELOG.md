@@ -11,6 +11,16 @@
   wrappers provide their native backend through an internal connector.
   See the [TLS migration guide](MIGRATION.md#migrating-from-use-native-tls).
 
+- Rust v4/v5 clients and native wrappers: Replace `async-http-proxy` with a
+  shared HTTP CONNECT handshake. Accept all successful 2xx responses and preserve
+  tunnel bytes received alongside the response headers. CONNECT accepts URI
+  registered names and tolerates leading empty lines in proxy responses.
+  Proxies that support scoped IPv6 destinations receive the configured zone
+  identifier, including raw names such as `%eth+0`. Configure
+  internationalized broker names in ASCII (IDNA) form,
+  such as `xn--caf-dma.example` for `café.example`. `ProxyError::Http` now carries
+  `rumqttc_core::HttpProxyError`.
+
 - **Breaking change for synchronous Rust v4/v5 clients.** `Connection::recv_timeout()`
   now preserves the in-flight MQTT operation and its protocol deadlines.
   The public `eventloop` field is replaced by `eventloop()` and `eventloop_mut()`.

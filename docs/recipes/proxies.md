@@ -12,6 +12,11 @@ rumqttc-v5-next = { version = "0.34.0-alpha", features = ["socks-proxy"] }
 Enable the `http-proxy` feature. Configure `MqttOptions::set_proxy(...)` with a
 proxy constructor and optional credentials.
 
+For HTTP and HTTPS proxies, configure internationalized broker names in their
+ASCII (IDNA) form. Use `xn--caf-dma.example` as the broker host for
+`café.example`. CONNECT rejects raw Unicode broker names before sending the
+request to the proxy.
+
 Compile-checked examples:
 
 - v4: `rumqttc-v4/examples/websocket_proxy.rs`
