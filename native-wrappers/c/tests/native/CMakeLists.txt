@@ -482,6 +482,9 @@ add_test(NAME rumqttc-native-first-connection
 set_tests_properties(rumqttc-native-first-connection PROPERTIES LABELS "native;ownership;concurrency" TIMEOUT 60)
 
 rumqttc_native_target(rumqttc-native-readiness native_readiness.c)
+if(MSVC)
+    target_compile_options(rumqttc-native-readiness PRIVATE /experimental:c11atomics)
+endif()
 add_test(NAME rumqttc-native-readiness
     COMMAND "${Python3_EXECUTABLE}" "${BROKER_RUNNER}" --binary $<TARGET_FILE:rumqttc-native-readiness>)
 set_tests_properties(rumqttc-native-readiness PROPERTIES LABELS "native;readiness;ownership;concurrency" TIMEOUT 60 SKIP_RETURN_CODE 77)

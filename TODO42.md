@@ -1,9 +1,10 @@
 # C Wrapper Readiness Notifications for Host Event Loops
 
 Readiness is implemented as an experimental, opt-in feature. Native C consumer,
-example, and ABI checks passed on Linux, macOS, and Windows. The performance
-gate and a native stalled-reactor test remain open. First-connection observers
-are covered in [TODO46](TODO46.md).
+example, and ABI checks passed on Linux, macOS, and Windows. The new
+stalled-reactor case passed on Linux. Its macOS and Windows runs and the
+performance gate remain open. First-connection observers are covered in
+[TODO46](TODO46.md).
 
 Direction: retain experimental opt-in support and perform one bounded pass over
 measured administration and host-loop costs. Preserve the original 5% throughput
@@ -125,9 +126,10 @@ is relevant evidence for keeping scheduling and lifecycle machinery small.
 - [x] Exercise multiple clients and completions through native POSIX and Windows
   consumers. The fixture shares one notification context across 12 clients for
   each MQTT version and execution mode.
-- [ ] Exercise a stalled host reactor through native C consumers. Verify bounded
-  resources, delivery of ready observations, peer MQTT progress, and the stalled
-  client's backpressure termination.
+- [x] Exercise a stalled host reactor through a native C consumer on Linux. Verify
+  bounded resources, delivery of ready observations, peer MQTT progress, and the
+  stalled client's backpressure termination.
+- [ ] Run the stalled-reactor case on macOS and Windows through CI.
 - [x] Verify descriptor/handle ownership, unload safety, late signal rejection,
   concurrent context close/deregistration, and signal quiescence. Run C/C++ header
   and ABI checks. Successful client join alone does not authorize unloading while
@@ -162,6 +164,27 @@ package-consumer profiles. The macOS and Windows jobs at `a33db31c` also passed
 the feature-enabled native consumer, example, and readiness ABI checks.
 [Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)
 
+The [stalled-reactor case](native-wrappers/c/tests/native/native_readiness.c)
+passed five consecutive Linux runs for both MQTT versions. The host leaves the
+stalled client's one-slot event queue full. The broker waits for a peer QoS 1
+PUBLISH before sending the overflow packet. It releases the peer's PUBACK only
+after seeing the stalled client acknowledge that packet. The stalled driver
+holds an unacknowledged QoS 1 payload until teardown. Its release callback
+records when the driver drops that payload, and the test requires the peer's
+PUBACK capture to precede the release. After draining the queued
+publish, the test rearms and immediately collects the remaining terminal
+readiness. A separate check arms a context against the peer's empty event queue
+before shutdown and waits for the driver's OS signal. The overflow case also
+checks the registration limit, all completion hints, and quiescent teardown.
+The existing CI readiness job runs the same consumer on all three platforms.
+
+Disposable builds verified that the test catches a blocking send on a full
+event queue, missing terminal readiness, and a 1 ms overflow timeout with the
+peer's PUBACK delayed by 100 ms. The armed-waiter check also catches a producer
+that records terminal readiness without signaling the OS resource.
+Both MQTT versions passed with 1.25-second host pauses before and after
+submitting the peer probe.
+
 During the original Linux validation, the broader native package suite hit a
 `native-auth-invalid` assertion that also reproduced against the pre-change
 baseline.
@@ -174,6 +197,11 @@ polling were 40–48% with one client and 5.8–8.2% with 32 clients, exceeding 
 predefined 5% gate; p99 evidence is also noisy and crosses the predefined gate
 in some cases. Event bursts, hot-peer latency, retained memory, and host wake
 latency still need measurement.
+
+The [December 2026 release rerun](native-wrappers/wrapper-core/benches/readiness.md#linux-release-rerun-2026-12-13)
+verified 506,880 QoS 1 completions. The readiness reactor exceeded the 5%
+throughput loss limit at both client counts for both protocols. Idle waits fell
+from a median of 462–471 timed waits to one OS wait per 500 ms interval.
 
 The bounded follow-up sizes subscriber storage to observed fan-out while preserving
 the registration, enumeration, and publication/revision/close protocol. Free-slot

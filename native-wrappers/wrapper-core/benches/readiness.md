@@ -248,6 +248,31 @@ original release criteria. Preserve those failures and keep the feature disabled
 requires an actual application workload and wake-latency/resource objectives, plus hot-peer, retained-memory,
 and native platform evidence; it should not grow into scheduler machinery to match serial busy polling.
 
+## Linux release rerun, 2026-12-13
+
+The release libraries came from the same checkout at `c5f49190`. The native C
+consumer ran over loopback TCP with Mosquitto 2.1.2, 512 QoS 1 publishes per
+client, and five fresh broker/consumer runs for each profile, protocol, and
+client count. Processes shared affinity to four distinct cores (CPUs 12–15).
+The 60 runs verified 506,880 completions. The table reports median operations/s
+and median per-run p99 publish-to-observation latency in microseconds.
+
+| MQTT | Clients | Default polling | Readiness enabled, unused | Readiness reactor | Reactor throughput change | Reactor p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3.1.1 | 1 | 38,013 / 76.1 | 37,317 / 72.7 | 27,924 / 81.3 | −26.5% | +6.8% |
+| 5 | 1 | 36,340 / 50.3 | 36,085 / 80.5 | 30,915 / 94.6 | −14.9% | +88.0% |
+| 3.1.1 | 32 | 86,479 / 384.9 | 85,169 / 385.4 | 81,909 / 398.1 | −5.3% | +3.4% |
+| 5 | 32 | 74,201 / 432.5 | 73,104 / 434.4 | 68,563 / 460.8 | −7.6% | +6.5% |
+
+The reactor exceeded the 5% throughput loss threshold in all four cases. It
+replaced a median of 462–471 timed waits with one OS wait per 500 ms idle interval.
+With readiness compiled in and unused, median throughput was 0.7–1.8% below
+default polling. The single-client MQTT 5 p99 varied substantially across runs
+and exceeded the 10% threshold in both readiness-enabled profiles by median.
+This rerun compares current release profiles against default polling. The new
+stalled-reactor fixture covers correctness. Platform performance, wake-only
+latency, and retained-result memory still need separate measurement.
+
 ## Validation scope and remaining work
 
 Historical Linux validation passed the core per-feature test matrix, default C tests,

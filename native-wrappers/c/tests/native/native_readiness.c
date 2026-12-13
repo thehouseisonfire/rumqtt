@@ -1,14 +1,18 @@
 #include "native_common.h"
+#include <stdatomic.h>
 #include <stdio.h>
+#include <string.h>
 #if defined(_WIN32)
 #include <windows.h>
 #else
 #include <errno.h>
 #include <poll.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
 #define CLIENTS 12
+#define OVERFLOW_TIMEOUT_MS 1000u
 
 static void wait_context(rumqttc_notification_context_t *context, uint32_t timeout_ms) {
 #if defined(_WIN32)
@@ -218,6 +222,231 @@ static void exercise(rumqttc_protocol_t protocol, int shared) {
   }
 }
 
+static rumqttc_client_t *start_shared_client(rumqttc_execution_context_t *execution,
+                                            rumqttc_protocol_t protocol, const char *id,
+                                            uint32_t event_capacity) {
+  rumqttc_config_t *config = NULL;
+  rumqttc_client_t *client = NULL;
+  CHECK(rumqttc_config_new(protocol, &config, NULL));
+  CHECK(rumqttc_config_set_broker(config, native_string("127.0.0.1"), native_test_port(), NULL));
+  CHECK(rumqttc_config_set_client_id(config, native_string(id), NULL));
+  CHECK(rumqttc_config_set_keep_alive_seconds(config, 0, NULL));
+  CHECK(rumqttc_config_set_emit_outgoing_events(config, 0, NULL));
+  CHECK(rumqttc_config_set_event_capacity(config, event_capacity, NULL));
+  CHECK(rumqttc_config_set_event_delivery_timeout_ms(config, OVERFLOW_TIMEOUT_MS, NULL));
+  CHECK(rumqttc_config_set_execution_context(config, execution, NULL));
+  CHECK(rumqttc_client_start(config, &client, NULL));
+  rumqttc_config_destroy(config);
+  rumqttc_event_destroy(native_wait_event(client, RUMQTTC_EVENT_CONNECTED));
+  return client;
+}
+
+static rumqttc_diagnostics_status_t diagnostic_status(rumqttc_client_t *client) {
+  rumqttc_diagnostics_snapshot_t *snapshot = NULL;
+  rumqttc_diagnostics_status_t status = RUMQTTC_DIAGNOSTICS_STATUS_INIT;
+  CHECK(rumqttc_client_diagnostics_snapshot(client, &snapshot, NULL));
+  CHECK(rumqttc_diagnostics_snapshot_status(snapshot, &status, NULL));
+  rumqttc_diagnostics_snapshot_destroy(snapshot);
+  return status;
+}
+
+static uint64_t monotonic_ns(void) {
+#if defined(_WIN32)
+  LARGE_INTEGER ticks, frequency;
+  REQUIRE(QueryPerformanceCounter(&ticks) && QueryPerformanceFrequency(&frequency));
+  return (uint64_t)((double)ticks.QuadPart * 1000000000.0 / (double)frequency.QuadPart);
+#else
+  struct timespec now;
+  REQUIRE(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+  return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+#endif
+}
+
+static void record_inflight_release(void *userdata, const uint8_t *data, size_t len) {
+  atomic_ullong *released_ns = userdata;
+  unsigned long long unset = 0;
+  REQUIRE(len == 1 && data[0] == 42);
+  REQUIRE(atomic_compare_exchange_strong(released_ns, &unset, (unsigned long long)monotonic_ns()));
+}
+
+static void check_peer_ack_before_teardown(rumqttc_client_t *peer, uint64_t released_ns) {
+  REQUIRE(released_ns != 0);
+  uint64_t deadline = native_monotonic_ms() + NATIVE_DEADLINE_MS;
+  for (;;) {
+    /* The peer's last native capture follows its PUBACK. Bracket the age sample
+     * on the release callback's clock and retry if the bounds straddle teardown. */
+    uint64_t before = monotonic_ns();
+    rumqttc_diagnostics_status_t peer_status = diagnostic_status(peer);
+    uint64_t after = monotonic_ns();
+    REQUIRE((peer_status.flags & RUMQTTC_DIAGNOSTICS_STATUS_NATIVE_PRESENT) != 0);
+    REQUIRE(before >= released_ns);
+    if (peer_status.native_age_ns > after - released_ns) return;
+    REQUIRE(peer_status.native_age_ns > before - released_ns);
+    REQUIRE(native_monotonic_ms() < deadline);
+  }
+}
+
+static void terminal_publication_wakes_armed_waiter(rumqttc_client_t *client) {
+  rumqttc_notification_context_t *context = NULL;
+  rumqttc_notification_key_t events;
+  rumqttc_event_t *event = NULL;
+  uint32_t ready = 1;
+  CHECK(rumqttc_notification_context_new(NULL, &context, NULL));
+  CHECK(rumqttc_notification_register_events(context, client, 0, &events, NULL));
+  REQUIRE(rumqttc_client_event_try_recv(client, &event, NULL) == RUMQTTC_WOULD_BLOCK);
+  CHECK(rumqttc_notification_prepare_wait(context, &ready, NULL));
+  REQUIRE(ready == 0);
+
+  /* Only the driver's terminal publication can signal this armed context. */
+  CHECK(rumqttc_client_close_now_timeout_ms(client, NATIVE_DEADLINE_MS, NULL));
+  wait_context(context, NATIVE_DEADLINE_MS);
+  rumqttc_notification_ready_t terminal;
+  size_t count = 0;
+  CHECK(rumqttc_notification_collect(context, &terminal, sizeof(terminal), 1, &count, NULL));
+  REQUIRE(count == 1 && terminal.source_kind == RUMQTTC_NOTIFICATION_EVENTS && terminal.flags == 0 &&
+          terminal.key.slot == events.slot && terminal.key.generation == events.generation);
+  CHECK(rumqttc_client_event_try_recv(client, &event, NULL));
+  rumqttc_event_kind_t kind;
+  CHECK(rumqttc_event_kind(event, &kind));
+  REQUIRE(kind == RUMQTTC_EVENT_IMMEDIATE_SHUTDOWN);
+  rumqttc_event_destroy(event);
+
+  CHECK(rumqttc_notification_acknowledge(context, terminal.key, terminal.revision, NULL));
+  CHECK(rumqttc_notification_prepare_wait(context, &ready, NULL));
+  REQUIRE(ready == 0);
+  CHECK(rumqttc_notification_context_request_close(context, NULL));
+  CHECK(rumqttc_notification_context_try_join(context, NULL));
+  rumqttc_notification_context_release(context);
+}
+
+static void stalled_reactor_preserves_peer_progress(rumqttc_protocol_t protocol) {
+  enum { COMPLETIONS = 8, REGISTRATIONS = COMPLETIONS + 1 };
+  const char *stalled_id = protocol == RUMQTTC_PROTOCOL_V4 ? "readiness-stalled-v4" : "readiness-stalled-v5";
+  rumqttc_execution_context_t *execution = NULL;
+  rumqttc_execution_options_t execution_options = RUMQTTC_EXECUTION_OPTIONS_INIT;
+  execution_options.worker_threads = 1;
+  CHECK(rumqttc_execution_context_new(&execution_options, &execution, NULL));
+  rumqttc_client_t *stalled = start_shared_client(execution, protocol, stalled_id, 1);
+  rumqttc_client_t *peer = start_shared_client(execution, protocol, "readiness-stalled-peer", 64);
+
+  rumqttc_notification_context_t *context = NULL;
+  rumqttc_notification_options_t options = RUMQTTC_NOTIFICATION_OPTIONS_INIT;
+  rumqttc_notification_key_t events;
+  options.capacity = REGISTRATIONS;
+  CHECK(rumqttc_notification_context_new(&options, &context, NULL));
+  CHECK(rumqttc_notification_register_events(context, stalled, 0, &events, NULL));
+  uint32_t ready = 1;
+  CHECK(rumqttc_notification_prepare_wait(context, &ready, NULL));
+  REQUIRE(ready == 0);
+
+  /* Keep a payload owned solely by the stalled driver until it drops its in-flight publish. */
+  atomic_ullong released_ns;
+  atomic_init(&released_ns, 0);
+  static const uint8_t held_payload[] = {42};
+  rumqttc_publish_buffer_t *held = NULL;
+  rumqttc_publish_options_t qos1 = native_publish_options(RUMQTTC_QOS_1);
+  uint64_t held_id = 0;
+  CHECK(rumqttc_publish_buffer_create(native_bytes(held_payload, sizeof(held_payload)),
+                                      record_inflight_release, &released_ns, &held, NULL));
+  CHECK(rumqttc_client_try_publish_buffer(stalled, native_string("native/readiness/hold"), held, &qos1, &held_id, NULL));
+  rumqttc_publish_buffer_release(held);
+
+  rumqttc_publish_options_t qos0 = native_publish_options(RUMQTTC_QOS_0);
+  uint64_t trigger = 0;
+  CHECK(rumqttc_client_try_publish(stalled, native_string("native/readiness/stall"), native_bytes(NULL, 0),
+                                   &qos0, &trigger, NULL));
+  wait_context(context, NATIVE_DEADLINE_MS);
+
+  /* The first wake marks the full event queue. Leave it and every readiness hint undrained. */
+  rumqttc_completion_t *completions[COMPLETIONS] = {NULL};
+  for (unsigned i = 0; i < COMPLETIONS; ++i) {
+    int last = i == COMPLETIONS - 1;
+    if (last) REQUIRE(atomic_load(&released_ns) == 0);
+    const char *topic = last ? "native/readiness/probe" : "native/readiness/peer";
+    rumqttc_notification_key_t key;
+    CHECK(rumqttc_client_publish_tracked(peer, native_string(topic), native_bytes(NULL, 0),
+                                         &qos1, &completions[i], NULL));
+    CHECK(rumqttc_notification_register_completion(context, completions[i], i + 1, &key, NULL));
+    native_wait_completion(completions[i], RUMQTTC_COMPLETION_QOS1_ACKNOWLEDGED);
+  }
+  rumqttc_notification_key_t extra;
+  REQUIRE(rumqttc_notification_register_completion(context, completions[0], REGISTRATIONS, &extra, NULL) ==
+          RUMQTTC_BACKPRESSURE);
+  rumqttc_notification_status_t status = RUMQTTC_NOTIFICATION_STATUS_INIT;
+  CHECK(rumqttc_notification_context_status(context, &status, NULL));
+  REQUIRE(status.registrations == REGISTRATIONS && status.capacity == REGISTRATIONS && status.signal_error == 0);
+
+  /* Observe termination without freeing the occupied event slot. */
+  uint64_t deadline = native_monotonic_ms() + NATIVE_DEADLINE_MS;
+  while ((diagnostic_status(stalled).flags & RUMQTTC_DIAGNOSTICS_STATUS_TERMINATED) == 0) {
+    REQUIRE(native_monotonic_ms() < deadline);
+    native_sleep_ms(1);
+  }
+  check_peer_ack_before_teardown(peer, (uint64_t)atomic_load(&released_ns));
+  rumqttc_completion_t *after_overflow = NULL;
+  CHECK(rumqttc_client_publish_tracked(peer, native_string("native/readiness/peer"), native_bytes(NULL, 0),
+                                       &qos1, &after_overflow, NULL));
+  native_wait_completion(after_overflow, RUMQTTC_COMPLETION_QOS1_ACKNOWLEDGED);
+  rumqttc_completion_destroy(after_overflow);
+
+  rumqttc_notification_ready_t entries[REGISTRATIONS];
+  size_t count = 0;
+  CHECK(rumqttc_notification_collect(context, entries, sizeof(entries[0]), REGISTRATIONS, &count, NULL));
+  REQUIRE(count == REGISTRATIONS);
+  uint8_t observed[REGISTRATIONS] = {0};
+  for (size_t i = 0; i < count; ++i) {
+    uint64_t tag = entries[i].tag;
+    REQUIRE(tag < REGISTRATIONS && !observed[tag] && entries[i].flags == 0);
+    observed[tag] = 1;
+    REQUIRE(entries[i].source_kind == (tag == 0 ? RUMQTTC_NOTIFICATION_EVENTS : RUMQTTC_NOTIFICATION_COMPLETION));
+    CHECK(rumqttc_notification_acknowledge(context, entries[i].key, entries[i].revision, NULL));
+  }
+
+  rumqttc_event_t *event = NULL;
+  rumqttc_bytes_view_t payload = {NULL, 0};
+  CHECK(rumqttc_client_event_try_recv(stalled, &event, NULL));
+  CHECK(rumqttc_event_publish(event, NULL, &payload, NULL, NULL, NULL, NULL));
+  REQUIRE(payload.len == sizeof("queued") - 1 && memcmp(payload.data, "queued", payload.len) == 0);
+  rumqttc_event_destroy(event);
+
+  /* The terminal result must still be discoverable after draining the only queued event. */
+  CHECK(rumqttc_notification_prepare_wait(context, &ready, NULL));
+  REQUIRE(ready != 0);
+  rumqttc_notification_ready_t terminal;
+  CHECK(rumqttc_notification_collect(context, &terminal, sizeof(terminal), 1, &count, NULL));
+  REQUIRE(count == 1 && terminal.source_kind == RUMQTTC_NOTIFICATION_EVENTS && terminal.flags == 0 &&
+          terminal.key.slot == events.slot && terminal.key.generation == events.generation);
+  CHECK(rumqttc_client_event_try_recv(stalled, &event, NULL));
+  rumqttc_event_kind_t kind;
+  CHECK(rumqttc_event_kind(event, &kind));
+  REQUIRE(kind == RUMQTTC_EVENT_DRIVER_TERMINATED);
+  rumqttc_error_t *error = NULL;
+  rumqttc_string_view_t code = {NULL, 0};
+  CHECK(rumqttc_event_disconnected(event, NULL, &error));
+  CHECK(rumqttc_error_code(error, &code));
+  REQUIRE(code.len == sizeof("EVENT_BUFFER_OVERFLOW") - 1 && memcmp(code.data, "EVENT_BUFFER_OVERFLOW", code.len) == 0);
+  rumqttc_error_destroy(error);
+  rumqttc_event_destroy(event);
+
+  CHECK(rumqttc_notification_acknowledge(context, terminal.key, terminal.revision, NULL));
+  CHECK(rumqttc_notification_prepare_wait(context, &ready, NULL));
+  REQUIRE(ready == 0);
+  CHECK(rumqttc_notification_deregister(context, events, NULL));
+  for (unsigned i = 0; i < COMPLETIONS; ++i) {
+    CHECK(rumqttc_completion_poll(completions[i], NULL));
+    rumqttc_completion_destroy(completions[i]);
+  }
+  CHECK(rumqttc_notification_context_request_close(context, NULL));
+  CHECK(rumqttc_notification_context_try_join(context, NULL));
+  rumqttc_notification_context_release(context);
+  CHECK(rumqttc_client_destroy_timeout_ms(stalled, NATIVE_DEADLINE_MS, NULL));
+  terminal_publication_wakes_armed_waiter(peer);
+  CHECK(rumqttc_client_destroy_timeout_ms(peer, NATIVE_DEADLINE_MS, NULL));
+  CHECK(rumqttc_execution_context_request_shutdown(execution, NULL));
+  CHECK(rumqttc_execution_context_join_timeout_ms(execution, NATIVE_DEADLINE_MS, NULL));
+  rumqttc_execution_context_release(execution);
+}
+
 int main(void) {
   if (rumqttc_notification_capabilities() == 0) return 77;
   REQUIRE((rumqttc_library_capabilities() & RUMQTTC_CAP_READINESS) != 0);
@@ -228,7 +457,9 @@ int main(void) {
   size_t threads_after = native_process_thread_count();
   rumqttc_notification_context_release(context);
   REQUIRE(threads_after == threads_before);
-  for (unsigned protocol = RUMQTTC_PROTOCOL_V4; protocol <= RUMQTTC_PROTOCOL_V5; ++protocol)
+  for (unsigned protocol = RUMQTTC_PROTOCOL_V4; protocol <= RUMQTTC_PROTOCOL_V5; ++protocol) {
     for (int shared = 0; shared != 2; ++shared) exercise(protocol, shared);
+    stalled_reactor_preserves_peer_progress(protocol);
+  }
   return 0;
 }

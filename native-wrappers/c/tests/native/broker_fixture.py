@@ -357,6 +357,8 @@ class Broker:
         self.tunnel_peers: dict[int, str] = {}
         self.close_pending: dict[bytes, tuple[Connection, bytes]] = {}
         self.limit_connections: dict[bytes, Connection] = {}
+        self.readiness_probe_staged = {protocol: threading.Event() for protocol in (4, 5)}
+        self.readiness_overflow_acked = {protocol: threading.Event() for protocol in (4, 5)}
         self.alias_packet_ids: dict[bytes, bytes] = {}
         self.alias_packets_seen: dict[bytes, int] = {}
         self.control: Path | None = None
@@ -1367,6 +1369,8 @@ class Broker:
                     packet_id = struct.unpack("!H", body[:2])[0]
                     if packet_id in connection.outstanding_incoming:
                         connection.outstanding_incoming.remove(packet_id)
+                        if packet_type == 4 and client_id in {b"readiness-stalled-v4", b"readiness-stalled-v5"}:
+                            self.readiness_overflow_acked[protocol].set()
                         if (
                             not connection.outstanding_incoming
                             and AUTOMATIC_ACK_COMPLETE_TOPIC in connection.subscriptions
@@ -1524,6 +1528,26 @@ class Broker:
             for index in range(512):
                 connection.publish(b"native/events/item", struct.pack("!I", index) + b"\x00\xff", qos=0)
             return True
+        if topic == b"native/readiness/hold":
+            if qos != 1:
+                raise AssertionError("held readiness publish must use QoS 1")
+            connection.wire_acceptance.add("readiness-hold")
+            return True
+        if topic == b"native/readiness/stall":
+            if "readiness-hold" not in connection.wire_acceptance:
+                raise AssertionError("stalled readiness client has no unacknowledged publish")
+            connection.publish(topic, b"queued", qos=0)
+            if not self.readiness_probe_staged[connection.protocol].wait(5):
+                raise AssertionError("readiness peer publish did not reach the broker")
+            connection.publish(topic, b"overflow", qos=1)
+            return True
+        if topic == b"native/readiness/probe":
+            if qos != 1:
+                raise AssertionError("readiness probe must use QoS 1")
+            self.readiness_probe_staged[connection.protocol].set()
+            # The stalled client flushes its automatic PUBACK before offering the PUBLISH to C.
+            if not self.readiness_overflow_acked[connection.protocol].wait(5):
+                raise AssertionError("stalled readiness client did not acknowledge the overflow PUBLISH")
         if topic == b"native/runtime/admitted":
             target = self.limit_connections.get(payload)
             if target is None:
