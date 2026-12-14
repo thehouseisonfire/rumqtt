@@ -120,11 +120,20 @@ traffic, teardown or broker errors. A startup-failed row needs its recorded
 error reviewed before attributing it to a resource limit.
 
 TCP, Rustls TLS, WS and WSS can be selected with `--transports`; Mosquitto must
-support the requested listener. The transport matrix is distinct from the
-resource workload, and unavailable listeners remain failures in the evidence.
-The default resource comparison uses TCP. Behavioral suites cover slow consumers,
-overload, manual acknowledgement, pending host callbacks and feature composition;
-these are not equivalent to measuring every production traffic pattern.
+support the requested listener. The default listener and client dial address are
+both `127.0.0.1` for every transport. The TLS fixture includes the listener IP
+in its certificate, so TLS and WSS validate the same endpoint without a hostname
+lookup. An unavailable listener is recorded as a failed case.
+
+To measure DNS work separately over TCP, run a pair with the broker bound to
+`--listen-address ::1`. Use the default numeric dial address in one run and
+`--dial-host localhost` in the other. Check `resolved_addresses` in the environment
+report to confirm that `::1` is the first address on the measurement host. This
+keeps the connected endpoint and address family the same across the pair. The
+idle snapshots record total threads and, on Linux, their names. The extra threads
+in the hostname run measure workers retained after DNS startup. The workload
+uses sequential startup. Peak blocking-pool concurrency and saturation require
+a concurrent workload.
 
 ## Reproduction
 
@@ -307,9 +316,9 @@ separate evidence. No hard callback or scheduler deadline is promised.
 
 Rust behavioral suites pass in dedicated and shared placement, including the
 composed TLS/native-TLS/WebSocket/proxy/ordered-shutdown/tracing profile, with
-real C ownership and unloading tests. Real C/asyncio TLS smoke runs pass for
-both protocols. Local WS/WSS runs stopped before MQTT traffic because that
-Mosquitto build lacks WebSocket listener support.
+real C ownership and unloading tests. Real C/asyncio TLS smoke runs passed for
+both protocols. The broker used for those early runs lacked WebSocket listener
+support. The matched-endpoint measurements below use a WebSocket-enabled build.
 
 The [December 13, 2026 execution jobs](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)
 passed on Linux, macOS, and Windows at `148e0661`. Each job ran release C and
@@ -319,7 +328,7 @@ versions, 1/10/100/1,000 clients, and the six workload scenarios. The
 and five rounds per case. The multi-repetition Linux results and private shard
 comparison above provide the evidence used for the architecture decision.
 [TODO33](../../../TODO33.md#verification-and-completion) tracks the remaining
-WS/WSS and blocking-pool measurements.
+platform and workload coverage.
 
 Local validation also passed workspace Rust tests, all 19 wrapper-core feature
 profiles, the shared composed-feature suite, strict workspace Clippy, native
@@ -338,3 +347,71 @@ native-wrappers/c/tests/abi/check.sh ffi-header
 native-wrappers/c/tests/abi/check.sh exports
 ctest --test-dir native-wrappers/target/rumqttc-c-native --output-on-failure
 ```
+
+## Matched-endpoint Linux measurements
+
+Release C and asyncio consumers ran MQTT 3.1.1 and MQTT 5 with 25 rounds of
+tracked QoS 1 publishes per run and three runs per case. The runner and its
+children were pinned to CPUs 12–15 on Linux x86-64. The broker was Mosquitto
+2.1.2. All 216 TCP/WS/WSS cases at 1, 10, and 100 clients and all 48 TCP/WS cases
+at 1,000 clients passed. The broker and clients used `127.0.0.1`. Earlier
+WebSocket runs used `localhost` against an IPv4-only listener and include
+address-family fallback in their startup times.
+
+At 100 clients the C process retained 101 threads with dedicated execution and
+4 with shared execution for all three transports. The asyncio process retained
+108 and 11 threads, respectively. The rows below show medians of the three runs.
+Each cell lists dedicated/shared. Rates are thousands of observed completions
+per second and p99 values are milliseconds.
+
+| Consumer | Transport | MQTT 3.1.1 rate | MQTT 5 rate | MQTT 3.1.1 p99 | MQTT 5 p99 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| C | TCP | 57.3 / 74.1 | 58.1 / 67.5 | 2.86 / 1.52 | 2.44 / 1.72 |
+| C | WS | 28.3 / 35.0 | 31.0 / 33.2 | 4.29 / 3.06 | 4.61 / 3.14 |
+| C | WSS | 29.4 / 33.1 | 25.8 / 27.9 | 3.98 / 3.25 | 4.53 / 4.11 |
+| asyncio | TCP | 12.8 / 12.5 | 12.1 / 12.5 | 6.99 / 6.68 | 7.30 / 6.83 |
+| asyncio | WS | 11.3 / 11.9 | 11.3 / 11.3 | 7.90 / 7.28 | 8.03 / 7.70 |
+| asyncio | WSS | 10.7 / 11.7 | 11.0 / 11.2 | 9.02 / 7.66 | 8.87 / 7.79 |
+
+At 100 clients, the C WS startup medians were 36–66 ms. WSS took 4.46–4.50 s
+across the same execution modes and MQTT versions, with TLS connections started
+in sequence. At that count, shared WSS saved 8.6–9.5 MiB of idle RSS in C and
+8.7–9.7 MiB in asyncio. These are end-to-end observations on this host.
+
+At 1,000 clients over WS, shared execution reduced the C thread count from
+1,001 to 4 and asyncio's from 1,008 to 11. It saved 59–65 MiB of idle RSS in
+C and 60–66 MiB in asyncio. C's WS completion p99 rose from 30.99 to 36.52 ms
+for MQTT 3.1.1 and from 32.86 to 34.09 ms for MQTT 5. Its rates changed from
+28.6 to 27.6 and from 26.9 to 27.6 thousand completions/s, respectively.
+Asyncio's WS p99 fell from 75.97 to 69.55 ms for MQTT 3.1.1 and from 79.65 to
+69.92 ms for MQTT 5. WSS at 1,000 clients and the equivalent WS/WSS runs on
+macOS and Windows remain open.
+
+### DNS and retained blocking workers
+
+Another 96 release runs used TCP on `::1`, with 10 and 100 clients, both MQTT
+versions, and three repetitions per case. The hostname profile resolved
+`localhost` to `::1` first on this host. Each table cell gives the idle thread
+count for numeric dialing, followed by the count for hostname dialing. The
+counts were the same across both MQTT versions and all repetitions.
+
+| Consumer | Clients | Dedicated | Shared |
+| --- | ---: | ---: | ---: |
+| C | 10 | 11 → 21 | 4 → 5 |
+| C | 100 | 101 → 201 | 4 → 5 |
+| asyncio | 10 | 18 → 28 | 11 → 12 |
+| asyncio | 100 | 108 → 208 | 11 → 12 |
+
+The Linux thread names show one retained DNS worker per dedicated runtime and
+one extra thread in the shared runtime. At 100 clients, the hostname profile
+added 20–30 ms to C startup and 27–39 ms to asyncio startup, across both modes
+and protocols. This comparison measures the worker cost of sequential resolver
+calls. Pool limits and peak activity during concurrent DNS or deferred TLS work
+need separate measurements.
+
+To reproduce the Linux transport runs, add `--qos 1 --scenarios publish --rounds 25
+--repetitions 3` to the runner command above. Use `--counts 1 10 100 --transports
+tcp ws wss` for the three transports, or `--counts 1000 --transports tcp ws` for
+the larger cases. For the DNS pair, use `--counts 10 100 --transports tcp
+--listen-address ::1` and run once with `--dial-host localhost` and once with the
+default numeric address. Give each profile its own `--output` directory.

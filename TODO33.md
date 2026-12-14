@@ -80,8 +80,13 @@ cross-platform TCP results are documented in the
 - [x] Compare both protocols at 1, 10, 100, and 1,000 clients over TCP on Linux,
   macOS, and Windows using release C and asyncio consumers. Record resource use,
   throughput, latency, and teardown, including workloads with a hot client.
-- [ ] Extend the comparison to WS/WSS and workloads that exercise the blocking
-  pool. Include blocking-worker counts and record regressions as well as benefits.
+- [x] Compare TCP, WS, and WSS on Linux using matched numeric endpoints, both
+  MQTT versions, and release C and asyncio consumers through 100 clients.
+  Compare TCP and WS at 1,000 clients as well.
+- [x] Exercise the blocking pool with a paired numeric-address and DNS startup
+  workload on Linux. Compare retained worker counts after sequential startup.
+- [ ] Measure WSS at 1,000 clients and repeat the WS/WSS comparison on macOS and
+  Windows. Measure concurrent blocking work and peak worker counts.
 - [x] Verify capacity, shutdown/start races, failed start, task panic/cancellation,
   callback retention, release ordering, final-owner cleanup, and repeated creation
   without leaked tasks or workers. Verify timeout followed by successful teardown.
@@ -137,5 +142,10 @@ The Python shared selector exists only in `benchmark-testing` builds.
 record the Linux architecture comparison, including the private shard prototype.
 CI retains raw TCP samples for dedicated and shared execution on Linux, macOS,
 and Windows. The runs cover both MQTT versions at 1, 10, 100, and 1,000 clients.
-WS/WSS and workloads that exercise the blocking pool still need measurement.
 [CI run and artifacts](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)
+
+The [matched-endpoint Linux measurements](native-wrappers/wrapper-core/benches/execution.md#matched-endpoint-linux-measurements)
+cover TCP/WS/WSS through 100 clients and TCP/WS at 1,000 clients. A separate DNS
+comparison measures workers retained after startup. WSS at 1,000 clients,
+platform runs outside Linux, and concurrent blocking workload measurements
+remain open.

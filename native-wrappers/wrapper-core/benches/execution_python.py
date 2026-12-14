@@ -65,6 +65,8 @@ async def main():
         for _ in range(0 if mode == "dedicated" else 2 if mode == "shards" else 1)
     ]
     transport_name = os.environ.get("RUMQTTC_EXECUTION_TRANSPORT", "tcp")
+    host = os.environ.get("RUMQTTC_EXECUTION_HOST", "127.0.0.1")
+    url_host = f"[{host}]" if ":" in host else host
     port = int(os.environ["RUMQTTC_TEST_PORT"])
     tls = (
         TlsOptions(ca=Path(os.environ["RUMQTTC_EXECUTION_CA"]).read_bytes())
@@ -74,8 +76,8 @@ async def main():
     transport = {
         "tcp": lambda: TcpTransport(),
         "tls": lambda: TlsTransport(tls),
-        "ws": lambda: WebSocketTransport(f"ws://localhost:{port}/mqtt"),
-        "wss": lambda: WssTransport(f"wss://localhost:{port}/mqtt", tls),
+        "ws": lambda: WebSocketTransport(f"ws://{url_host}:{port}/mqtt"),
+        "wss": lambda: WssTransport(f"wss://{url_host}:{port}/mqtt", tls),
     }[transport_name]()
     clients = []
     started = time.perf_counter_ns()
@@ -84,7 +86,7 @@ async def main():
         client = MqttClient(
             MqttClientOptions(
                 protocol=ProtocolVersion.MQTT_3_1_1 if protocol == 1 else ProtocolVersion.MQTT_5_0,
-                broker_host="localhost" if transport_name in ["tls", "wss"] else "127.0.0.1",
+                broker_host=host,
                 broker_port=port,
                 transport=transport,
                 client_id=client_id,

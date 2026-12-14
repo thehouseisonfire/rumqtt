@@ -32,12 +32,16 @@ def main() -> None:
                 "status",
             ]
         }
+        row["dial_host"] = run.get("dial_host", "")
+        row["listen_address"] = run.get("listen_address", "")
         row["error"] = run.get("error", run.get("startup", {}).get("error", ""))
         row["started_clients"] = run.get("startup", {}).get("started_clients", run["clients"])
         row["startup_ns"] = run.get("startup", {}).get("startup_ns", "")
         for phase in ["connected", "idle", "after_teardown"]:
             for field in ["rss_bytes", "virtual_bytes", "threads", "cpu_seconds"]:
                 row[f"{phase}_{field}"] = run.get(phase, {}).get(field, "")
+        names = run.get("idle_thread_names")
+        row["idle_thread_names"] = json.dumps(names, sort_keys=True) if names is not None else ""
         measurements = run.get("measurements", {})
         for field in ["elapsed_ns", "teardown_ns"]:
             row[field] = measurements.get(field, "")

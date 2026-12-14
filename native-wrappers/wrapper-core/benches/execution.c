@@ -106,6 +106,9 @@ int main(int argc, char **argv) {
     unsigned char *ca = NULL;
     size_t ca_size = 0;
     const char *transport = getenv("RUMQTTC_EXECUTION_TRANSPORT");
+    const char *host = getenv("RUMQTTC_EXECUTION_HOST");
+    if (host == NULL)
+        host = "127.0.0.1";
     REQUIRE(argc == 6);
     mode = argv[1];
     count = (size_t)strtoul(argv[2], NULL, 10);
@@ -114,6 +117,7 @@ int main(int argc, char **argv) {
     scenario = argv[5];
     rounds = getenv("RUMQTTC_EXECUTION_ROUNDS") ? (size_t)strtoul(getenv("RUMQTTC_EXECUTION_ROUNDS"), NULL, 10) : 10;
     REQUIRE(count > 0 && count <= 1000 && rounds > 0 && rounds <= 1000 && qos <= 2);
+    uint16_t port = native_test_port();
     sample_count = count * rounds;
     clients = calloc(count, sizeof(*clients));
     operations = calloc(count, sizeof(*operations));
@@ -145,19 +149,18 @@ int main(int argc, char **argv) {
         char identifier[64];
         snprintf(identifier, sizeof(identifier), "execution-%u-%zu", protocol, i);
         CHECK(rumqttc_config_new(protocol, &config, NULL));
-        CHECK(rumqttc_config_set_broker(
-            config,
-            native_string(transport && (strcmp(transport, "tls") == 0 || strcmp(transport, "wss") == 0) ? "localhost"
-                                                                                                        : "127.0.0.1"),
-            native_test_port(), NULL));
+        CHECK(rumqttc_config_set_broker(config, native_string(host), port, NULL));
         CHECK(rumqttc_config_set_client_id(config, native_string(identifier), NULL));
         CHECK(rumqttc_config_set_event_capacity(config, 1024, NULL));
         if (transport && strcmp(transport, "tls") == 0) {
             CHECK(rumqttc_config_set_transport_tls(config, native_bytes(ca, ca_size), native_bytes(NULL, 0),
                                                    native_bytes(NULL, 0), NULL));
         } else if (transport && (strcmp(transport, "ws") == 0 || strcmp(transport, "wss") == 0)) {
-            char url[128];
-            snprintf(url, sizeof(url), "%s://localhost:%u/mqtt", transport, native_test_port());
+            char url[320];
+            int ipv6 = strchr(host, ':') != NULL;
+            int length = snprintf(url, sizeof(url), "%s://%s%s%s:%u/mqtt", transport, ipv6 ? "[" : "", host,
+                                  ipv6 ? "]" : "", (unsigned)port);
+            REQUIRE(length > 0 && (size_t)length < sizeof(url));
             if (strcmp(transport, "wss") == 0)
                 CHECK(rumqttc_config_set_transport_wss(config, native_string(url), native_bytes(ca, ca_size),
                                                        native_bytes(NULL, 0), native_bytes(NULL, 0), NULL));

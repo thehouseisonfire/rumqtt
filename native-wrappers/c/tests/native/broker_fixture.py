@@ -8,6 +8,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import os
 import shlex
 import socket
@@ -1837,7 +1838,9 @@ class Broker:
         connection.send(frame(11, 0, packet_id + suffix))
 
 
-def make_tls_fixture(directory: str) -> tuple[ssl.SSLContext, ssl.SSLContext, str, str, str, str]:
+def make_tls_fixture(
+    directory: str, *, server_ip: str | None = None
+) -> tuple[ssl.SSLContext, ssl.SSLContext, str, str, str, str]:
     ca_key = os.path.join(directory, "ca.key")
     ca_cert = os.path.join(directory, "ca.pem")
     wrong_key = os.path.join(directory, "wrong-ca.key")
@@ -1850,8 +1853,11 @@ def make_tls_fixture(directory: str) -> tuple[ssl.SSLContext, ssl.SSLContext, st
     client_csr = os.path.join(directory, "client.csr")
     client_cert = os.path.join(directory, "client.pem")
     client_extensions = os.path.join(directory, "client.ext")
+    server_names = "DNS:localhost"
+    if server_ip is not None:
+        server_names += f",IP:{ipaddress.ip_address(server_ip)}"
     with open(extensions, "w", encoding="utf-8") as output:
-        output.write("subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n")
+        output.write(f"subjectAltName={server_names}\nextendedKeyUsage=serverAuth\n")
     with open(client_extensions, "w", encoding="utf-8") as output:
         output.write("extendedKeyUsage=clientAuth\n")
     commands = [

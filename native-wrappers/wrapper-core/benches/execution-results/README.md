@@ -46,7 +46,7 @@ with gzip.open("raw.jsonl.gz", "rt") as source:
         print(entry["suite"], entry["record"]["case"], entry["record"]["status"])
 ```
 
-These are Linux TCP measurements. TLS smoke runs passed through both real
-consumers and protocols, but are not the resource baseline. The local broker
-lacks WebSocket listener support; WS/WSS measurement attempts did not run MQTT
-traffic. macOS/Windows measurements remain pending CI execution.
+These files cover the original Linux TCP comparison and separate TLS smoke runs
+for both consumers and MQTT versions. The broker used for this dataset lacked
+WebSocket listener support. [Later results](../execution.md) cover TCP CI on
+macOS and Windows and the matched-endpoint Linux transport measurements.

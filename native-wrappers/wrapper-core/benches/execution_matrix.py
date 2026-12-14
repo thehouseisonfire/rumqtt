@@ -10,6 +10,7 @@ import argparse
 import getpass
 import hashlib
 import importlib.util
+import ipaddress
 import itertools
 import json
 import os
@@ -23,6 +24,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+from collections import Counter
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -43,14 +45,23 @@ def snapshot(process: psutil.Process) -> dict:
     }
 
 
-def broker_start(executable: str, config: Path, port: int, log) -> subprocess.Popen:
+def linux_thread_names(process: psutil.Process) -> dict[str, int]:
+    names = Counter()
+    tasks = Path(f"/proc/{process.pid}/task")
+    for thread in process.threads():
+        with suppress(OSError):
+            names[(tasks / str(thread.id) / "comm").read_text().strip()] += 1
+    return dict(names)
+
+
+def broker_start(executable: str, config: Path, port: int, log, *, host: str = "127.0.0.1") -> subprocess.Popen:
     broker = subprocess.Popen([executable, "-c", str(config)], stdout=log, stderr=log)
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         if broker.poll() is not None:
             raise RuntimeError(f"Mosquitto exited with {broker.returncode}; see broker log")
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+            with socket.create_connection((host, port), timeout=0.1):
                 return broker
         except OSError:
             time.sleep(0.01)
@@ -96,6 +107,7 @@ def run_case(
     environment = os.environ.copy()
     environment["RUMQTTC_EXECUTION_ROUNDS"] = str(args.rounds)
     environment["RUMQTTC_EXECUTION_TRANSPORT"] = transport
+    environment["RUMQTTC_EXECUTION_HOST"] = args.dial_host
     child = broker = None
     reader = None
     result: dict[str, Any] = {
@@ -107,17 +119,21 @@ def run_case(
         "qos": qos,
         "scenario": scenario,
         "transport": transport,
+        "dial_host": args.dial_host,
+        "listen_address": str(args.listen_address),
         "repetition": repetition,
         "status": "incomplete",
     }
     with tempfile.TemporaryDirectory(prefix="rumqtt-execution-") as directory:
         directory = Path(directory)
-        with socket.socket() as reservation:
-            reservation.bind(("127.0.0.1", 0))
+        listen_host = str(args.listen_address)
+        family = socket.AF_INET if args.listen_address.version == 4 else socket.AF_INET6
+        with socket.socket(family) as reservation:
+            reservation.bind((listen_host, 0))
             port = reservation.getsockname()[1]
         environment["RUMQTTC_TEST_PORT"] = str(port)
         config = directory / "mosquitto.conf"
-        lines = [f"listener {port} 127.0.0.1", "allow_anonymous true", "persistence false"]
+        lines = [f"listener {port} {listen_host}", "allow_anonymous true", "persistence false"]
         if os.name != "nt":
             lines.append(f"user {getpass.getuser()}")
         if transport in ["ws", "wss"]:
@@ -133,7 +149,7 @@ def run_case(
                 spec.loader.exec_module(fixture)
             finally:
                 sys.path.pop(0)
-            fixture.make_tls_fixture(str(directory))
+            fixture.make_tls_fixture(str(directory), server_ip=listen_host)
             lines += [
                 f"cafile {directory / 'ca.pem'}",
                 f"certfile {directory / 'server.pem'}",
@@ -146,7 +162,7 @@ def run_case(
             (args.output / f"{label}.stderr.log").open("w") as child_log,
         ):
             try:
-                broker = broker_start(args.mosquitto, config, port, broker_log)
+                broker = broker_start(args.mosquitto, config, port, broker_log, host=listen_host)
                 binary = args.shards_binary if mode == "shards" else args.binary
                 command = [str(binary.resolve()), mode, str(count), str(protocol), str(qos), scenario]
                 if consumer == "python":
@@ -206,10 +222,12 @@ def run_case(
                     result["connected"] = snapshot(process)
                     time.sleep(0.2)
                     result["idle"] = snapshot(process)
+                    if sys.platform == "linux":
+                        result["idle_thread_names"] = linux_thread_names(process)
                     if scenario == "reconnect":
                         stop(broker)
                         time.sleep(0.1)
-                        broker = broker_start(args.mosquitto, config, port, broker_log)
+                        broker = broker_start(args.mosquitto, config, port, broker_log, host=listen_host)
                     child.stdin.write("\n")
                     child.stdin.flush()
                     result["measurements"] = message()
@@ -249,6 +267,8 @@ def main() -> int:
     parser.add_argument("--shards-binary", type=Path, help="Private two-current-thread-runtime prototype only")
     parser.add_argument("--shards-python-library", type=Path)
     parser.add_argument("--mosquitto", default=os.environ.get("MOSQUITTO_BIN", "mosquitto"))
+    parser.add_argument("--listen-address", type=ipaddress.ip_address, default="127.0.0.1", help="broker loopback IP")
+    parser.add_argument("--dial-host", help="client hostname or IP (defaults to the broker's listen address)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--counts", type=int, nargs="+", default=[1, 10, 100, 1000])
     parser.add_argument("--protocols", type=int, nargs="+", choices=[1, 2], default=[1, 2])
@@ -267,16 +287,25 @@ def main() -> int:
         parser.error("Counts and rounds must be 1..1000 and repetitions must be positive")
     if args.consumers and "python" in args.consumers and not args.python_library:
         parser.error("The Python consumer requires --python-library")
+    if not args.listen_address.is_loopback:
+        parser.error("--listen-address must be a loopback IP")
+    args.dial_host = args.dial_host or str(args.listen_address)
     args.output.mkdir(parents=True, exist_ok=True)
     metadata = {
         "platform": platform.platform(),
         "python": sys.version,
         "cpus": os.cpu_count(),
+        "cpu_affinity": psutil.Process().cpu_affinity() if hasattr(psutil.Process, "cpu_affinity") else None,
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=WORKSPACE, text=True).strip(),
         "broker": subprocess.run([args.mosquitto, "-h"], capture_output=True, text=True).stdout.splitlines()[:3],
         "rounds": args.rounds,
         "repetitions": args.repetitions,
+        "dial_host": args.dial_host,
+        "listen_address": str(args.listen_address),
+        "resolved_addresses": list(
+            dict.fromkeys(address[0] for *_, address in socket.getaddrinfo(args.dial_host, 0, type=socket.SOCK_STREAM))
+        ),
         "binary": str(args.binary.resolve()),
         "binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
         "c_library_sha256": hashlib.sha256(args.c_library.read_bytes()).hexdigest() if args.c_library else None,
@@ -287,6 +316,10 @@ def main() -> int:
             str(path.relative_to(WORKSPACE)): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in [
                 WORKSPACE / "Cargo.lock",
+                Path(__file__).resolve(),
+                Path(__file__).with_name("execution.c").resolve(),
+                Path(__file__).with_name("execution_python.py").resolve(),
+                WORKSPACE / "c/tests/native/broker_fixture.py",
                 *sorted((WORKSPACE / "wrapper-core/src").rglob("*.rs")),
                 *sorted((WORKSPACE / "c/src").rglob("*.rs")),
                 *sorted((WORKSPACE / "python/src").rglob("*.rs")),
