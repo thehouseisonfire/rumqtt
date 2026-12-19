@@ -85,8 +85,11 @@ cross-platform TCP results are documented in the
   Compare TCP and WS at 1,000 clients as well.
 - [x] Exercise the blocking pool with a paired numeric-address and DNS startup
   workload on Linux. Compare retained worker counts after sequential startup.
+- [x] Compare numeric dialing and concurrent DNS during reconnect bursts with
+  100 and 500 C clients on Linux. Record peak thread counts, convergence, and
+  QoS 1 peer latency while a separate broker stays online.
 - [ ] Measure WSS at 1,000 clients and repeat the WS/WSS comparison on macOS and
-  Windows. Measure concurrent blocking work and peak worker counts.
+  Windows.
 - [x] Verify capacity, shutdown/start races, failed start, task panic/cancellation,
   callback retention, release ordering, final-owner cleanup, and repeated creation
   without leaked tasks or workers. Verify timeout followed by successful teardown.
@@ -145,7 +148,6 @@ and Windows. The runs cover both MQTT versions at 1, 10, 100, and 1,000 clients.
 [CI run and artifacts](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)
 
 The [matched-endpoint Linux measurements](native-wrappers/wrapper-core/benches/execution.md#matched-endpoint-linux-measurements)
-cover TCP/WS/WSS through 100 clients and TCP/WS at 1,000 clients. A separate DNS
-comparison measures workers retained after startup. WSS at 1,000 clients,
-platform runs outside Linux, and concurrent blocking workload measurements
-remain open.
+cover TCP/WS/WSS through 100 clients and TCP/WS at 1,000 clients. The paired DNS
+measurements cover retained workers after startup and peak threads during a
+reconnect burst. WSS at 1,000 clients and WS/WSS runs outside Linux remain open.

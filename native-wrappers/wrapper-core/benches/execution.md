@@ -98,7 +98,17 @@ The matrix supports both MQTT versions, 1/10/100/1,000 clients, QoS 0/1/2 and:
   and asyncio uses eight public-publish producers. Admission samples include
   capacity retries. This bounds offered work rather than prescribing a fixed rate;
 - `reconnect`: broker stop/restart followed by observing every client's next
-  Connected event.
+  Connected event;
+- `reconnect-peer`: C-only TCP workload with QoS 1. A healthy client on a separate
+  numeric-address broker shares the tested execution context in shared mode.
+  Its host thread issues one tracked publish at a time, sleeping 1 ms between
+  completions. The other clients reconnect on a fixed 20 ms cadence during a
+  controlled broker outage. The peer keeps publishing through broker shutdown.
+  The runner uses the publish start timestamps to exclude samples started before
+  it confirmed broker exit from the burst distribution. It also waits for two
+  new peer completions while the broker is offline before restarting it. With
+  one publish in flight, at least one of those completions came from a publish
+  initiated during the outage.
 
 This is loopback wrapper/application observation, not isolated MQTT maximum
 throughput. Sequential startup includes broker connection and subscription
@@ -405,9 +415,8 @@ counts were the same across both MQTT versions and all repetitions.
 The Linux thread names show one retained DNS worker per dedicated runtime and
 one extra thread in the shared runtime. At 100 clients, the hostname profile
 added 20–30 ms to C startup and 27–39 ms to asyncio startup, across both modes
-and protocols. This comparison measures the worker cost of sequential resolver
-calls. Pool limits and peak activity during concurrent DNS or deferred TLS work
-need separate measurements.
+and protocols. The reconnect workload below measures how many workers the
+pool creates when clients resolve addresses concurrently.
 
 To reproduce the Linux transport runs, add `--qos 1 --scenarios publish --rounds 25
 --repetitions 3` to the runner command above. Use `--counts 1 10 100 --transports
@@ -415,3 +424,48 @@ tcp ws wss` for the three transports, or `--counts 1000 --transports tcp ws` for
 the larger cases. For the DNS pair, use `--counts 10 100 --transports tcp
 --listen-address ::1` and run once with `--dial-host localhost` and once with the
 default numeric address. Give each profile its own `--output` directory.
+
+### Concurrent DNS during a reconnect burst
+
+The release C consumer ran 80 Linux cases at 100 and 500 reconnecting clients,
+with both MQTT versions and five repetitions of each placement and dial
+profile. Both profiles connected to a broker bound to `::1`. The numeric
+profile used `::1` directly, and the hostname profile resolved `localhost` to
+`::1` first. The healthy peer always used numeric `::1` on a separate broker.
+
+The peer sampled a 250 ms baseline, then kept publishing while the main broker
+was offline for at least 250 ms and while clients reconnected. The runner
+observed the peer's two outage completions in every case within 34.02 ms of
+confirmed broker exit. Between 1 and 20 samples per run began before the runner
+confirmed broker exit and were excluded from burst p99. Convergence runs from
+launching the replacement broker to observing all reconnections. Peak process
+threads come from 5 ms samples, with additional snapshots immediately before
+the outage and before teardown.
+
+Medians are across five runs. Each cell gives numeric/hostname results.
+Convergence and peer p99 are in milliseconds.
+
+| Clients | MQTT | Placement | Peak process threads | Convergence | Peer burst p99 |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 100 | 3.1.1 | Dedicated | 103 / 203 | 23.7 / 31.3 | 0.25 / 1.96 |
+| 100 | 3.1.1 | Shared | 5 / 37 | 23.6 / 22.0 | 0.62 / 0.38 |
+| 100 | 5 | Dedicated | 103 / 203 | 23.5 / 22.5 | 0.24 / 0.36 |
+| 100 | 5 | Shared | 5 / 37 | 23.1 / 25.2 | 0.55 / 0.46 |
+| 500 | 3.1.1 | Dedicated | 503 / 1,003 | 30.0 / 37.2 | 0.19 / 0.16 |
+| 500 | 3.1.1 | Shared | 5 / 37 | 27.0 / 39.5 | 1.31 / 0.60 |
+| 500 | 5 | Dedicated | 503 / 1,003 | 1,026.5 / 31.3 | 0.27 / 0.18 |
+| 500 | 5 | Shared | 5 / 37 | 26.1 / 44.7 | 1.06 / 0.57 |
+
+The shared hostname runs went from one retained blocking worker at startup to
+32 during the burst. Linux thread names before teardown corroborate that count.
+Dedicated hostname runs retained one blocking worker per reconnecting client.
+At 500 clients, five of the ten dedicated numeric runs took just over one
+second to converge, including three of the five MQTT 5 runs. The healthy peer
+had higher median burst p99 in shared mode for both dial profiles at 500
+clients. The numbers describe this local resolver and broker workload.
+Deferred TLS and remote resolver delays remain separate workloads.
+
+To reproduce this workload, use `--consumers c --qos 1 --scenarios reconnect-peer
+--listen-address ::1 --counts 100 500 --repetitions 5` with the runner command
+above. Run once with the default numeric address and once with
+`--dial-host localhost`, with separate output directories.

@@ -24,6 +24,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+from bisect import bisect_left
 from collections import Counter
 from contextlib import suppress
 from pathlib import Path
@@ -32,6 +33,16 @@ from typing import Any
 import psutil
 
 WORKSPACE = Path(__file__).resolve().parents[2]
+PEER_BASELINE_SECONDS = 0.25
+RECONNECT_OUTAGE_SECONDS = 0.25
+THREAD_SAMPLE_SECONDS = 0.005
+
+
+def benchmark_clock_ns() -> int:
+    # Match execution.c's clock so broker exit and publish starts are comparable.
+    if sys.platform == "win32":
+        return time.monotonic_ns()  # QueryPerformanceCounter
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
 
 
 def snapshot(process: psutil.Process) -> dict:
@@ -108,8 +119,9 @@ def run_case(
     environment["RUMQTTC_EXECUTION_ROUNDS"] = str(args.rounds)
     environment["RUMQTTC_EXECUTION_TRANSPORT"] = transport
     environment["RUMQTTC_EXECUTION_HOST"] = args.dial_host
-    child = broker = None
+    child = broker = peer_broker = None
     reader = None
+    sampler = None
     result: dict[str, Any] = {
         "case": label,
         "consumer": consumer,
@@ -131,6 +143,10 @@ def run_case(
         with socket.socket(family) as reservation:
             reservation.bind((listen_host, 0))
             port = reservation.getsockname()[1]
+            if scenario == "reconnect-peer":
+                with socket.socket(family) as peer_reservation:
+                    peer_reservation.bind((listen_host, 0))
+                    peer_port = peer_reservation.getsockname()[1]
         environment["RUMQTTC_TEST_PORT"] = str(port)
         config = directory / "mosquitto.conf"
         lines = [f"listener {port} {listen_host}", "allow_anonymous true", "persistence false"]
@@ -163,6 +179,13 @@ def run_case(
         ):
             try:
                 broker = broker_start(args.mosquitto, config, port, broker_log, host=listen_host)
+                if scenario == "reconnect-peer":
+                    peer_config = directory / "peer.conf"
+                    peer_config.write_text("\n".join([f"listener {peer_port} {listen_host}", *lines[1:]]) + "\n")
+                    with (args.output / f"{label}.peer-broker.log").open("w") as peer_log:
+                        peer_broker = broker_start(args.mosquitto, peer_config, peer_port, peer_log, host=listen_host)
+                    environment["RUMQTTC_EXECUTION_LISTEN_ADDRESS"] = listen_host
+                    environment["RUMQTTC_EXECUTION_PEER_PORT"] = str(peer_port)
                 binary = args.shards_binary if mode == "shards" else args.binary
                 command = [str(binary.resolve()), mode, str(count), str(protocol), str(qos), scenario]
                 if consumer == "python":
@@ -183,24 +206,35 @@ def run_case(
                 )
                 assert child.stdout is not None and child.stdin is not None
                 stdout = child.stdout
-                output: queue.Queue[str | None] = queue.Queue()
+                output: queue.Queue[tuple[int, str] | None] = queue.Queue()
 
                 def read_output():
                     for line in stdout:
-                        output.put(line)
+                        output.put((benchmark_clock_ns(), line))
                     output.put(None)
 
                 reader = threading.Thread(target=read_output)
                 reader.start()
 
-                def message():
-                    line = output.get(timeout=120)
-                    if line is None:
+                def message(phase=None, *, timeout=120):
+                    try:
+                        received = output.get(timeout=timeout)
+                    except queue.Empty as error:
+                        raise TimeoutError(f"timed out waiting for consumer phase {phase or 'startup'}") from error
+                    if received is None:
                         raise RuntimeError("consumer exited before its next barrier")
-                    return json.loads(line)
+                    received_ns, line = received
+                    record = json.loads(line)
+                    if phase is not None and record.get("phase") != phase:
+                        raise RuntimeError(f"expected consumer phase {phase}, got {record.get('phase')}")
+                    return received_ns, record
+
+                def resume():
+                    child.stdin.write("\n")
+                    child.stdin.flush()
 
                 process = psutil.Process(child.pid)
-                result["startup"] = message()
+                _, result["startup"] = message()
                 if result["startup"]["phase"] == "failed_start":
                     # The consumer may finish its cleanup before we can sample it.
                     with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
@@ -224,34 +258,94 @@ def run_case(
                     result["idle"] = snapshot(process)
                     if sys.platform == "linux":
                         result["idle_thread_names"] = linux_thread_names(process)
-                    if scenario == "reconnect":
+                    if scenario == "reconnect-peer":
+                        resume()
+                        message("peer_active")
+                        time.sleep(PEER_BASELINE_SECONDS)
+                        resume()
+                        message("burst_armed")
+                        armed_threads = process.num_threads()
+                        peak_threads = armed_threads
+                        stop_sampling = threading.Event()
+
+                        def sample_threads():
+                            nonlocal peak_threads
+                            while not stop_sampling.wait(THREAD_SAMPLE_SECONDS):
+                                with suppress(psutil.NoSuchProcess):
+                                    peak_threads = max(peak_threads, process.num_threads())
+
+                        sampler = threading.Thread(target=sample_threads)
+                        sampler.start()
+                        stop(broker)
+                        stopped_ns = benchmark_clock_ns()
+                        resume()
+                        progress_ns, _ = message("peer_progress", timeout=5)
+                        remaining = RECONNECT_OUTAGE_SECONDS - (benchmark_clock_ns() - stopped_ns) / 1e9
+                        time.sleep(max(0, remaining))
+                        restart_ns = benchmark_clock_ns()
+                        broker = broker_start(args.mosquitto, config, port, broker_log, host=listen_host)
+                        connected_ns, _ = message("reconnected")
+                        stop_sampling.set()
+                        sampler.join()
+                        sampler = None
+                        result["after_reconnect"] = snapshot(process)
+                        if sys.platform == "linux":
+                            result["after_reconnect_thread_names"] = linux_thread_names(process)
+                        result["reconnect_peer"] = {
+                            "armed_threads": armed_threads,
+                            "peak_threads": max(peak_threads, result["after_reconnect"]["threads"]),
+                            "peer_progress_ns": progress_ns - stopped_ns,
+                            "outage_started_ns": stopped_ns,
+                            "outage_ns": restart_ns - stopped_ns,
+                            "convergence_ns": connected_ns - restart_ns,
+                        }
+                    elif scenario == "reconnect":
                         stop(broker)
                         time.sleep(0.1)
                         broker = broker_start(args.mosquitto, config, port, broker_log, host=listen_host)
-                    child.stdin.write("\n")
-                    child.stdin.flush()
-                    result["measurements"] = message()
+                    resume()
+                    _, result["measurements"] = message("finished")
+                    if scenario == "reconnect-peer":
+                        measurements = result["measurements"]
+                        starts = measurements["peer_burst_started_ns"]
+                        first = bisect_left(starts, stopped_ns)
+                        if first == len(starts):
+                            raise RuntimeError("no peer publishes started after broker exit")
+                        measurements["peer_burst_started_ns"] = starts[first:]
+                        measurements["peer_burst_ns"] = measurements["peer_burst_ns"][first:]
+                        result["reconnect_peer"]["pre_outage_samples"] = first
                     result["after_teardown"] = snapshot(process)
-                    child.stdin.write("\n")
-                    child.stdin.flush()
+                    resume()
                     child.wait(timeout=60)
                     if child.returncode != 0:
                         raise RuntimeError(f"consumer exit status {child.returncode}")
                     result["status"] = "passed"
                     result["distributions"] = {
                         name: distribution(result["measurements"].get(name, []))
-                        for name in ["admission_ns", "completion_ns", "event_ns", "loop_delay_ns"]
+                        for name in [
+                            "admission_ns",
+                            "completion_ns",
+                            "event_ns",
+                            "loop_delay_ns",
+                            "peer_baseline_ns",
+                            "peer_burst_ns",
+                        ]
                     }
             except Exception as error:
                 result["status"] = "failed"
                 result["error"] = str(error)
             finally:
+                if sampler is not None:
+                    stop_sampling.set()
+                    sampler.join()
                 if child is not None:
                     stop(child)
                     if reader is not None:
                         reader.join(timeout=10)
                 if broker is not None:
                     stop(broker)
+                if peer_broker is not None:
+                    stop(peer_broker)
     (args.output / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"{label}: {result['status']}", flush=True)
     return result
@@ -276,19 +370,22 @@ def main() -> int:
     parser.add_argument(
         "--scenarios",
         nargs="+",
-        choices=["idle", "publish", "incoming", "periodic", "reconnect", "hotspot"],
+        choices=["idle", "publish", "incoming", "periodic", "reconnect", "reconnect-peer", "hotspot"],
         default=["idle", "publish", "incoming", "periodic", "reconnect"],
     )
     parser.add_argument("--transports", nargs="+", choices=["tcp", "tls", "ws", "wss"], default=["tcp"])
     parser.add_argument("--repetitions", type=int, default=7)
     parser.add_argument("--rounds", type=int, default=10)
     args = parser.parse_args()
+    consumers = args.consumers or (["c", "python"] if args.python_library else ["c"])
     if any(count < 1 or count > 1000 for count in args.counts) or not 1 <= args.rounds <= 1000 or args.repetitions < 1:
         parser.error("Counts and rounds must be 1..1000 and repetitions must be positive")
     if args.consumers and "python" in args.consumers and not args.python_library:
         parser.error("The Python consumer requires --python-library")
     if not args.listen_address.is_loopback:
         parser.error("--listen-address must be a loopback IP")
+    if "reconnect-peer" in args.scenarios and (consumers != ["c"] or args.transports != ["tcp"] or args.qos != [1]):
+        parser.error("reconnect-peer requires the C consumer, TCP, and QoS 1")
     args.dial_host = args.dial_host or str(args.listen_address)
     args.output.mkdir(parents=True, exist_ok=True)
     metadata = {
@@ -336,6 +433,12 @@ def main() -> int:
         if args.shards_python_library
         else None,
     }
+    if "reconnect-peer" in args.scenarios:
+        metadata["reconnect_peer"] = {
+            "baseline_seconds": PEER_BASELINE_SECONDS,
+            "minimum_outage_seconds": RECONNECT_OUTAGE_SECONDS,
+            "thread_sample_seconds": THREAD_SAMPLE_SECONDS,
+        }
     (args.output / "environment.json").write_text(json.dumps(metadata, indent=2) + "\n")
     stage = None
     if args.shards_binary and args.python_library and not args.shards_python_library:
@@ -350,7 +453,6 @@ def main() -> int:
             stage.append(destination)
     failures = []
     for repetition in range(args.repetitions):
-        consumers = args.consumers or (["c", "python"] if stage else ["c"])
         for consumer, count, protocol, qos, scenario, transport in itertools.product(
             consumers, args.counts, args.protocols, args.qos, args.scenarios, args.transports
         ):

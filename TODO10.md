@@ -35,7 +35,8 @@ record raw samples, artifact hashes, methodology, regressions, ownership and
 teardown contracts. Release-build TCP scaling runs completed on Linux, macOS,
 and Windows through real C and asyncio consumers. Linux also has matched
 TCP/WS/WSS measurements through 100 clients, WS measurements at 1,000 clients,
-and a paired DNS workload that isolates the retained blocking workers.
+and paired DNS workloads for retained workers and peak threads during a
+reconnect burst with a healthy peer.
 [CI run and artifacts](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)
 
 Python's shared selector is benchmark-only; production Python/JavaScript startup

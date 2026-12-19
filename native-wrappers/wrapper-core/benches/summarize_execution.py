@@ -42,15 +42,25 @@ def main() -> None:
                 row[f"{phase}_{field}"] = run.get(phase, {}).get(field, "")
         names = run.get("idle_thread_names")
         row["idle_thread_names"] = json.dumps(names, sort_keys=True) if names is not None else ""
+        reconnect = run.get("reconnect_peer", {})
+        for field in [
+            "armed_threads",
+            "peak_threads",
+            "peer_progress_ns",
+            "outage_ns",
+            "convergence_ns",
+            "pre_outage_samples",
+        ]:
+            row[f"reconnect_{field}"] = reconnect.get(field, "")
         measurements = run.get("measurements", {})
         for field in ["elapsed_ns", "teardown_ns"]:
             row[field] = measurements.get(field, "")
         elapsed = measurements.get("elapsed_ns", 0)
-        for name in ["admission_ns", "completion_ns", "event_ns", "loop_delay_ns"]:
+        for name in ["admission_ns", "completion_ns", "event_ns", "loop_delay_ns", "peer_baseline_ns", "peer_burst_ns"]:
             values = measurements.get(name, [])
             for field in ["samples", "p50_ns", "p95_ns", "p99_ns", "max_ns"]:
                 row[f"{name}_{field}"] = run.get("distributions", {}).get(name, {}).get(field, "")
-            if name != "loop_delay_ns":
+            if name in ("admission_ns", "completion_ns", "event_ns"):
                 row[f"{name}_observations_per_second"] = len(values) * 1e9 / elapsed if elapsed else ""
         rows.append(row)
     if not rows:
