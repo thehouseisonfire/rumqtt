@@ -70,6 +70,28 @@ Both methods preserve the pending MQTT operation and its protocol deadlines.
 The next receive call or iterator step resumes that operation. Use and drop the
 connection from synchronous code.
 
+```rust
+use rumqttc::{Client, MqttOptions, RecvTimeoutError};
+use std::time::Duration;
+
+let options = MqttOptions::new("client-id-sync", "localhost");
+let (_client, mut connection) = Client::builder(options).capacity(10).build();
+
+loop {
+    match connection.recv_timeout(Duration::from_millis(100)) {
+        Ok(Ok(event)) => println!("{event:?}"),
+        Err(RecvTimeoutError::Timeout { .. }) => {
+            // Do other synchronous work before resuming the receive.
+        }
+        Ok(Err(error)) => {
+            eprintln!("MQTT connection error: {error}");
+            break;
+        }
+        Err(RecvTimeoutError::Disconnected) => break,
+    }
+}
+```
+
 Replace reads of the public `connection.eventloop` field with
 `connection.eventloop()`. Use `connection.eventloop_mut()` to configure or
 modify it. Both accessors return `None` while a poll is suspended after a
