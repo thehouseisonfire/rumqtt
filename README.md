@@ -69,7 +69,7 @@ The `*-next` names are the packages published on crates.io; each library target
 is still named `rumqttc`, so application imports remain familiar.
 
 ```bash
-cargo add rumqttc-next@0.34.0-alpha
+cargo add rumqttc-next@0.35.0
 ```
 
 ```rust
@@ -93,8 +93,8 @@ in `Cargo.toml`:
 
 ```toml
 [dependencies]
-rumqttc_v4 = { package = "rumqttc-v4-next", version = "0.34.0-alpha" }
-rumqttc_v5 = { package = "rumqttc-v5-next", version = "0.34.0-alpha" }
+rumqttc_v4 = { package = "rumqttc-v4-next", version = "0.35.0" }
+rumqttc_v5 = { package = "rumqttc-v5-next", version = "0.35.0" }
 ```
 
 The dependency names become the paths used by Rust code:

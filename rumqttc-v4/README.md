@@ -18,7 +18,7 @@ common brokers, see the workspace [recipe guide](https://github.com/thehouseison
 ## Installation
 
 ```bash
-cargo add rumqttc-v4-next@0.34.0-alpha
+cargo add rumqttc-v4-next@0.35.0
 ```
 
 If the same crate also uses `rumqttc-v5-next`, assign distinct dependency names
@@ -26,8 +26,8 @@ because both packages expose a library target named `rumqttc`:
 
 ```toml
 [dependencies]
-rumqttc_v4 = { package = "rumqttc-v4-next", version = "0.34.0-alpha" }
-rumqttc_v5 = { package = "rumqttc-v5-next", version = "0.34.0-alpha" }
+rumqttc_v4 = { package = "rumqttc-v4-next", version = "0.35.0" }
+rumqttc_v5 = { package = "rumqttc-v5-next", version = "0.35.0" }
 ```
 
 Import them through those names, for example `use rumqttc_v4::MqttOptions` and
@@ -229,7 +229,7 @@ subscriber; applications remain responsible for choosing and configuring one.
 
 ```toml
 [dependencies]
-rumqttc-v4-next = { version = "0.34.0-alpha", features = ["tracing"] }
+rumqttc-v4-next = { version = "0.35.0", features = ["tracing"] }
 ```
 
 Enable `tracing-log-compat` instead when tracing events should fall back to

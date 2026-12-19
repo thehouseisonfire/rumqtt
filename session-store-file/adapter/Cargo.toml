@@ -21,8 +21,8 @@ v4 = ["dep:rumqttc-v4"]
 v5 = ["dep:rumqttc-v5"]
 
 [dependencies]
-rumqttc-v4 = { package = "rumqttc-v4-next", path = "../../rumqttc-v4", version = "0.35.0-alpha-1", default-features = false, optional = true }
-rumqttc-v5 = { package = "rumqttc-v5-next", path = "../../rumqttc-v5", version = "0.35.0-alpha-1", default-features = false, optional = true }
+rumqttc-v4 = { package = "rumqttc-v4-next", path = "../../rumqttc-v4", version = "0.35.0", default-features = false, optional = true }
+rumqttc-v5 = { package = "rumqttc-v5-next", path = "../../rumqttc-v5", version = "0.35.0", default-features = false, optional = true }
 atomic-blob-store = { version = "0.1.4", features = ["tokio"] }
 thiserror = "2.0.8"
 tokio = { version = "1.40", features = ["rt"] }

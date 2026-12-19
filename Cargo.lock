@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "mqttbytes-core-next"
-version = "0.35.0-alpha-1"
+version = "0.35.0"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -1568,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "mqttbytes-v4-next"
-version = "0.35.0-alpha-1"
+version = "0.35.0"
 dependencies = [
  "bytes",
  "mqttbytes-core-next",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "mqttbytes-v5-next"
-version = "0.35.0-alpha-1"
+version = "0.35.0"
 dependencies = [
  "bytes",
  "mqttbytes-core-next",
@@ -2104,7 +2104,7 @@ dependencies = [
 
 [[package]]
 name = "rumqttc-core-next"
-version = "0.35.0-alpha-1"
+version = "0.35.0"
 dependencies = [
  "async-tungstenite",
  "base64 0.23.1",
@@ -2128,14 +2128,14 @@ dependencies = [
 
 [[package]]
 name = "rumqttc-next"
-version = "0.35.0-alpha-1"
+version = "0.35.0"
 dependencies = [
  "rumqttc-v5-next",
 ]
 
 [[package]]
 name = "rumqttc-v4-next"
-version = "0.35.0-alpha-1"
+version = "0.35.0"
 dependencies = [
  "async-tungstenite",
  "bytes",
@@ -2174,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "rumqttc-v5-next"
-version = "0.35.0-alpha-1"
+version = "0.35.0"
 dependencies = [
  "async-tungstenite",
  "bytes",
