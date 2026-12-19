@@ -1,8 +1,7 @@
 //! Example of how to configure rumqttc to connect to a server using TLS and authentication.
 use std::error::Error;
 
-use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Transport};
-use tokio_rustls::rustls::ClientConfig;
+use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, TlsConfiguration, Transport};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -13,17 +12,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     mqttoptions.set_keep_alive(5);
     mqttoptions.set_credentials("username", "password");
 
-    // Use rustls-native-certs to load root certificates from the operating system.
-    let mut root_cert_store = tokio_rustls::rustls::RootCertStore::empty();
-    root_cert_store.add_parsable_certificates(
-        rustls_native_certs::load_native_certs().expect("could not load platform certs"),
-    );
-
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(root_cert_store)
-        .with_no_client_auth();
-
-    mqttoptions.set_transport(Transport::tls_with_config(client_config.into()));
+    mqttoptions.set_transport(Transport::tls_with_config(
+        TlsConfiguration::try_default_rustls()?,
+    ));
 
     let (_client, mut eventloop) = AsyncClient::builder(mqttoptions).capacity(10).build();
 

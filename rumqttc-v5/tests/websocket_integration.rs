@@ -48,6 +48,7 @@ use tokio_rustls::{
     TlsAcceptor as RustlsTlsAcceptor,
     rustls::{
         ServerConfig,
+        crypto::CryptoProvider,
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     },
 };
@@ -291,7 +292,10 @@ fn make_rustls_wss_acceptor_and_ca() -> (RustlsTlsAcceptor, Vec<u8>) {
         .unwrap();
     let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
 
-    let server_config = ServerConfig::builder()
+    let provider = CryptoProvider::get_default().expect("test TLS provider should be installed");
+    let server_config = ServerConfig::builder_with_provider(Arc::clone(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(cert_chain, private_key)
         .unwrap();

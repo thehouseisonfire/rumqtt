@@ -21,8 +21,14 @@ fn encode_message(value: &Message) -> Result<Vec<u8>, wincode::WriteError> {
 impl TryFrom<&[u8]> for Message {
     type Error = wincode::ReadError;
 
-    fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        wincode::deserialize_exact(value)
+    fn try_from(mut value: &[u8]) -> Result<Self, Self::Error> {
+        let message = wincode::deserialize_from(&mut value)?;
+        if !value.is_empty() {
+            return Err(wincode::ReadError::InvalidValue(
+                "trailing bytes after message",
+            ));
+        }
+        Ok(message)
     }
 }
 

@@ -3,9 +3,7 @@ use rumqttc::mqttbytes::v5::AuthProperties;
 use rumqttc::{AsyncClient, MqttOptions, mqttbytes::QoS};
 use rumqttc::{TlsConfiguration, Transport};
 use std::error::Error;
-use std::sync::Arc;
 use tokio::task;
-use tokio_rustls::rustls::ClientConfig;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -15,19 +13,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     mqttoptions.set_authentication_method(Some("OAUTH2-JWT".to_string()));
     mqttoptions.set_authentication_data(Some(pubsub_access_token.into()));
 
-    // Use rustls-native-certs to load root certificates from the operating system.
-    let mut root_cert_store = tokio_rustls::rustls::RootCertStore::empty();
-    root_cert_store.add_parsable_certificates(
-        rustls_native_certs::load_native_certs().expect("could not load platform certs"),
-    );
-
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(root_cert_store)
-        .with_no_client_auth();
-
-    let transport = Transport::Tls(TlsConfiguration::Rustls(Arc::new(client_config)));
-
-    mqttoptions.set_transport(transport);
+    mqttoptions.set_transport(Transport::tls_with_config(
+        TlsConfiguration::try_default_rustls()?,
+    ));
 
     let (client, mut eventloop) = AsyncClient::builder(mqttoptions).capacity(10).build();
 

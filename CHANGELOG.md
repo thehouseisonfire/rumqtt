@@ -9,6 +9,34 @@
 
 ---
 
+## [rumqttc-next 0.35.0] - 19-12-2026
+
+### Added
+
+- Both synchronous clients now provide `Client::publish_tracked()` and
+  `Client::try_publish_tracked()` for monitoring publish completion. (#16)
+
+### Changed
+
+- **Breaking change for synchronous clients.** Use `Connection::eventloop()`
+  and `eventloop_mut()` in place of the public `eventloop` field. See the
+  [migration guide](MIGRATION.md#synchronous-receive) for a `recv_timeout()`
+  example and guidance on accessing the event loop.
+- Update the WebSocket and MQTT 5 SCRAM dependencies and the logger used by
+  examples. Refresh the workspace lockfile and update the Rustls examples to
+  use the fallible platform-root configuration helper.
+- Lower the minimum supported Rust version to 1.88.
+
+### Fixed
+
+- `Connection::try_recv()` drives I/O and timers and preserves pending work
+  across synchronous receive calls. (#15)
+- Both clients send keep-alive probes during publish and subscription traffic.
+  MQTT 5 applies the broker's Server Keep Alive override to the current
+  connection. (#14)
+
+---
+
 ## [rumqttc-next 0.35.0-alpha-1] - 08-12-2026
 
 ### Changed
