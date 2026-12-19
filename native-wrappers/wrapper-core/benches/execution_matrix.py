@@ -122,6 +122,7 @@ def run_case(
     child = broker = peer_broker = None
     reader = None
     sampler = None
+    stop_sampling = threading.Event()
     result: dict[str, Any] = {
         "case": label,
         "consumer": consumer,
@@ -140,6 +141,7 @@ def run_case(
         directory = Path(directory)
         listen_host = str(args.listen_address)
         family = socket.AF_INET if args.listen_address.version == 4 else socket.AF_INET6
+        peer_port = None
         with socket.socket(family) as reservation:
             reservation.bind((listen_host, 0))
             port = reservation.getsockname()[1]
@@ -179,7 +181,7 @@ def run_case(
         ):
             try:
                 broker = broker_start(args.mosquitto, config, port, broker_log, host=listen_host)
-                if scenario == "reconnect-peer":
+                if peer_port is not None:
                     peer_config = directory / "peer.conf"
                     peer_config.write_text("\n".join([f"listener {peer_port} {listen_host}", *lines[1:]]) + "\n")
                     with (args.output / f"{label}.peer-broker.log").open("w") as peer_log:
@@ -266,7 +268,6 @@ def run_case(
                         message("burst_armed")
                         armed_threads = process.num_threads()
                         peak_threads = armed_threads
-                        stop_sampling = threading.Event()
 
                         def sample_threads():
                             nonlocal peak_threads
@@ -305,15 +306,16 @@ def run_case(
                         broker = broker_start(args.mosquitto, config, port, broker_log, host=listen_host)
                     resume()
                     _, result["measurements"] = message("finished")
-                    if scenario == "reconnect-peer":
+                    reconnect = result.get("reconnect_peer")
+                    if reconnect is not None:
                         measurements = result["measurements"]
                         starts = measurements["peer_burst_started_ns"]
-                        first = bisect_left(starts, stopped_ns)
+                        first = bisect_left(starts, reconnect["outage_started_ns"])
                         if first == len(starts):
                             raise RuntimeError("no peer publishes started after broker exit")
                         measurements["peer_burst_started_ns"] = starts[first:]
                         measurements["peer_burst_ns"] = measurements["peer_burst_ns"][first:]
-                        result["reconnect_peer"]["pre_outage_samples"] = first
+                        reconnect["pre_outage_samples"] = first
                     result["after_teardown"] = snapshot(process)
                     resume()
                     child.wait(timeout=60)

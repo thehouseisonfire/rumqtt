@@ -262,11 +262,15 @@ static uint64_t monotonic_ns(void) {
 #endif
 }
 
+typedef struct {
+  atomic_ullong released_ns;
+} inflight_release;
+
 static void record_inflight_release(void *userdata, const uint8_t *data, size_t len) {
-  atomic_ullong *released_ns = userdata;
+  inflight_release *release = userdata;
   unsigned long long unset = 0;
   REQUIRE(len == 1 && data[0] == 42);
-  REQUIRE(atomic_compare_exchange_strong(released_ns, &unset, (unsigned long long)monotonic_ns()));
+  REQUIRE(atomic_compare_exchange_strong(&release->released_ns, &unset, (unsigned long long)monotonic_ns()));
 }
 
 static void check_peer_ack_before_teardown(rumqttc_client_t *peer, uint64_t released_ns) {
@@ -340,14 +344,14 @@ static void stalled_reactor_preserves_peer_progress(rumqttc_protocol_t protocol)
   REQUIRE(ready == 0);
 
   /* Keep a payload owned solely by the stalled driver until it drops its in-flight publish. */
-  atomic_ullong released_ns;
-  atomic_init(&released_ns, 0);
+  inflight_release release;
+  atomic_init(&release.released_ns, 0);
   static const uint8_t held_payload[] = {42};
   rumqttc_publish_buffer_t *held = NULL;
   rumqttc_publish_options_t qos1 = native_publish_options(RUMQTTC_QOS_1);
   uint64_t held_id = 0;
   CHECK(rumqttc_publish_buffer_create(native_bytes(held_payload, sizeof(held_payload)),
-                                      record_inflight_release, &released_ns, &held, NULL));
+                                      record_inflight_release, &release, &held, NULL));
   CHECK(rumqttc_client_try_publish_buffer(stalled, native_string("native/readiness/hold"), held, &qos1, &held_id, NULL));
   rumqttc_publish_buffer_release(held);
 
@@ -361,7 +365,7 @@ static void stalled_reactor_preserves_peer_progress(rumqttc_protocol_t protocol)
   rumqttc_completion_t *completions[COMPLETIONS] = {NULL};
   for (unsigned i = 0; i < COMPLETIONS; ++i) {
     int last = i == COMPLETIONS - 1;
-    if (last) REQUIRE(atomic_load(&released_ns) == 0);
+    if (last) REQUIRE(atomic_load(&release.released_ns) == 0);
     const char *topic = last ? "native/readiness/probe" : "native/readiness/peer";
     rumqttc_notification_key_t key;
     CHECK(rumqttc_client_publish_tracked(peer, native_string(topic), native_bytes(NULL, 0),
@@ -382,7 +386,7 @@ static void stalled_reactor_preserves_peer_progress(rumqttc_protocol_t protocol)
     REQUIRE(native_monotonic_ms() < deadline);
     native_sleep_ms(1);
   }
-  check_peer_ack_before_teardown(peer, (uint64_t)atomic_load(&released_ns));
+  check_peer_ack_before_teardown(peer, (uint64_t)atomic_load(&release.released_ns));
   rumqttc_completion_t *after_overflow = NULL;
   CHECK(rumqttc_client_publish_tracked(peer, native_string("native/readiness/peer"), native_bytes(NULL, 0),
                                        &qos1, &after_overflow, NULL));
