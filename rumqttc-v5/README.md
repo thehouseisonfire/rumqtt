@@ -579,12 +579,8 @@ underscored SRV owner or an eagerly resolved address—is used for SNI and DNS-I
 certificate verification. This is routing behavior only; it does not implement
 SRV-ID, DANE/TLSA, or DNSSEC authentication and does not authorize credentials.
 
-The opt-in `system-srv-resolver` feature provides lazy, cached lookup through
-Hickory using the host DNS configuration. Enable it explicitly in the dependency:
-
-```toml
-rumqttc-v5-next = { version = "0.34.0-alpha", features = ["system-srv-resolver"] }
-```
+The development version offers an opt-in `system-srv-resolver` feature for
+lazy, cached lookup through Hickory using the host DNS configuration.
 
 The SRV types and custom resolver API remain available without Hickory. An
 explicitly configured `SrvResolver` always takes precedence. Clearing it restores
@@ -643,11 +639,8 @@ and detailed terminal transmission outcomes. Without it, Rust clients retain com
 request and completion storage. Strict negotiated-capability admission and ordinary
 tracked publish notices remain available without this feature.
 
-Enable it on `rumqttc-v5-next` (or through the `rumqttc-next` facade):
-
-```toml
-rumqttc = { package = "rumqttc-v5-next", version = "0.34.0-alpha", features = ["bounded-publish"] }
-```
+The development versions of `rumqttc-v5-next` and the `rumqttc-next`
+facade expose this feature.
 
 With the feature enabled, builder
 `publish_budget(PublishBudgetLimits { max_outstanding, max_bytes })` opts into

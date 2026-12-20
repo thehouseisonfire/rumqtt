@@ -1205,6 +1205,14 @@
 
 ---
 
+## [rumqttc-next 0.35.0] - 19-12-2026
+
+This release backported selected client changes already described under
+Unreleased. See the [0.35.0 changelog](https://github.com/thehouseisonfire/rumqtt/blob/rumqttc-next-0.35.0/CHANGELOG.md#rumqttc-next-0350---19-12-2026)
+for the backport details.
+
+---
+
 ## [rumqttc-next 0.34.0-alpha] - 19-07-2026
 
 

@@ -1,10 +1,13 @@
 # Proxy Recipes
 
-Enable `http-proxy` for HTTP(S), `socks-proxy` for SOCKS5, or the `proxy`
-compatibility umbrella to enable both protocols.
+In the development version, enable `http-proxy` for HTTP(S), `socks-proxy`
+for SOCKS5, or `proxy` for both protocols.
+
+For the published 0.35.0 backport, use the `proxy` feature with the
+[0.35.0 HTTP proxy recipe](https://github.com/thehouseisonfire/rumqtt/blob/rumqttc-next-0.35.0/docs/recipes/proxies.md).
 
 ```toml
-rumqttc-v5-next = { version = "0.34.0-alpha", features = ["socks-proxy"] }
+rumqttc-v5-next = { version = "0.35.0", features = ["proxy"] }
 ```
 
 ## HTTP Proxy

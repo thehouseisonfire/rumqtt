@@ -52,8 +52,9 @@ Compile-checked example:
 
 Do not log secrets from request modifiers.
 
-Both request modifier APIs receive `WebSocketRequestContext` in the request's
-HTTP extensions. It contains the configured broker, dial target, TLS authority,
+On the current development branch, both request modifier APIs receive
+`WebSocketRequestContext` in the request's HTTP extensions. It contains the
+configured broker, dial target, TLS authority,
 and original connection deadline; changing the request URI does not change
 these transport choices. Context is constructed only when a modifier is invoked,
 so connections without modifiers avoid its allocations.

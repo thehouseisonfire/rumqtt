@@ -38,7 +38,8 @@ need your native TLS engine, use an [application-supplied connector](#applicatio
 
 ## OS Certificate Verification
 
-Enable `rustls-platform-verifier` alongside your chosen Rustls crypto provider.
+On the current development branch, enable `rustls-platform-verifier` alongside
+your chosen Rustls crypto provider.
 The default `use-rustls` feature selects AWS-LC.
 
 ```rust,no_run

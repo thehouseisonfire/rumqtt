@@ -363,11 +363,8 @@ options.set_transport(Transport::ws());
 ```
 
 Pairing a TCP broker with `Transport::Ws` or `Transport::Wss` returns
-`BrokerTransportMismatch`. Published releases through `0.34.0-alpha` report
-that mismatch from `EventLoop::poll()`, so a loop that retries every connection
-error will report it repeatedly. Current code can reject it before polling
-with `MqttOptions::validate()`; the fallible builders call this validation
-automatically:
+`BrokerTransportMismatch`. Use `MqttOptions::validate()` to reject the mismatch
+before polling. The fallible builders call this validation automatically:
 
 ```rust,ignore
 use rumqttc::{ConfigError, MqttOptions, Transport};
