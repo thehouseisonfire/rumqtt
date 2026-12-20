@@ -37,7 +37,8 @@ fn invalid() -> crate::Error {
 }
 
 pub fn parse_identities(identities: &[TlsExternalIdentity]) -> crate::Result<Vec<Arc<Identity>>> {
-    let provider = rumqttc_core::rustls_crypto_provider().map_err(|_| invalid())?;
+    let provider = rumqttc_core::rustls_crypto_provider()
+        .map_err(|error| super::map_rustls_provider_error(&error, invalid))?;
     let supported = provider
         .signature_verification_algorithms
         .supported_schemes();

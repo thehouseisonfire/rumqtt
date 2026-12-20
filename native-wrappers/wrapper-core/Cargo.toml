@@ -46,6 +46,8 @@ readiness = ["dep:arc-swap", "dep:windows-sys"]
 transport-proof = ["dep:cc"]
 # Private application-owned TLS feasibility/measurement harness; never a public C capability.
 tls-connector-proof = ["dep:cc", "use-native-tls", "http-proxy"]
+# Private provider-unification regression profile, recorded in the native workspace lockfile.
+graviola-provider-proof = ["use-rustls-no-provider", "rumqttc_v4/use-rustls-graviola"]
 
 file-session-store = ["dep:windows-sys", "windows-sys/Win32_Storage_FileSystem", "dep:rumqttc-session-store-file-next", "rumqttc_v4/owned-session-store", "rumqttc_v5/owned-session-store"]
 

@@ -98,11 +98,11 @@ jobs:
           python3 -m unittest benchmarks/tests/test_runner.py benchmarks/tests/test_broker_fixture.py
 
   msrv:
-    name: Rust 1.88 MSRV
+    name: Rust 1.89 MSRV
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.89.0
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: Linux-session-store-file-msrv

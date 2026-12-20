@@ -253,7 +253,7 @@ type Work =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, TransportFailure>> + Send>>;
 #[allow(
     deprecated,
-    reason = "Atomic fetch_update is available at the Rust 1.88 MSRV"
+    reason = "Atomic fetch_update is available at the workspace MSRV"
 )]
 fn operation(
     owner: Owner,

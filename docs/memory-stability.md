@@ -44,7 +44,7 @@ machine-readable output and does not replace the documented official profile.
 | Setting | Value |
 | --- | --- |
 | Host requirement | Linux, x86_64, Docker, cgroup v2 |
-| Rust toolchain and target | Rust 1.88.0, `x86_64-unknown-linux-musl` |
+| Rust toolchain and target | Rust 1.89.0, `x86_64-unknown-linux-musl` |
 | Build | Workspace release profile, locked dependencies, LTO, stripped, static musl 1.2.5 |
 | Client features | `default-features = false`; no optional features |
 | Runtime and transport | Tokio current-thread; plain TCP with TCP_NODELAY |
@@ -222,8 +222,7 @@ v4 overall=Fail passing_runs=2/3
 v5 overall=Pass passing_runs=3/3
 ```
 
-These recorded values predate the Rust 1.88 MSRV update; current profile runs
-use the Rust 1.88.0 builder declared above.
+The current profile uses the Rust 1.89.0 builder declared above.
 
 ## Throughput observations
 

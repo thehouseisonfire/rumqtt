@@ -225,10 +225,10 @@ change the verified recipe.
 
 ### MSRV handling
 
-Do not add the interoperability target to the Rust 1.88 MSRV job unless the
-selected `mqtt-typed-client` backend and all of its dependencies support Rust
-1.88. The normal adapter MSRV check must remain intact. Document any newer
-recipe-only compiler requirement in the README dependency section.
+Add the interoperability target to the MSRV job only if the selected
+`mqtt-typed-client` backend and its dependencies support the adapter workspace's
+MSRV. Keep the normal adapter MSRV check. Document any newer recipe-only
+compiler requirement in the README dependency section.
 
 ## Optional behavioral test
 
@@ -277,7 +277,7 @@ This TODO is complete when all of the following are true:
   combinations;
 - CI runs those checks on Linux, macOS, and Windows with `--locked`;
 - CI rejects duplicate or older rumqttc-next backend versions;
-- the adapter's Rust 1.88 MSRV job still passes independently;
+- the adapter's MSRV job passes independently;
 - the lockfile and changelog are updated; and
 - the documentation clearly separates MQTT protocol-session persistence from
   typed-client routing and application-state persistence.

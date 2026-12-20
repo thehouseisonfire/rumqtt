@@ -73,8 +73,10 @@ repos:
           export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}";
           export RUSTFLAGS="-D warnings -W clippy::pedantic -W clippy::nursery";
 
+          source scripts/graviola-feature-options.sh;
+          RUSTUP_TOOLCHAIN=stable set_graviola_feature_options clippy;
           cargo +stable clippy --fix --allow-dirty --all-targets -p mqttbytes-core-next;
-          cargo +stable hack clippy --fix --allow-dirty --each-feature --exclude-all-features --no-dev-deps -p mqttbytes-v4-next -p mqttbytes-v5-next -p rumqttc-core-next -p rumqttc-v4-next -p rumqttc-v5-next
+          cargo +stable hack clippy --fix --allow-dirty --each-feature "${feature_options[@]}" --no-dev-deps -p mqttbytes-v4-next -p mqttbytes-v5-next -p rumqttc-core-next -p rumqttc-v4-next -p rumqttc-v5-next
           '
         language: system
         pass_filenames: false
@@ -198,14 +200,21 @@ repos:
             -D clippy::multiple_crate_versions
           ";
 
+          source scripts/graviola-feature-options.sh;
+          set_graviola_feature_options clippy;
+          providers=use-rustls-ring;
+          if [[ "$graviola_enabled" == true ]]; then
+            providers+=,use-rustls-graviola;
+          fi;
+
           cargo hack clippy
           --fix
           --allow-dirty
           --all-targets
           --feature-powerset
-          --exclude-all-features
-          --mutually-exclusive-features use-rustls-ring,use-rustls-aws-lc
-          --mutually-exclusive-features use-rustls-ring,use-rustls
+          "${feature_options[@]}"
+          --mutually-exclusive-features "$providers,use-rustls-aws-lc"
+          --mutually-exclusive-features "$providers,use-rustls"
           -p rumqttc-v4-next
           -p rumqttc-v5-next
           '
@@ -278,9 +287,11 @@ repos:
           export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}";
           export RUSTFLAGS="-D warnings";
 
+          source scripts/graviola-feature-options.sh;
+          set_graviola_feature_options test;
+
           cargo hack
-          --each-feature
-          --exclude-all-features
+          --each-feature "${feature_options[@]}"
           test
           -p mqttbytes-v4-next
           -p mqttbytes-v5-next

@@ -1,7 +1,11 @@
 use super::{process_websocket_connection, websocket_handshake_callback};
 #[cfg(all(
     feature = "use-rustls-no-provider",
-    any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+    any(
+        feature = "use-rustls-ring",
+        feature = "use-rustls-aws-lc",
+        feature = "use-rustls-graviola"
+    )
 ))]
 use rumqttc::Transport;
 use rumqttc::{AsyncClient, Broker, Event, Incoming, MqttOptions, WebSocketRequestContext};
@@ -21,7 +25,11 @@ async fn both_request_modifiers_preserve_routing_and_the_original_deadline() {
         if encrypted
             && !cfg!(all(
                 feature = "use-rustls-no-provider",
-                any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+                any(
+                    feature = "use-rustls-ring",
+                    feature = "use-rustls-aws-lc",
+                    feature = "use-rustls-graviola"
+                )
             ))
         {
             continue;
@@ -48,7 +56,11 @@ async fn check_request_modifier_context(encrypted: bool, proxied: bool, fallible
     let port = listener.local_addr().unwrap().port();
     #[cfg(all(
         feature = "use-rustls-no-provider",
-        any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+        any(
+            feature = "use-rustls-ring",
+            feature = "use-rustls-aws-lc",
+            feature = "use-rustls-graviola"
+        )
     ))]
     let (tls_acceptor, ca) = super::make_rustls_wss_acceptor_and_ca();
     let server = tokio::spawn(async move {
@@ -66,7 +78,11 @@ async fn check_request_modifier_context(encrypted: bool, proxied: bool, fallible
         }
         #[cfg(all(
             feature = "use-rustls-no-provider",
-            any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+            any(
+                feature = "use-rustls-ring",
+                feature = "use-rustls-aws-lc",
+                feature = "use-rustls-graviola"
+            )
         ))]
         let stream: Box<dyn TestStream> = if encrypted {
             Box::new(tls_acceptor.accept(stream).await.unwrap())
@@ -75,7 +91,11 @@ async fn check_request_modifier_context(encrypted: bool, proxied: bool, fallible
         };
         #[cfg(not(all(
             feature = "use-rustls-no-provider",
-            any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+            any(
+                feature = "use-rustls-ring",
+                feature = "use-rustls-aws-lc",
+                feature = "use-rustls-graviola"
+            )
         )))]
         let stream: Box<dyn TestStream> = Box::new(stream);
         let mut websocket = accept_hdr_async(
@@ -100,7 +120,11 @@ async fn check_request_modifier_context(encrypted: bool, proxied: bool, fallible
     );
     #[cfg(all(
         feature = "use-rustls-no-provider",
-        any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+        any(
+            feature = "use-rustls-ring",
+            feature = "use-rustls-aws-lc",
+            feature = "use-rustls-graviola"
+        )
     ))]
     if encrypted {
         options.set_transport(Transport::wss(ca, None, None));

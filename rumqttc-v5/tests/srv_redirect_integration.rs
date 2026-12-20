@@ -152,6 +152,7 @@ async fn read_http_target(stream: &mut TcpStream) -> (String, bool) {
 #[cfg(feature = "http-proxy")]
 async fn spawn_http_proxy(
     reject_candidates: bool,
+    connection_count: usize,
 ) -> (
     u16,
     Arc<Mutex<Vec<(String, bool)>>>,
@@ -162,7 +163,7 @@ async fn spawn_http_proxy(
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = requests.clone();
     let task = tokio::spawn(async move {
-        for _ in 0..3 {
+        for _ in 0..connection_count {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (target, has_auth) = read_http_target(&mut stream).await;
             captured.lock().unwrap().push((target.clone(), has_auth));
@@ -195,7 +196,7 @@ async fn spawn_http_proxy(
 #[cfg(feature = "http-proxy")]
 #[tokio::test]
 async fn http_proxy_uses_srv_candidates_and_retries_setup_failures() {
-    let (port, requests, proxy) = spawn_http_proxy(false).await;
+    let (port, requests, proxy) = spawn_http_proxy(false, 3).await;
     let mut eventloop = EventLoop::new(
         options(
             Proxy::http("127.0.0.1", port).with_credentials("proxy-user", SECRET),
@@ -222,7 +223,7 @@ async fn http_proxy_uses_srv_candidates_and_retries_setup_failures() {
 #[cfg(feature = "http-proxy")]
 #[tokio::test]
 async fn http_proxy_exhaustion_is_structured_and_redacted() {
-    let (port, requests, proxy) = spawn_http_proxy(true).await;
+    let (port, requests, proxy) = spawn_http_proxy(true, 3).await;
     let mut eventloop = EventLoop::new(
         options(
             Proxy::http("127.0.0.1", port).with_credentials("proxy-user", SECRET),
@@ -242,6 +243,84 @@ async fn http_proxy_exhaustion_is_structured_and_redacted() {
     assert!(!diagnostic.contains("proxy-user"));
     proxy.await.unwrap();
     assert_eq!(requests.lock().unwrap().len(), 3);
+}
+
+#[cfg(all(
+    feature = "http-proxy",
+    feature = "use-rustls-graviola",
+    debug_assertions
+))]
+#[tokio::test]
+async fn unsupported_graviola_cpu_is_reported_before_dialing_the_https_proxy() {
+    const CHILD: &str = "RUMQTTC_TEST_GRAVIOLA_PROXY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "unsupported_graviola_cpu_is_reported_before_dialing_the_https_proxy",
+            ])
+            .env(CHILD, "1")
+            .env("GRAVIOLA_CPU_DISABLE_aes", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Graviola HTTPS proxy subprocess failed\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (origin_port, _, origin) = spawn_http_proxy(true, 1).await;
+    let proxy_socket = tokio::net::TcpSocket::new_v4().unwrap();
+    proxy_socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let proxy_port = proxy_socket.local_addr().unwrap().port();
+    let dials = Arc::new(Mutex::new(Vec::new()));
+    let dial_log = Arc::clone(&dials);
+    let mut options = options(Proxy::http("127.0.0.1", origin_port), records());
+    options.set_socket_connector(move |endpoint, _| {
+        dial_log.lock().unwrap().push(endpoint.clone());
+        async move { TcpStream::connect(endpoint).await }
+    });
+    let mut eventloop = EventLoop::new(options, 10);
+    drive_redirect(&mut eventloop).await;
+
+    // Reach the origin over HTTP, then use an unreachable HTTPS proxy for the TCP SRV targets.
+    let ca = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        .unwrap()
+        .cert
+        .pem()
+        .into_bytes();
+    eventloop.options.set_proxy(Proxy::https(
+        "127.0.0.1",
+        proxy_port,
+        rumqttc::TlsConfiguration::Simple {
+            ca,
+            alpn: None,
+            client_auth: None,
+        },
+    ));
+    let error = timeout(Duration::from_secs(2), eventloop.poll())
+        .await
+        .unwrap()
+        .unwrap_err();
+    let ConnectionError::Redirect(redirect) = error else {
+        panic!("expected a redirect error, got {error:?}");
+    };
+    let RedirectFailure::FollowFailed(cause) = redirect.failure else {
+        panic!(
+            "expected a terminal proxy error, got {:?}",
+            redirect.failure
+        );
+    };
+    assert!(matches!(
+        cause.as_ref(),
+        ConnectionError::Proxy(rumqttc_core::ProxyError::Tls(error))
+            if rumqttc_core::GraviolaUnsupportedCpu::is_cause_of(error)
+    ));
+    assert_eq!(*dials.lock().unwrap(), [format!("127.0.0.1:{origin_port}")]);
+    origin.await.unwrap();
 }
 
 #[cfg(feature = "socks-proxy")]

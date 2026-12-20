@@ -413,6 +413,17 @@ fn http_proxy_status_codes_keep_safe_typed_mappings() {
 
 #[cfg(feature = "use-rustls-no-provider")]
 #[test]
+fn unsupported_graviola_cpu_is_classified_as_tls_configuration() {
+    let cpu_error = || rumqttc_core::TlsError::from(rumqttc_core::GraviolaUnsupportedCpu);
+    let errors = [mapped4(cpu_error().into()), mapped5(cpu_error().into())];
+    for error in errors {
+        let details = error.native_failure().unwrap();
+        assert_eq!((details.domain, details.code), (D::Tls, C::Configuration));
+    }
+}
+
+#[cfg(feature = "use-rustls-no-provider")]
+#[test]
 fn opaque_tls_causes_have_explicit_unknown_classification_without_text() {
     let error = mapped5(rumqttc_v5::ConnectionError::Tls(
         rustls::Error::General("secret backend text".into()).into(),

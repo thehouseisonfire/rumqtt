@@ -328,10 +328,12 @@ AWS-LC and uses system CA certificates with `WebPKI` for verification.
 | `use-rustls-no-provider` | Enable Rustls with an application-selected crypto provider |
 | `use-rustls-aws-lc` | Enable Rustls with AWS-LC |
 | `use-rustls-ring` | Enable Rustls with ring |
+| `use-rustls-graviola` | Enable Rustls with Graviola on supported `x86_64` and `aarch64` CPUs |
 | `rustls-platform-verifier` | Enable opt-in OS certificate verification with Rustls |
 | `custom-tls` | Enable application-supplied TLS connectors, including builds without Rustls |
 
-`use-rustls-aws-lc` and `use-rustls-ring` are mutually exclusive.
+The AWS-LC, ring, and Graviola provider features are mutually exclusive. Set
+`default-features = false` to select ring or Graviola.
 Use `TlsConfiguration::try_rustls_with_platform_verifier(...)` to select OS
 certificate verification explicitly. For a custom TLS engine, implement
 `TlsHandshakeConnector` and pass `TlsConfiguration::Connector` to

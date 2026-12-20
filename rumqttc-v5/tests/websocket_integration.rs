@@ -22,7 +22,11 @@ use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 #[cfg(all(
     feature = "use-rustls-no-provider",
-    any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+    any(
+        feature = "use-rustls-ring",
+        feature = "use-rustls-aws-lc",
+        feature = "use-rustls-graviola"
+    )
 ))]
 use tokio_rustls::{
     TlsAcceptor as RustlsTlsAcceptor,
@@ -338,7 +342,11 @@ async fn mqtt_redirect_to_websocket_preserves_the_advertised_request_target() {
     websocket_task.abort();
 }
 
-#[cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
+#[cfg(any(
+    feature = "use-rustls-ring",
+    feature = "use-rustls-aws-lc",
+    feature = "use-rustls-graviola"
+))]
 async fn follow_secure_websocket_redirect(
     advertised: String,
     transport: Transport,
@@ -405,7 +413,11 @@ async fn follow_secure_websocket_redirect(
 
 #[cfg(all(
     feature = "use-rustls-no-provider",
-    any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+    any(
+        feature = "use-rustls-ring",
+        feature = "use-rustls-aws-lc",
+        feature = "use-rustls-graviola"
+    )
 ))]
 fn make_rustls_wss_acceptor_and_ca() -> (RustlsTlsAcceptor, Vec<u8>) {
     let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -433,7 +445,11 @@ fn make_rustls_wss_acceptor_and_ca() -> (RustlsTlsAcceptor, Vec<u8>) {
 
 #[cfg(all(
     feature = "use-rustls-no-provider",
-    any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+    any(
+        feature = "use-rustls-ring",
+        feature = "use-rustls-aws-lc",
+        feature = "use-rustls-graviola"
+    )
 ))]
 #[tokio::test]
 #[allow(clippy::result_large_err)]
@@ -473,7 +489,11 @@ async fn mqtt_redirect_to_rustls_websocket_preserves_the_advertised_request_targ
 
 #[cfg(all(
     feature = "use-rustls-no-provider",
-    any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+    any(
+        feature = "use-rustls-ring",
+        feature = "use-rustls-aws-lc",
+        feature = "use-rustls-graviola"
+    )
 ))]
 #[tokio::test]
 async fn wss_client_publishes_over_tls_websocket() {
@@ -526,7 +546,11 @@ async fn wss_client_publishes_over_tls_websocket() {
 
 #[cfg(all(
     feature = "use-rustls-no-provider",
-    any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+    any(
+        feature = "use-rustls-ring",
+        feature = "use-rustls-aws-lc",
+        feature = "use-rustls-graviola"
+    )
 ))]
 #[tokio::test]
 async fn wss_client_reconnects_and_delivers_all_messages() {

@@ -68,46 +68,94 @@ pub enum Error {
 }
 
 #[cfg(feature = "use-rustls-no-provider")]
+/// The CPU lacks instructions required by the Graviola provider.
+#[derive(Debug, thiserror::Error)]
+#[error("The current CPU lacks instructions required by the Graviola rustls provider")]
+pub struct GraviolaUnsupportedCpu;
+
+#[cfg(feature = "use-rustls-no-provider")]
+impl GraviolaUnsupportedCpu {
+    /// Recognizes this provider error inside the shared Rustls error variant.
+    #[must_use]
+    pub fn is_cause_of(error: &Error) -> bool {
+        matches!(error, Error::TLS(rustls::Error::Other(cause)) if cause.0.is::<Self>())
+    }
+}
+
+#[cfg(feature = "use-rustls-no-provider")]
+impl From<GraviolaUnsupportedCpu> for Error {
+    fn from(error: GraviolaUnsupportedCpu) -> Self {
+        Self::TLS(rustls::OtherError(Arc::new(error)).into())
+    }
+}
+
+#[cfg(feature = "use-rustls-no-provider")]
 type RustlsClientConfigBuilder = ConfigBuilder<ClientConfig, WantsVerifier>;
+
+#[cfg(feature = "use-rustls-no-provider")]
+const RUSTLS_PROVIDER_FEATURES: (bool, bool, bool) = (
+    cfg!(feature = "use-rustls-ring"),
+    cfg!(feature = "use-rustls-aws-lc"),
+    cfg!(feature = "use-rustls-graviola"),
+);
+
+#[cfg(feature = "use-rustls-no-provider")]
+/// Check the CPU requirements of the feature-selected Rustls provider.
+///
+/// # Errors
+/// Returns an error if the built-in Graviola provider cannot run on this CPU.
+#[allow(
+    clippy::missing_const_for_fn,
+    reason = "Graviola builds must detect runtime CPU features"
+)]
+pub fn check_rustls_provider_cpu() -> Result<(), Error> {
+    #[cfg(all(
+        feature = "use-rustls-graviola",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if RUSTLS_PROVIDER_FEATURES == (false, false, true)
+        && CryptoProvider::get_default().is_none()
+        && !graviola::util::is_cpu_supported()
+    {
+        return Err(GraviolaUnsupportedCpu.into());
+    }
+    Ok(())
+}
 
 #[cfg(feature = "use-rustls-no-provider")]
 /// Select the installed or feature-selected Rustls crypto provider.
 ///
 /// # Errors
-/// Returns an error if no crypto provider is available.
+/// Returns an error if no crypto provider is available or the selected Graviola
+/// provider cannot run on this CPU.
 pub fn rustls_crypto_provider() -> Result<Arc<CryptoProvider>, Error> {
+    check_rustls_provider_cpu()?;
     if let Some(provider) = CryptoProvider::get_default() {
         return Ok(Arc::clone(provider));
     }
 
-    let provider: Option<CryptoProvider> = {
-        #[cfg(all(feature = "use-rustls-ring", not(feature = "use-rustls-aws-lc")))]
-        {
+    match RUSTLS_PROVIDER_FEATURES {
+        #[cfg(feature = "use-rustls-ring")]
+        (true, false, false) => {
             #[allow(
                 deprecated,
                 reason = "The explicit Ring feature supports deployments that choose Ring without post-quantum algorithms"
             )]
             let provider = rustls::crypto::ring::default_provider();
-            Some(provider)
+            Ok(Arc::new(provider))
         }
 
-        #[cfg(all(feature = "use-rustls-aws-lc", not(feature = "use-rustls-ring")))]
-        {
-            Some(rustls::crypto::aws_lc_rs::default_provider())
-        }
+        #[cfg(feature = "use-rustls-aws-lc")]
+        (false, true, false) => Ok(Arc::new(rustls::crypto::aws_lc_rs::default_provider())),
 
-        #[cfg(not(any(
-            all(feature = "use-rustls-ring", not(feature = "use-rustls-aws-lc")),
-            all(feature = "use-rustls-aws-lc", not(feature = "use-rustls-ring"))
-        )))]
-        {
-            None
-        }
-    };
+        #[cfg(all(
+            feature = "use-rustls-graviola",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        (false, false, true) => Ok(Arc::new(rustls_graviola::default_provider())),
 
-    provider
-        .map(Arc::new)
-        .ok_or(Error::CryptoProviderUnavailable)
+        _ => Err(Error::CryptoProviderUnavailable),
+    }
 }
 
 #[cfg(feature = "use-rustls-no-provider")]

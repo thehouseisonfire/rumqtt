@@ -1,9 +1,15 @@
 #![doc = include_str!("../README.md")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-#[cfg(all(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
+#[cfg(any(
+    all(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"),
+    all(
+        feature = "use-rustls-graviola",
+        any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc")
+    )
+))]
 compile_error!(
-    "Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature."
+    "Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature."
 );
 
 #[macro_use]

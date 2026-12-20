@@ -128,6 +128,10 @@ fn tls(error: &rumqttc_core::TlsError, budget: &mut usize) -> Details {
             merge(Details::new(D::Tls, C::Io), source_details(error, budget))
         }
         #[cfg(feature = "use-rustls-no-provider")]
+        E::TLS(_) if rumqttc_core::GraviolaUnsupportedCpu::is_cause_of(error) => {
+            Details::new(D::Tls, C::Configuration)
+        }
+        #[cfg(feature = "use-rustls-no-provider")]
         E::TLS(error) => merge(
             Details::new(D::Tls, C::TlsProtocol),
             source_details(error, budget),
@@ -144,6 +148,12 @@ fn tls(error: &rumqttc_core::TlsError, budget: &mut usize) -> Details {
         | E::NoValidKeyInChain => Details::new(D::Tls, C::Configuration),
         E::Addr(_) | E::UnsupportedBackendConfiguration => Details::new(D::Tls, C::Configuration),
     }
+}
+
+#[cfg(feature = "use-rustls-no-provider")]
+pub(super) fn tls_details(error: &rumqttc_core::TlsError) -> Details {
+    let mut budget = SOURCE_BUDGET;
+    tls(error, &mut budget)
 }
 
 #[cfg(feature = "websocket")]

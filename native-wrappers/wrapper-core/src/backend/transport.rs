@@ -96,7 +96,7 @@ async fn connect(
 
 #[allow(
     deprecated,
-    reason = "Atomic fetch_update is available at the Rust 1.88 MSRV"
+    reason = "Atomic fetch_update is available at the workspace MSRV"
 )]
 fn request(
     client_id: &str,

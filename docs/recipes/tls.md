@@ -21,6 +21,45 @@ The compile-checked examples are:
 Use this pattern for public CA certificates, managed brokers, and corporate
 trust stores already installed on the host.
 
+## Graviola as the Rustls Crypto Provider
+
+Graviola can simplify builds on supported `x86_64` and `aarch64` CPUs because
+its crypto implementation needs no C compiler or separate assembler. Check that
+your deployment hardware meets the [upstream CPU requirements](https://github.com/ctz/graviola#limitations).
+
+In your application's `Cargo.toml`, set these fields on your `rumqttc-v4-next`,
+`rumqttc-v5-next`, or `rumqttc-next` dependency:
+
+```toml
+default-features = false
+features = ["use-rustls-graviola"]
+```
+
+Use `Transport::try_tls_with_default_config()` for platform roots or pass a
+PEM-encoded private CA to `Transport::tls()`. The feature selects Graviola for
+rumqttc configurations that use the built-in provider. If your application
+uses both protocol crates, select the same provider for both. An
+application-installed process-wide Rustls provider still takes precedence.
+
+The feature also enables TLS 1.2 on the shared Rustls dependency. Cargo features
+are additive. Check `cargo tree -e features` to see which other dependencies
+enable `ring` or `aws-lc-rs`.
+
+For application-owned provider selection, disable rumqttc's default features
+and enable `use-rustls-no-provider`. Add both provider dependencies in
+`Cargo.toml`.
+
+```toml
+[dependencies]
+graviola = "0.4.6"
+rustls-graviola = "0.4.6"
+```
+
+At startup, call `graviola::util::is_cpu_supported()` and return a configuration
+error if it returns `false`. After the CPU check succeeds, call
+`rustls_graviola::default_provider().install_default()` and handle any installation
+error before creating a Rustls configuration.
+
 ## TLS 1.2 Brokers
 
 The default Rustls build in both clients and the `rumqttc-next` facade

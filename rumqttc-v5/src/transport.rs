@@ -188,7 +188,11 @@ impl Transport {
 mod tests {
     #[cfg(all(
         feature = "use-rustls-no-provider",
-        any(feature = "use-rustls-aws-lc", feature = "use-rustls-ring")
+        any(
+            feature = "use-rustls-aws-lc",
+            feature = "use-rustls-ring",
+            feature = "use-rustls-graviola"
+        )
     ))]
     #[test]
     fn tls_default_config_uses_rustls() {
@@ -200,7 +204,11 @@ mod tests {
 
     #[cfg(all(
         feature = "use-rustls-no-provider",
-        any(feature = "use-rustls-aws-lc", feature = "use-rustls-ring")
+        any(
+            feature = "use-rustls-aws-lc",
+            feature = "use-rustls-ring",
+            feature = "use-rustls-graviola"
+        )
     ))]
     #[test]
     fn try_tls_default_config_uses_rustls() {
@@ -213,7 +221,11 @@ mod tests {
     #[cfg(all(
         feature = "websocket",
         feature = "use-rustls-no-provider",
-        any(feature = "use-rustls-aws-lc", feature = "use-rustls-ring")
+        any(
+            feature = "use-rustls-aws-lc",
+            feature = "use-rustls-ring",
+            feature = "use-rustls-graviola"
+        )
     ))]
     #[test]
     fn wss_default_config_uses_rustls() {
@@ -226,7 +238,11 @@ mod tests {
     #[cfg(all(
         feature = "websocket",
         feature = "use-rustls-no-provider",
-        any(feature = "use-rustls-aws-lc", feature = "use-rustls-ring")
+        any(
+            feature = "use-rustls-aws-lc",
+            feature = "use-rustls-ring",
+            feature = "use-rustls-graviola"
+        )
     ))]
     #[test]
     fn try_wss_default_config_uses_rustls() {

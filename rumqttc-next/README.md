@@ -26,6 +26,7 @@ cargo add rumqttc-next@0.35.0
 This crate forwards the MQTT 5 client features from `rumqttc-v5-next`, including:
 
 - `use-rustls` / `use-rustls-no-provider` / `use-rustls-aws-lc` / `use-rustls-ring`
+- `use-rustls-graviola` (requires a supported `x86_64` or `aarch64` CPU)
 - `rustls-platform-verifier`
 - `custom-tls`
 - `websocket`

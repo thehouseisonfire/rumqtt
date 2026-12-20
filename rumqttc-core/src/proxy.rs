@@ -194,6 +194,11 @@ impl Proxy {
         network_options: NetworkOptions,
         socket_connector: Option<SocketConnector>,
     ) -> Result<Box<dyn AsyncReadWrite>, ProxyError> {
+        #[cfg(all(feature = "http-proxy", feature = "use-rustls-no-provider"))]
+        if let ProxyKind::Https(TlsConfiguration::Simple { .. }) = &self.kind {
+            tls::check_rustls_provider_cpu()?;
+        }
+
         #[cfg(all(feature = "http-proxy", feature = "custom-tls"))]
         let deadline = network_options.connection_deadline();
         let proxy_addr = socket_address(&self.host, self.port);

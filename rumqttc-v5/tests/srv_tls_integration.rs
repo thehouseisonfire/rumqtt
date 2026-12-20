@@ -1,4 +1,8 @@
-#![cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
+#![cfg(any(
+    feature = "use-rustls-ring",
+    feature = "use-rustls-aws-lc",
+    feature = "use-rustls-graviola"
+))]
 
 use bytes::BytesMut;
 use rcgen::{
@@ -10,6 +14,8 @@ use rumqttc::{
     ConnectionError, Event, EventLoop, MqttOptions, RedirectDecision, RedirectFailure,
     RedirectPolicy, RedirectTargetProfile, SrvRecord, SrvResolver, Transport,
 };
+#[cfg(all(feature = "use-rustls-graviola", debug_assertions))]
+use rumqttc_core::GraviolaUnsupportedCpu;
 use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroUsize;
@@ -19,12 +25,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-#[cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
 use tokio_rustls::{
     TlsAcceptor as RustlsTlsAcceptor,
     rustls::{
         ServerConfig,
-        crypto::CryptoProvider,
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     },
 };
@@ -206,26 +210,12 @@ fn options(
     options
 }
 
-#[cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
-fn install_rustls_provider() {
-    #[cfg(feature = "use-rustls-ring")]
-    #[allow(
-        deprecated,
-        reason = "Exercise the explicitly selected Ring TLS backend"
-    )]
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-
-    #[cfg(all(not(feature = "use-rustls-ring"), feature = "use-rustls-aws-lc"))]
-    drop(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default());
-}
-
-#[cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
 fn rustls_acceptor(cert: &[u8], key: &[u8]) -> RustlsTlsAcceptor {
     let chain = CertificateDer::pem_slice_iter(cert)
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(key).unwrap();
-    let provider = Arc::clone(CryptoProvider::get_default().expect("test TLS provider installed"));
+    let provider = rumqttc_core::rustls_crypto_provider().unwrap();
     RustlsTlsAcceptor::from(Arc::new(
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -236,7 +226,6 @@ fn rustls_acceptor(cert: &[u8], key: &[u8]) -> RustlsTlsAcceptor {
     ))
 }
 
-#[cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
 async fn spawn_rustls_server(
     acceptor: RustlsTlsAcceptor,
     code: ConnectReturnCode,
@@ -277,10 +266,8 @@ async fn assert_mqtt_failure(mut eventloop: EventLoop, tasks: Vec<tokio::task::J
     }
 }
 
-#[cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
 #[tokio::test]
 async fn rustls_authenticates_the_srv_target_and_retries_identity_failure() {
-    install_rustls_provider();
     let certs = certificates();
     let (origin_port, origin) = spawn_origin().await;
     let (first_port, first) = spawn_rustls_server(
@@ -314,10 +301,8 @@ async fn rustls_authenticates_the_srv_target_and_retries_identity_failure() {
     );
 }
 
-#[cfg(any(feature = "use-rustls-ring", feature = "use-rustls-aws-lc"))]
 #[tokio::test]
 async fn rustls_mqtt_failure_does_not_advance_srv_candidates() {
-    install_rustls_provider();
     let certs = certificates();
     let (origin_port, origin) = spawn_origin().await;
     let (first_port, first) = spawn_rustls_server(
@@ -337,4 +322,71 @@ async fn rustls_mqtt_failure_does_not_advance_srv_candidates() {
     );
     assert_mqtt_failure(EventLoop::new(options, 10), vec![origin, first]).await;
     assert_eq!(attempts.lock().unwrap().len(), 2);
+}
+
+#[cfg(all(feature = "use-rustls-graviola", debug_assertions))]
+#[tokio::test]
+async fn unsupported_graviola_cpu_is_reported_before_dialing_srv_targets() {
+    const CHILD: &str = "RUMQTTC_TEST_GRAVIOLA_SRV_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "unsupported_graviola_cpu_is_reported_before_dialing_srv_targets",
+            ])
+            .env(CHILD, "1")
+            .env("GRAVIOLA_CPU_DISABLE_aes", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Graviola SRV subprocess failed\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let provider_error = rumqttc_core::rustls_crypto_provider().unwrap_err();
+    assert!(GraviolaUnsupportedCpu::is_cause_of(&provider_error));
+
+    let (origin_port, origin) = spawn_origin().await;
+    // Keep both ports bound without listening so either target dial would be refused.
+    let first = tokio::net::TcpSocket::new_v4().unwrap();
+    first.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let first_port = first.local_addr().unwrap().port();
+    let second = tokio::net::TcpSocket::new_v4().unwrap();
+    second.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let second_port = second.local_addr().unwrap().port();
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let options = options(
+        Transport::tls(certificates().ca_pem, None, None),
+        origin_port,
+        &[
+            (FIRST.to_owned(), first_port),
+            (SECOND.to_owned(), second_port),
+        ],
+        Arc::clone(&attempts),
+    );
+    let mut eventloop = EventLoop::new(options, 10);
+    drive_redirect(&mut eventloop).await;
+    let error = timeout(Duration::from_secs(3), eventloop.poll())
+        .await
+        .unwrap()
+        .unwrap_err();
+    let ConnectionError::Redirect(redirect) = error else {
+        panic!("expected a redirect error, got {error:?}");
+    };
+    let RedirectFailure::FollowFailed(cause) = redirect.failure else {
+        panic!(
+            "expected a terminal redirect failure, got {:?}",
+            redirect.failure
+        );
+    };
+    assert!(matches!(
+        cause.as_ref(),
+        ConnectionError::Tls(error) if GraviolaUnsupportedCpu::is_cause_of(error)
+    ));
+    assert_eq!(*attempts.lock().unwrap(), [format!("{ORIGIN}:1883")]);
+    origin.await.unwrap();
 }

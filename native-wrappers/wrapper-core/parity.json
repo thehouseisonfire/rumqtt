@@ -1059,15 +1059,21 @@
       "declarations": []
     },
     {
-      "anchor": "native-v4|rumqttc_v4::@macro:compile_error!(\"Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))]",
-      "expected_shape": "compile_error ! (\"Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature.\")",
-      "rationale": "Private storage/thread-local or Debug implementation generator; no independent C capability. Generator and invocation changes require renewed review.",
+      "anchor": "native-v4|rumqttc_v4::@macro:compile_error!(\"Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (any (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\") , all (feature = \"use-rustls-graviola\" , any (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))))]",
+      "expected_shape": "compile_error ! (\"Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature.\")",
+      "rationale": "The compile-time guard rejects combinations of the AWS-LC, ring and Graviola provider features in this Rust client. Its predicate and diagnostic are reviewed as build inputs.",
       "declarations": []
     },
     {
-      "anchor": "native-v5|rumqttc_v5::@macro:compile_error!(\"Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))]",
-      "expected_shape": "compile_error ! (\"Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature.\")",
-      "rationale": "Private storage/thread-local or Debug implementation generator; no independent C capability. Generator and invocation changes require renewed review.",
+      "anchor": "native-v5|rumqttc_v5::@macro:compile_error!(\"Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (any (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\") , all (feature = \"use-rustls-graviola\" , any (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))))]",
+      "expected_shape": "compile_error ! (\"Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature.\")",
+      "rationale": "The compile-time guard rejects combinations of the AWS-LC, ring and Graviola provider features in this Rust client. Its predicate and diagnostic are reviewed as build inputs.",
+      "declarations": []
+    },
+    {
+      "anchor": "native-common|rumqttc_core::@macro:compile_error!(\"Feature `use-rustls-graviola` requires an x86_64 or aarch64 target.\")#macro [cfg (all (feature = \"use-rustls-graviola\" , not (any (target_arch = \"x86_64\" , target_arch = \"aarch64\"))))]",
+      "expected_shape": "compile_error ! (\"Feature `use-rustls-graviola` requires an x86_64 or aarch64 target.\")",
+      "rationale": "The compile-time guard restricts Graviola to x86_64 and aarch64. The wrapper and C boundary inherit that build constraint when a Rust consumer selects the provider.",
       "declarations": []
     },
     {
@@ -6293,6 +6299,7 @@
     {"id": "c|rumqttc_c::ffi::websocket::rumqttc_websocket_vtable_t::prepare#field", "surface": "c", "kind": "field", "shape": "1: Option < unsafe extern \"C\" fn (* mut c_void , * const rumqttc_websocket_request_t , * mut rumqttc_callback_completion ,) , >", "conditions": [], "source": "native-wrappers/c/src/websocket.rs"},
     {"id": "c|rumqttc_c::ffi::websocket::rumqttc_websocket_vtable_t::reserved#field", "surface": "c", "kind": "field", "shape": "3: [u64 ; 2]", "conditions": [], "source": "native-wrappers/c/src/websocket.rs"},
     {"id": "c|rumqttc_c::ffi::websocket::rumqttc_websocket_vtable_t::struct_size#field", "surface": "c", "kind": "field", "shape": "0: u32", "conditions": [], "source": "native-wrappers/c/src/websocket.rs"},
+    {"id": "native-common|rumqttc_core::@macro:compile_error!(\"Feature `use-rustls-graviola` requires an x86_64 or aarch64 target.\")#macro [cfg (all (feature = \"use-rustls-graviola\" , not (any (target_arch = \"x86_64\" , target_arch = \"aarch64\"))))]", "surface": "native-common", "kind": "macro", "shape": "compile_error ! (\"Feature `use-rustls-graviola` requires an x86_64 or aarch64 target.\")", "conditions": ["cfg (all (feature = \"use-rustls-graviola\" , not (any (target_arch = \"x86_64\" , target_arch = \"aarch64\"))))"], "source": "rumqttc-core/src/lib.rs"},
     {"id": "native-common|rumqttc_core::@use:std::net::SocketAddr#reexport", "surface": "native-common", "kind": "reexport", "shape": "use std::net::SocketAddr visibility=private", "conditions": [], "source": "rumqttc-core/src/lib.rs"},
     {"id": "native-common|rumqttc_core::NetworkOptions#struct", "surface": "native-common", "kind": "struct", "shape": " struct NetworkOptions  form=named private_fields=unconditional", "conditions": [], "source": "rumqttc-core/src/lib.rs"},
     {"id": "native-common|rumqttc_core::NetworkOptions::bind_addr#method", "surface": "native-common", "kind": "method", "shape": "  const fn bind_addr (& self) -> Option < SocketAddr >", "conditions": [], "source": "rumqttc-core/src/lib.rs"},
@@ -6338,7 +6345,7 @@
     {"id": "native-common|rumqttc_core::native_tracing::@macro:scoped_info_span#macro [cfg (feature = \"wrapper-tracing\")]", "surface": "native-common", "kind": "macro", "shape": "# [doc = \" Keep host span behavior, while reducing scoped native spans to one owned record.\"] # [macro_export] macro_rules ! scoped_info_span { (name : $ name : expr , target : $ target : expr , $ ($ fields : tt) *) => { { if $ crate :: native_tracing :: current () . is_some () { $ crate :: scoped_event ! (name : $ name , target : $ target , $ crate :: native_tracing :: tracing :: Level :: INFO , $ ($ fields) *) ; $ crate :: native_tracing :: tracing :: Span :: none () } else { $ crate :: native_tracing :: tracing :: info_span ! (target : $ target , $ name , $ ($ fields) *) } } } ; }", "conditions": ["cfg (feature = \"wrapper-tracing\")"], "source": "rumqttc-core/src/native_tracing.rs"},
     {"id": "native-common|rumqttc_core::native_tracing::@macro:thread_local!(static CURRENT : RefCell < Option < NativeDispatch >> = const { RefCell :: new (None) } ;)#macro [cfg (feature = \"wrapper-tracing\")]", "surface": "native-common", "kind": "macro", "shape": "thread_local ! { static CURRENT : RefCell < Option < NativeDispatch >> = const { RefCell :: new (None) } ; }", "conditions": ["cfg (feature = \"wrapper-tracing\")"], "source": "rumqttc-core/src/native_tracing.rs"},
     {"id": "native-common|rumqttc_core::native_tracing::@use:tracing#reexport [cfg (feature = \"wrapper-tracing\")]", "surface": "native-common", "kind": "reexport", "shape": "use tracing", "conditions": ["cfg (feature = \"wrapper-tracing\")"], "source": "rumqttc-core/src/native_tracing.rs"},
-    {"id": "native-v4|rumqttc_v4::@macro:compile_error!(\"Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))]", "surface": "native-v4", "kind": "macro", "shape": "compile_error ! (\"Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature.\")", "conditions": ["cfg (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))"], "source": "rumqttc-v4/src/lib.rs"},
+    {"id": "native-v4|rumqttc_v4::@macro:compile_error!(\"Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (any (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\") , all (feature = \"use-rustls-graviola\" , any (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))))]", "surface": "native-v4", "kind": "macro", "shape": "compile_error ! (\"Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature.\")", "conditions": ["cfg (any (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\") , all (feature = \"use-rustls-graviola\" , any (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))))"], "source": "rumqttc-v4/src/lib.rs"},
     {"id": "native-v4|rumqttc_v4::@use:bytes::Bytes#reexport", "surface": "native-v4", "kind": "reexport", "shape": "use bytes::Bytes visibility=private", "conditions": [], "source": "rumqttc-v4/src/lib.rs"},
     {"id": "native-v4|rumqttc_v4::@use:disconnect::DisconnectNotice#reexport [cfg (feature = \"ordered-shutdown\")]", "surface": "native-v4", "kind": "reexport", "shape": "use disconnect::DisconnectNotice", "conditions": ["cfg (feature = \"ordered-shutdown\")"], "source": "rumqttc-v4/src/lib.rs"},
     {"id": "native-v4|rumqttc_v4::@use:disconnect::DisconnectNoticeError#reexport [cfg (feature = \"ordered-shutdown\")]", "surface": "native-v4", "kind": "reexport", "shape": "use disconnect::DisconnectNoticeError", "conditions": ["cfg (feature = \"ordered-shutdown\")"], "source": "rumqttc-v4/src/lib.rs"},
@@ -7165,7 +7172,7 @@
     {"id": "native-v4|rumqttc_v4::transport::Transport::wss_with_default_config#method [cfg (all (feature = \"use-rustls-no-provider\" , feature = \"websocket\")) && cfg_attr (docsrs , doc (cfg (all (feature = \"use-rustls-no-provider\" , feature = \"websocket\"))))]", "surface": "native-v4", "kind": "method", "shape": "  fn wss_with_default_config () -> Self", "conditions": ["cfg (all (feature = \"use-rustls-no-provider\" , feature = \"websocket\"))", "cfg_attr (docsrs , doc (cfg (all (feature = \"use-rustls-no-provider\" , feature = \"websocket\"))))"], "source": "rumqttc-v4/src/transport.rs"},
     {"id": "native-v4|rumqttc_v4::websockets::@use:rumqttc_core::UrlError#reexport [cfg (feature = \"websocket\")]", "surface": "native-v4", "kind": "reexport", "shape": "use rumqttc_core::UrlError", "conditions": ["cfg (feature = \"websocket\")"], "source": "rumqttc-v4/src/websockets.rs"},
     {"id": "native-v4|rumqttc_v4::websockets::@use:rumqttc_core::ValidationError#reexport [cfg (feature = \"websocket\")]", "surface": "native-v4", "kind": "reexport", "shape": "use rumqttc_core::ValidationError", "conditions": ["cfg (feature = \"websocket\")"], "source": "rumqttc-v4/src/websockets.rs"},
-    {"id": "native-v5|rumqttc_v5::@macro:compile_error!(\"Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))]", "surface": "native-v5", "kind": "macro", "shape": "compile_error ! (\"Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature.\")", "conditions": ["cfg (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))"], "source": "rumqttc-v5/src/lib.rs"},
+    {"id": "native-v5|rumqttc_v5::@macro:compile_error!(\"Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (any (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\") , all (feature = \"use-rustls-graviola\" , any (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))))]", "surface": "native-v5", "kind": "macro", "shape": "compile_error ! (\"Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature.\")", "conditions": ["cfg (any (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\") , all (feature = \"use-rustls-graviola\" , any (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))))"], "source": "rumqttc-v5/src/lib.rs"},
     {"id": "native-v5|rumqttc_v5::@use:bytes::Bytes#reexport", "surface": "native-v5", "kind": "reexport", "shape": "use bytes::Bytes visibility=private", "conditions": [], "source": "rumqttc-v5/src/lib.rs"},
     {"id": "native-v5|rumqttc_v5::@use:crate::proxy::Proxy#reexport [cfg (any (feature = \"http-proxy\" , feature = \"socks-proxy\"))]", "surface": "native-v5", "kind": "reexport", "shape": "use crate::proxy::Proxy", "conditions": ["cfg (any (feature = \"http-proxy\" , feature = \"socks-proxy\"))"], "source": "rumqttc-v5/src/lib.rs"},
     {"id": "native-v5|rumqttc_v5::@use:crate::tls::Error as TlsError#reexport [cfg (feature = \"custom-tls\")]", "surface": "native-v5", "kind": "reexport", "shape": "use crate::tls::Error as TlsError", "conditions": ["cfg (feature = \"custom-tls\")"], "source": "rumqttc-v5/src/lib.rs"},
@@ -10199,6 +10206,19 @@
       "validation_limits": "Syntax-level selecting-input coverage. Codec operations and their behavior retain separate review decisions."
     },
     {
+      "id": "native-common.rustls-graviola-target-guard",
+      "boundary": "native-to-core",
+      "sources": [
+        "native-common|rumqttc_core::@macro:compile_error!(\"Feature `use-rustls-graviola` requires an x86_64 or aarch64 target.\")#macro [cfg (all (feature = \"use-rustls-graviola\" , not (any (target_arch = \"x86_64\" , target_arch = \"aarch64\"))))]"
+      ],
+      "targets": [],
+      "disposition": "not_applicable",
+      "rationale": "The shared client core checks the Graviola target architecture at compile time.",
+      "restrictions": "This build constraint applies when a Rust consumer selects use-rustls-graviola.",
+      "evidence": [],
+      "validation_limits": "Declaration coverage checks the architecture predicate and diagnostic. Runtime provider selection checks the CPU instruction requirements."
+    },
+    {
       "id": "native-common.declaration-exported-tracing-macros",
       "boundary": "native-to-core",
       "sources": [
@@ -10844,7 +10864,7 @@
       "id": "native-v4.declaration-aliases-and-generators",
       "boundary": "native-to-core",
       "sources": [
-        "native-v4|rumqttc_v4::@macro:compile_error!(\"Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))]",
+        "native-v4|rumqttc_v4::@macro:compile_error!(\"Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (any (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\") , all (feature = \"use-rustls-graviola\" , any (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))))]",
         "native-v4|rumqttc_v4::@use:mqttbytes::*#reexport",
         "native-v4|rumqttc_v4::@use:mqttbytes::v4::*#reexport",
         "native-v4|rumqttc_v4::@use:mqttbytes_v4 as mqttbytes#reexport",
@@ -10866,7 +10886,7 @@
       "id": "native-v5.declaration-aliases-and-generators",
       "boundary": "native-to-core",
       "sources": [
-        "native-v5|rumqttc_v5::@macro:compile_error!(\"Features `use-rustls-ring` and `use-rustls-aws-lc` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))]",
+        "native-v5|rumqttc_v5::@macro:compile_error!(\"Features `use-rustls-ring`, `use-rustls-aws-lc`, and `use-rustls-graviola` are mutually exclusive. Enable only one rustls provider feature.\")#macro [cfg (any (all (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\") , all (feature = \"use-rustls-graviola\" , any (feature = \"use-rustls-ring\" , feature = \"use-rustls-aws-lc\"))))]",
         "native-v5|rumqttc_v5::@use:mqttbytes::*#reexport",
         "native-v5|rumqttc_v5::@use:mqttbytes::v5::*#reexport",
         "native-v5|rumqttc_v5::@use:mqttbytes_v5 as mqttbytes#reexport",

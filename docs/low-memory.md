@@ -38,7 +38,7 @@ scripts/test-low-memory.sh --memory-mib 12
 | Setting | Value |
 | --- | --- |
 | Host and architecture | Linux, x86_64 |
-| Rust toolchain and target | Rust 1.88.0, `x86_64-unknown-linux-musl` |
+| Rust toolchain and target | Rust 1.89.0, `x86_64-unknown-linux-musl` |
 | Build | Workspace release profile, locked dependencies, LTO, stripped |
 | Client features | `default-features = false`; no optional features |
 | Runtime | Tokio current-thread |

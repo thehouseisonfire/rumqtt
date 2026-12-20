@@ -2,6 +2,8 @@
 
 ### Changed
 
+- Require Rust 1.89 or later for the client, codec, and native wrapper crates.
+
 - **Breaking change for Rust TLS clients.** Rustls is the only built-in TLS
   engine in v4, v5, and the MQTT 5 facade. The `use-native-tls` feature,
   native configuration variants, and `tokio_native_tls` re-export are removed.
@@ -27,11 +29,19 @@
   shared consumers can load it. Release archives keep the versioned DLL and its
   matching import library.
 
-- Native wrappers: Update Python bindings and parity-audit dependencies while
-  retaining Rust 1.88 support.
-- Native wrappers: Send periodic keep-alive probes during application traffic.
-  Bound subscription control bursts so they cannot starve broker packets,
-  keep-alive probes, or missing-PINGRESP detection.
+- Native wrappers and Rust v5: Update SCRAM, Python bindings, and parity-audit
+  dependencies.
+- Rust v4/v5 clients and native wrappers: Restore periodic keep-alive PINGREQs
+  regardless of application traffic. QoS 0 publishes and automatic responses no
+  longer suppress liveness probes or postpone detection of a missing PINGRESP.
+  Preserve buffered-response handling, disabled keep-alive, and MQTT 5 Server
+  Keep Alive overrides. Busy connections now send periodic pings as well.
+  Bound SUBSCRIBE/UNSUBSCRIBE control bursts together with normal requests so
+  sustained control traffic cannot starve broker packets, keep-alive probes, or
+  missing-PINGRESP detection. Immediate disconnect retains priority. When both
+  publish and control traffic are saturated, this arbitration can increase
+  publish throughput while reducing control throughput and increasing control
+  latency.
 - Wrapper-core: Reclaim string panic payloads caught at custom transport boundaries
   while keeping opaque host payload destructors outside driver teardown.
 - Python: Stop native asyncio completion delivery before interpreter teardown
@@ -82,7 +92,7 @@
   driver joins cannot deadlock. Fix native C fixtures and the redirect example
   to compile with strict Darwin and MSVC warnings.
 
-- Wrapper validation: Keep atomic updates compatible with Rust 1.88 while passing
+- Wrapper validation: Keep atomic updates compatible with the MSRV while passing
   Rust 1.99 deprecation checks, and mark terminal result observations as must-use.
   Cache and checksum the Windows Mosquitto installer and retry transient download
   failures before running broker-dependent suites.
@@ -249,6 +259,18 @@
 ### Added
 
 - Rust v4/v5: Add Postcard and Serde publish/subscribe examples.
+- Rust v4/v5 clients and the MQTT 5 facade: Add `use-rustls-graviola` for
+  [Graviola as the Rustls crypto provider](docs/recipes/tls.md#graviola-as-the-rustls-crypto-provider).
+  The feature requires a supported `x86_64` or `aarch64` CPU.
+  MQTT 5 SRV redirects report an unsupported Graviola CPU before dialing any target.
+  HTTPS proxies report the same error before opening a socket.
+  Native wrapper startup and external TLS identity setup report unsupported Graviola CPUs
+  as non-retryable TLS configuration errors when a Rust client enables the provider
+  in the same application.
+- Rust v4/v5 blocking clients: Add `Client::publish_tracked()` and
+  `Client::try_publish_tracked()`. Both return a `PublishNotice` on admission.
+  Drive the connection independently while waiting for QoS 0 transport flush,
+  QoS 1 `PUBACK`, or QoS 2 `PUBCOMP`.
 - Wrapper-core/C: expose independently owned first-connection observers with
   repeatable polling, bounded blocking waits, explicit state, selected protocol,
   and raw Session Present. Caller deadlines remain distinct from cached terminal

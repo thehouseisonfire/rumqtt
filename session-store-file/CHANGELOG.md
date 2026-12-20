@@ -23,6 +23,8 @@
 
 ### Changed
 
+- Require Rust 1.89 or later, matching the client crates.
+
 - Require `atomic-blob-store` 0.1.4 for file-backed sessions, including its
   shared writer for Windows saves on supported paths.
 

@@ -382,7 +382,7 @@ impl Job {
             poll_fn(|cx| {
                 #[allow(
                     deprecated,
-                    reason = "Atomic fetch_update is available at the Rust 1.88 MSRV"
+                    reason = "Atomic fetch_update is available at the workspace MSRV"
                 )]
                 let consumed = budget
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))

@@ -1,6 +1,12 @@
 #![doc = include_str!("../README.md")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+#[cfg(all(
+    feature = "use-rustls-graviola",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+compile_error!("Feature `use-rustls-graviola` requires an x86_64 or aarch64 target.");
+
 #[doc(hidden)]
 #[cfg(feature = "wrapper-tracing")]
 pub mod native_tracing;
@@ -52,11 +58,13 @@ pub use tls::Error as TlsError;
 pub use tls::websocket_tls_connector;
 #[cfg(feature = "custom-tls")]
 pub use tls::{tls_connect, tls_connect_with_deadline};
-// Shared construction primitives for native adapters. Keep provider selection
-// and platform-root loading identical to the client convenience constructors.
+// Keep TLS configuration and provider diagnostics consistent in native adapters.
 #[doc(hidden)]
 #[cfg(feature = "use-rustls-no-provider")]
-pub use tls::{rustls_crypto_provider, rustls_native_root_store, rustls_pem_root_store};
+pub use tls::{
+    GraviolaUnsupportedCpu, check_rustls_provider_cpu, rustls_crypto_provider,
+    rustls_native_root_store, rustls_pem_root_store,
+};
 #[cfg(feature = "websocket")]
 pub use websockets::{
     UrlError, ValidationError, WebSocketRequestContext, WsAdapter, split_url,
@@ -497,7 +505,11 @@ mod tests {
 
     #[cfg(all(
         feature = "use-rustls-no-provider",
-        any(feature = "use-rustls-aws-lc", feature = "use-rustls-ring")
+        any(
+            feature = "use-rustls-aws-lc",
+            feature = "use-rustls-ring",
+            feature = "use-rustls-graviola"
+        )
     ))]
     #[test]
     fn default_rustls_returns_rustls_variant() {
@@ -509,7 +521,11 @@ mod tests {
 
     #[cfg(all(
         feature = "use-rustls-no-provider",
-        any(feature = "use-rustls-aws-lc", feature = "use-rustls-ring")
+        any(
+            feature = "use-rustls-aws-lc",
+            feature = "use-rustls-ring",
+            feature = "use-rustls-graviola"
+        )
     ))]
     #[test]
     fn try_default_rustls_returns_rustls_variant() {
@@ -521,13 +537,15 @@ mod tests {
 
     #[cfg(all(
         feature = "use-rustls-no-provider",
-        any(feature = "use-rustls-aws-lc", feature = "use-rustls-ring")
+        any(
+            feature = "use-rustls-aws-lc",
+            feature = "use-rustls-ring",
+            feature = "use-rustls-graviola"
+        )
     ))]
     #[test]
     fn pem_root_constructor_validates_all_material_eagerly() {
-        let ca = include_bytes!(
-            "../../benchmark-results/mqtt5-vs-rumqttc-20260727/smoke-mosquitto/ca.crt"
-        );
+        let ca = include_bytes!("../tests/fixtures/platform-verifier-ca.crt");
         assert!(matches!(
             TlsConfiguration::try_rustls_with_pem_roots(ca, None),
             Ok(TlsConfiguration::Rustls(_))
@@ -555,7 +573,8 @@ mod tests {
     #[cfg(all(
         feature = "use-rustls-no-provider",
         not(feature = "use-rustls-aws-lc"),
-        not(feature = "use-rustls-ring")
+        not(feature = "use-rustls-ring"),
+        not(feature = "use-rustls-graviola")
     ))]
     #[test]
     fn try_default_rustls_errors_without_crypto_provider() {

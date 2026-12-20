@@ -67,12 +67,12 @@ jobs:
           if-no-files-found: warn
 
   msrv:
-    name: Rust 1.88 MSRV
+    name: Rust 1.89 MSRV
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.89.0
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -270,17 +270,34 @@ jobs:
         run: |
             cargo test --locked -p rumqttc-core-next --features rustls-platform-verifier --test platform_verifier
 
+      - name: Test Graviola TLS
+        run: |
+            cargo tree --locked -p rumqttc-v4-next -p rumqttc-v5-next -p rumqttc-next \
+              --no-default-features --features use-rustls-graviola -e normal,build --prefix none > graviola-tree.log
+            if grep -Eq '^(aws-lc-rs|aws-lc-sys|ring) v' graviola-tree.log; then
+              cat graviola-tree.log
+              echo 'Graviola unexpectedly selects another Rustls provider.'
+              exit 1
+            fi
+            cargo test --locked -p rumqttc-v4-next -p rumqttc-v5-next --no-default-features \
+              --features use-rustls-graviola,websocket --test websocket_integration
+            cargo test --locked -p rumqttc-v5-next --no-default-features \
+              --features use-rustls-graviola,http-proxy --test srv_redirect_integration
+            cargo test --locked -p rumqttc-core-next --no-default-features \
+              --features use-rustls-graviola,rustls-platform-verifier --test platform_verifier
+
       - name: Verify rustls provider conflict guard
         run: |
-            if cargo check -p rumqttc-v4-next --no-default-features --features "use-rustls-aws-lc,use-rustls-ring"; then
-              echo "Expected mutually-exclusive rustls provider feature check for rumqttc-v4-next to fail, but it succeeded."
-              exit 1
-            fi
-            if cargo check -p rumqttc-v5-next --no-default-features --features "use-rustls-aws-lc,use-rustls-ring"; then
-              echo "Expected mutually-exclusive rustls provider feature check for rumqttc-v5-next to fail, but it succeeded."
-              exit 1
-            fi
-            echo "Mutually-exclusive rustls provider feature guards failed as expected."
+            for package in rumqttc-v4-next rumqttc-v5-next; do
+              for providers in use-rustls-aws-lc,use-rustls-ring use-rustls,use-rustls-graviola use-rustls-ring,use-rustls-graviola; do
+                if cargo check --locked -p "$package" --no-default-features --features "$providers" > provider-check.log 2>&1; then
+                  echo "Expected $package with $providers to fail."
+                  exit 1
+                fi
+                cat provider-check.log
+                grep -q 'Enable only one rustls provider feature' provider-check.log
+              done
+            done
 
       - name: Verify bounded publish combinations
         run: |
@@ -306,6 +323,7 @@ jobs:
             cargo check -p rumqttc-next --no-default-features --features "session-recovery,ordered-shutdown,tracing"
             cargo check -p rumqttc-next --no-default-features --features websocket
             cargo check -p rumqttc-next --no-default-features --features custom-tls
+            cargo check -p rumqttc-next --no-default-features --features use-rustls-graviola
             cargo check -p rumqttc-next --features rustls-platform-verifier
             cargo check -p rumqttc-next --no-default-features --features "auth-scram,url"
 

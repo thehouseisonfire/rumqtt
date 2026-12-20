@@ -1,7 +1,11 @@
 #![cfg(all(
     feature = "rustls-platform-verifier",
     not(target_os = "android"),
-    any(feature = "use-rustls-aws-lc", feature = "use-rustls-ring")
+    any(
+        feature = "use-rustls-aws-lc",
+        feature = "use-rustls-ring",
+        feature = "use-rustls-graviola"
+    )
 ))]
 
 use rumqttc_core::{TlsConfiguration, TlsError};

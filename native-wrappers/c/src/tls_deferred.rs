@@ -178,7 +178,7 @@ impl Drop for Cancel {
         self.0.cancel();
     }
 }
-#[allow(deprecated, reason = "fetch_update is available at the Rust 1.88 MSRV")]
+#[allow(deprecated, reason = "fetch_update is available at the workspace MSRV")]
 fn operation(
     owner: Arc<AsyncOwner>,
     stage: TlsCallbackStage,

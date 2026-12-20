@@ -154,7 +154,7 @@ impl Counters {
 }
 #[allow(
     deprecated,
-    reason = "Atomic fetch_update is available at the Rust 1.88 MSRV"
+    reason = "Atomic fetch_update is available at the workspace MSRV"
 )]
 fn increment(counter: &AtomicU64) {
     let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {

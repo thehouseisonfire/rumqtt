@@ -26,12 +26,28 @@ pub fn build_tls(
 }
 
 #[cfg(feature = "use-rustls-no-provider")]
+fn map_rustls_provider_error(
+    error: &rumqttc_core::TlsError,
+    fallback: impl FnOnce() -> Error,
+) -> Error {
+    if rumqttc_core::GraviolaUnsupportedCpu::is_cause_of(error) {
+        Error::configuration(error.to_string())
+            .with_native_failure(Some(super::native_failure::tls_details(error)))
+    } else {
+        fallback()
+    }
+}
+
+#[cfg(feature = "use-rustls-no-provider")]
 fn rustls_provider(
     config: &crate::TlsConfig,
 ) -> Result<std::sync::Arc<rustls::crypto::CryptoProvider>> {
     use std::sync::Arc;
-    let mut provider = rumqttc_core::rustls_crypto_provider()
-        .map_err(|_| Error::new(ErrorKind::Tls, "Rustls provider is unavailable"))?;
+    let mut provider = rumqttc_core::rustls_crypto_provider().map_err(|error| {
+        map_rustls_provider_error(&error, || {
+            Error::new(ErrorKind::Tls, "Rustls provider is unavailable")
+        })
+    })?;
     if !config.cipher_suites.is_empty() {
         let mut selected = (*provider).clone();
         selected.cipher_suites = config

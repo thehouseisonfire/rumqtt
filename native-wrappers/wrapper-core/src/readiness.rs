@@ -152,7 +152,7 @@ impl Source {
         // Reaching u64::MAX latches a failure, never a wrapped/ambiguous revision.
         #[allow(
             deprecated,
-            reason = "Atomic fetch_update is available at the Rust 1.88 MSRV"
+            reason = "Atomic fetch_update is available at the workspace MSRV"
         )]
         let previous = self
             .revision

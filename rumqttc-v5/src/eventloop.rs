@@ -2512,10 +2512,11 @@ impl EventLoop {
             }
         };
         let candidate_count = targets.len();
-        self.active_redirect
+        let active = self
+            .active_redirect
             .as_mut()
-            .expect("the redirect remained active during SRV lookup")
-            .srv = Some(SrvRedirectState::Resolved(SrvConnectionPlan {
+            .expect("the redirect remained active during SRV lookup");
+        active.srv = Some(SrvRedirectState::Resolved(SrvConnectionPlan {
             owner: owner.clone(),
             candidates: targets.into(),
             candidate_count,
@@ -2524,6 +2525,18 @@ impl EventLoop {
             current: None,
             attempted: 0,
         }));
+        #[cfg(feature = "use-rustls-no-provider")]
+        if matches!(
+            &self.options.transport,
+            Transport::Tls(crate::TlsConfiguration::Simple { .. })
+        ) && let Err(error) = rumqttc_core::check_rustls_provider_cpu()
+        {
+            let outcome = active.outcome.clone();
+            return Err(self.redirect_failure(
+                outcome,
+                RedirectFailure::FollowFailed(Box::new(error.into())),
+            ));
+        }
         if self.install_next_srv_candidate() {
             return Ok(());
         }
@@ -2586,14 +2599,24 @@ impl EventLoop {
             }
 
             let error = result.expect_err("an unsuccessful redirect attempt has an error");
-            let terminal_transport = crate::TerminalTransportError::find(&error).is_some();
+            let terminal_failure = crate::TerminalTransportError::find(&error).is_some();
+            #[cfg(feature = "use-rustls-no-provider")]
+            let terminal_failure = terminal_failure || {
+                let tls_error = match &error {
+                    ConnectionError::Tls(error) => Some(error),
+                    #[cfg(feature = "http-proxy")]
+                    ConnectionError::Proxy(ProxyError::Tls(error)) => Some(error),
+                    _ => None,
+                };
+                tls_error.is_some_and(rumqttc_core::GraviolaUnsupportedCpu::is_cause_of)
+            };
             let phase = self.last_connect_failure_phase.take();
             let srv_failure = active.srv.is_some()
                 && matches!(
                     phase,
                     Some(ConnectFailurePhase::TargetSetup | ConnectFailurePhase::Transport)
                 );
-            if srv_failure && !terminal_transport && self.install_next_srv_candidate() {
+            if srv_failure && !terminal_failure && self.install_next_srv_candidate() {
                 continue;
             }
 
@@ -2602,7 +2625,7 @@ impl EventLoop {
                 .as_ref()
                 .expect("the redirect remains active until failure restoration");
             let outcome = active.outcome.clone();
-            let failure = if srv_failure && !terminal_transport {
+            let failure = if srv_failure && !terminal_failure {
                 let Some(SrvRedirectState::Resolved(plan)) = active.srv.as_ref() else {
                     unreachable!("an SRV connection failure requires a resolved plan");
                 };
