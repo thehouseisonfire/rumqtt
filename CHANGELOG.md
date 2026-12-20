@@ -21,36 +21,17 @@
   for broader interoperability. `ProxyError::Http` now carries
   `rumqttc_core::HttpProxyError`.
 
-- **Breaking change for synchronous Rust v4/v5 clients.** `Connection::recv_timeout()`
-  now preserves the in-flight MQTT operation and its protocol deadlines.
-  The public `eventloop` field is replaced by `eventloop()` and `eventloop_mut()`.
-  Use `try_into_parts()` to extract the event loop with its original Tokio runtime.
-  If a poll is pending, extraction returns the connection. `Connection::try_recv()`
-  now drives I/O and timers without waiting for an event and preserves pending
-  MQTT work. Explicitly drop thread-local connections with custom resources
-  that require a Tokio context during destruction before the thread exits. See the
-  [synchronous receive migration guide](MIGRATION.md#synchronous-receive).
-
-- Rust v4/v5 examples: Upgrade `pretty_env_logger` to 0.6.
 - Rust v4/v5 TLS examples: Use Rustls's explicit crypto provider builder.
 - Native wrappers: Update the Windows bindings dependency to `windows-sys` 0.101.
 - C packaging: Install `rumqttc.dll` with Cargo's Windows import library so
   shared consumers can load it. Release archives keep the versioned DLL and its
   matching import library.
 
-- Native wrappers and Rust v5: Update SCRAM, Python bindings, and parity-audit
-  dependencies while retaining Rust 1.88 support.
-- Rust v4/v5 clients and native wrappers: Restore periodic keep-alive PINGREQs
-  regardless of application traffic. QoS 0 publishes and automatic responses no
-  longer suppress liveness probes or postpone detection of a missing PINGRESP.
-  Preserve buffered-response handling, disabled keep-alive, and MQTT 5 Server
-  Keep Alive overrides. Busy connections now send periodic pings as well.
-  Bound SUBSCRIBE/UNSUBSCRIBE control bursts together with normal requests so
-  sustained control traffic cannot starve broker packets, keep-alive probes, or
-  missing-PINGRESP detection. Immediate disconnect retains priority. When both
-  publish and control traffic are saturated, this arbitration can increase
-  publish throughput while reducing control throughput and increasing control
-  latency.
+- Native wrappers: Update Python bindings and parity-audit dependencies while
+  retaining Rust 1.88 support.
+- Native wrappers: Send periodic keep-alive probes during application traffic.
+  Bound subscription control bursts so they cannot starve broker packets,
+  keep-alive probes, or missing-PINGRESP detection.
 - Wrapper-core: Reclaim string panic payloads caught at custom transport boundaries
   while keeping opaque host payload destructors outside driver teardown.
 - Python: Stop native asyncio completion delivery before interpreter teardown
@@ -268,10 +249,6 @@
 ### Added
 
 - Rust v4/v5: Add Postcard and Serde publish/subscribe examples.
-- Rust v4/v5 blocking clients: Add `Client::publish_tracked()` and
-  `Client::try_publish_tracked()`. Both return a `PublishNotice` on admission.
-  Drive the connection independently while waiting for QoS 0 transport flush,
-  QoS 1 `PUBACK`, or QoS 2 `PUBCOMP`.
 - Wrapper-core/C: expose independently owned first-connection observers with
   repeatable polling, bounded blocking waits, explicit state, selected protocol,
   and raw Session Present. Caller deadlines remain distinct from cached terminal
@@ -1033,8 +1010,6 @@
   activates `tokio-util`; `codec` implies `std`.
 - `rumqttc` v4/v5: Improve small-packet decoding by exposing selected shared codec primitives to
   cross-crate inlining.
-- `rumqttc`: Set the published client crates' MSRV to Rust `1.88`, enabling the
-  maintained Hickory 0.26 resolver line and current security fixes.
 - Documentation: Add a v4/v5 recipe for broker-acknowledged sequential publishing
   with `publish_tracked()` and `wait_completion_async()`.
 - Documentation: Explain how to assign distinct Cargo dependency names when
@@ -1178,7 +1153,7 @@
   `PublishNoticeError::QoSNotSupported`, `PublishNoticeError::RetainNotSupported`, or the
   corresponding capability-specific `SubscribeNoticeError` without closing the valid connection;
   omitted properties restore their permissive MQTT defaults on reconnect.
-- `rumqttc` v5: Scope negotiated Server Keep Alive, Receive Maximum, Maximum Packet Size,
+- `rumqttc` v5: Scope negotiated Receive Maximum, Maximum Packet Size,
   Retain Available, and Topic Alias Maximum values to one network connection. Restore configured
   defaults when CONNACK omits them, enforce the client-advertised Receive Maximum for incoming
   QoS 1/2 publishes with `DISCONNECT(ReceiveMaximumExceeded)` on overflow, enforce the broker's
@@ -1207,9 +1182,29 @@
 
 ## [rumqttc-next 0.35.0] - 19-12-2026
 
-This release backported selected client changes already described under
-Unreleased. See the [0.35.0 changelog](https://github.com/thehouseisonfire/rumqtt/blob/rumqttc-next-0.35.0/CHANGELOG.md#rumqttc-next-0350---19-12-2026)
-for the backport details.
+### Added
+
+- Both synchronous clients now provide `Client::publish_tracked()` and
+  `Client::try_publish_tracked()` for monitoring publish completion. (#16)
+
+### Changed
+
+- **Breaking change for synchronous clients.** Use `Connection::eventloop()`
+  and `eventloop_mut()` in place of the public `eventloop` field. See the
+  [migration guide](https://github.com/thehouseisonfire/rumqtt/blob/rumqttc-next-0.35.0/MIGRATION.md#synchronous-receive) for a `recv_timeout()`
+  example and guidance on accessing the event loop.
+- Update the WebSocket and MQTT 5 SCRAM dependencies and the logger used by
+  examples. Refresh the workspace lockfile and update the Rustls examples to
+  use the fallible platform-root configuration helper.
+- Lower the minimum supported Rust version to 1.88.
+
+### Fixed
+
+- `Connection::try_recv()` drives I/O and timers and preserves pending work
+  across synchronous receive calls. (#15)
+- Both clients send keep-alive probes during publish and subscription traffic.
+  MQTT 5 applies the broker's Server Keep Alive override to the current
+  connection. (#14)
 
 ---
 
