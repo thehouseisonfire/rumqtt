@@ -1,13 +1,60 @@
 """Keep expected TLS aborts separate from unexpected broker failures."""
 
 import ssl
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from broker_fixture import Broker, Connection
 
 
 class BrokerFailureTests(unittest.TestCase):
+    def test_windows_barrier_retries_transient_permission_error(self):
+        broker = Broker()
+        self.addCleanup(broker.listener.close)
+        broker.control = Path("control")
+        with (
+            patch("broker_fixture.sys.platform", "win32"),
+            patch.object(Path, "read_text", side_effect=[FileNotFoundError(), PermissionError(), "7\n"]),
+        ):
+            self.assertEqual(broker.barrier("reconnect"), 7)
+
+    def test_windows_signal_retries_transient_permission_error(self):
+        broker = Broker()
+        self.addCleanup(broker.listener.close)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        broker.control = Path(directory.name)
+        replace = Path.replace
+        attempts = 0
+
+        def replace_after_sharing_denial(source, target):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError()
+            return replace(source, target)
+
+        with (
+            patch("broker_fixture.sys.platform", "win32"),
+            patch.object(Path, "replace", autospec=True, side_effect=replace_after_sharing_denial),
+        ):
+            broker.signal("reconnect", 7)
+        self.assertEqual(broker.barrier("reconnect"), 7)
+
+    def test_windows_barrier_reports_persistent_permission_error(self):
+        broker = Broker()
+        self.addCleanup(broker.listener.close)
+        broker.control = Path("control")
+        with (
+            patch("broker_fixture.sys.platform", "win32"),
+            patch.object(Path, "read_text", side_effect=PermissionError),
+            patch("broker_fixture.time.monotonic", side_effect=[0, 5]),
+            self.assertRaises(PermissionError),
+        ):
+            broker.barrier("reconnect")
+
     def test_event_burst_waits_for_trigger_completion_in_each_queue_case(self):
         broker = Broker()
         self.addCleanup(broker.listener.close)

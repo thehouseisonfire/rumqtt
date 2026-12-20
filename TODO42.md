@@ -2,8 +2,8 @@
 
 Readiness is implemented as an experimental, opt-in feature. Native C consumer,
 example, and ABI checks passed on Linux, macOS, and Windows. The
-stalled-reactor case passed on Linux and macOS. Its Windows run and the
-performance gate remain open. First-connection observers are covered in
+stalled-reactor case passed on Linux, macOS, and Windows. The performance gate
+remains open. First-connection observers are covered in
 [TODO46](TODO46.md).
 
 Direction: retain experimental opt-in support and perform one bounded pass over
@@ -130,7 +130,7 @@ is relevant evidence for keeping scheduling and lifecycle machinery small.
   bounded resources, delivery of ready observations, peer MQTT progress, and the
   stalled client's backpressure termination.
 - [x] Run the stalled-reactor case on macOS through CI.
-- [ ] Run the stalled-reactor case on Windows through CI.
+- [x] Run the stalled-reactor case on Windows through CI.
 - [x] Verify descriptor/handle ownership, unload safety, late signal rejection,
   concurrent context close/deregistration, and signal quiescence. Run C/C++ header
   and ABI checks. Successful client join alone does not authorize unloading while
@@ -179,11 +179,12 @@ before shutdown and waits for the driver's OS signal. The overflow case also
 checks the registration limit, all completion hints, and quiescent teardown.
 The existing CI readiness job runs the same consumer on all three platforms.
 At `db712f7`, the feature-enabled macOS job passed the consumer and example.
-The Windows job stopped at an MSVC atomic qualifier diagnostic while
-compiling the consumer. The release callback now receives an ordinary context
-pointer and accesses the atomic timestamp through that context.
+The Windows job at that commit stopped at an MSVC atomic qualifier diagnostic.
+At `19ed0a7`, after the release callback was updated to access the atomic
+timestamp through its context, Windows passed the feature-enabled native
+consumer, example, and readiness ABI checks.
 [macOS job](https://github.com/thehouseisonfire/rumqtt/actions/runs/50507496686/job/155844203860)
-· [Windows job](https://github.com/thehouseisonfire/rumqtt/actions/runs/50507496686/job/155844203703)
+· [Windows job](https://github.com/thehouseisonfire/rumqtt/actions/runs/50522480724/job/155890695984)
 
 Disposable builds verified that the test catches a blocking send on a full
 event queue, missing terminal readiness, and a 1 ms overflow timeout with the

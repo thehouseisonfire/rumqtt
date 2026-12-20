@@ -158,8 +158,8 @@ static rumqttc_status_t start_peer(rumqttc_protocol_t protocol, rumqttc_executio
     return status;
 }
 
-static void wait_for_reconnected_clients(rumqttc_client_t **clients, size_t count) {
-    uint64_t deadline = native_monotonic_ms() + 15000;
+static void wait_for_reconnected_clients(rumqttc_client_t **clients, size_t count, uint64_t timeout_ms) {
+    uint64_t deadline = native_monotonic_ms() + timeout_ms;
     for (size_t i = 0; i < count; ++i) {
         rumqttc_event_kind_t kind;
         int disconnected = 0;
@@ -192,7 +192,7 @@ static uint64_t reconnect_with_peer(rumqttc_client_t **clients, size_t count, pe
     wait_for_peer_progress(probe);
     puts("{\"phase\":\"peer_progress\"}");
     fflush(stdout);
-    wait_for_reconnected_clients(clients, count);
+    wait_for_reconnected_clients(clients, count, 15000);
     uint64_t elapsed = clock_ns() - started;
     puts("{\"phase\":\"reconnected\"}");
     atomic_store(&probe->phase, PEER_STOP);
@@ -334,8 +334,8 @@ int main(int argc, char **argv) {
         elapsed = reconnect_with_peer(clients, count, &peer);
         sample_count = 0;
     } else if (strcmp(scenario, "reconnect") == 0) {
-        for (size_t i = 0; i < count; ++i)
-            rumqttc_event_destroy(native_wait_event(clients[i], RUMQTTC_EVENT_CONNECTED));
+        /* A large group can need several connect attempts while the broker catches up. */
+        wait_for_reconnected_clients(clients, count, 30000);
         sample_count = 0;
     } else if (strcmp(scenario, "idle") == 0) {
         native_sleep_ms(200);

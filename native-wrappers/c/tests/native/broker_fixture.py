@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -371,15 +372,31 @@ class Broker:
         assert self.control is not None
         temporary = self.control / (name + ".tmp")
         temporary.write_text(f"{value}\n", encoding="ascii")
-        temporary.replace(self.control / name)
+        path = self.control / name
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                temporary.replace(path)
+                return
+            except PermissionError:
+                # Windows can deny a rename while another process has a file handle open.
+                if sys.platform != "win32" or time.monotonic() >= deadline or self.stopping.wait(0.001):
+                    raise
 
     def barrier(self, name: str) -> int:
         assert self.control is not None
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not self.stopping.is_set():
-            path = self.control / name
-            if path.exists():
+        path = self.control / name
+        while not self.stopping.is_set():
+            try:
                 return int(path.read_text(encoding="ascii"))
+            except FileNotFoundError:
+                if time.monotonic() >= deadline:
+                    break
+            except PermissionError:
+                # A Windows reader can encounter a sharing denial during the writer's rename.
+                if sys.platform != "win32" or time.monotonic() >= deadline:
+                    raise
             time.sleep(0.001)
         raise AssertionError(f"fixture barrier timed out: {name}")
 
@@ -1475,10 +1492,10 @@ class Broker:
             elif client_id is None or not client_id.startswith(b"native-external-cancel-"):
                 with self.failure_lock:
                     self.failures.append(repr(error))
-        except Exception as error:
+        except Exception:
             # Fixture failures must reach the runner.
             with self.failure_lock:
-                self.failures.append(repr(error))
+                self.failures.append(traceback.format_exc().rstrip())
         finally:
             with contextlib.suppress(OSError):
                 stream.close()

@@ -118,9 +118,11 @@ include round-robin host observation delay. Python public publish combines
 admission and completion, so Python has no separate admission samples. Python's
 5 ms asyncio probe records wake delay during measured work; workloads finishing
 before its first tick can have no loop-delay samples. Reconnect timing starts
-after broker restart, at the consumer barrier. Process CPU snapshots provide an idle delta and a combined work/teardown
-delta; the latter also includes printing the result. They do not isolate pure MQTT
-CPU cost. The 200 ms idle interval and process CPU-time resolution limit small
+after broker restart, at the consumer barrier. The C `reconnect` workload gives
+the group 30 seconds to converge, allowing multiple connect attempts during a
+restart burst. Process CPU snapshots provide an idle delta and a combined
+work/teardown delta. The latter includes printing the result. The 200 ms idle
+interval and process CPU-time resolution limit small
 CPU comparisons. Allocator-retained memory after teardown is not a leak test.
 
 Successful context join and a separate repeated-creation native test verify
