@@ -43,12 +43,8 @@
       <path transform="translate(12)" d="M244 0 H312 V21 H291 V76 H265 V21 H244 Z"/>
     </g>
   </defs>
-  <use xlink:href="#wordmark" fill="#f00" x="-14" y="3"/>
-  <use xlink:href="#wordmark" fill="#00f5ff" x="14" y="-3"/>
-  <use xlink:href="#signal" fill="#f00" stroke="#f00" x="-10"/>
-  <use xlink:href="#signal" fill="#00f5ff" stroke="#00f5ff" x="10"/>
-  <use xlink:href="#next" fill="#f00" x="-4" y="1"/>
-  <use xlink:href="#next" fill="#00f5ff" x="4" y="-1"/>
+  <use xlink:href="#wordmark" fill="#f00" x="-4"/>
+  <use xlink:href="#wordmark" fill="#00f5ff" x="4"/>
   <g color="#fafafa">
     <use xlink:href="#wordmark" fill="currentColor"/>
     <use xlink:href="#signal" fill="currentColor" stroke="currentColor"/>
