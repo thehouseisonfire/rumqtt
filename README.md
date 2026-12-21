@@ -1,5 +1,8 @@
 <div align="center">
-  <img alt="rumqtt logo" src="docs/rumqtt-next.png" width="60%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/rumqtt-next-dark.svg" />
+    <img alt="RUMQTT NEXT" src="docs/rumqtt-next.svg" width="400" />
+  </picture>
 </div>
 
 <div align="center">

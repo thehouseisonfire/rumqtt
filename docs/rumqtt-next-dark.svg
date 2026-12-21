@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="220 184 1240 554" role="img" aria-labelledby="title">
+  <title id="title">RUMQTT NEXT</title>
+  <defs>
+    <path id="tee" d="M1071 364 H1215 Q1221 364 1220 370 L1215 414 Q1214 419 1209 419
+      H1167 L1145 600 Q1144 605 1139 605 H1087 Q1081 605 1082 599 L1104 419
+      H1064 Q1058 419 1059 413 L1065 369 Q1066 364 1071 364 Z"/>
+    <g id="wordmark" fill-rule="evenodd">
+      <!-- R -->
+      <path d="M302 364 H377 C417 364 442 393 436 442 Q431 480 403 499
+        L417 599 Q418 605 412 605 H358 Q353 605 352 600 L343 513 Q342 510 341 513
+        L330 600 Q329 605 324 605 H272 Q266 605 267 599 L296 369 Q297 364 302 364 Z
+        M353 419 H359 Q376 419 373 441 Q371 463 351 463 Q347 463 348 459 Z"/>
+      <!-- U -->
+      <path d="M490 364 H542 Q548 364 547 370 L526 540 C524 557 543 557 545 540
+        L566 369 Q567 364 572 364 H624 Q630 364 629 370 L608 540
+        C603 580 569 608 526 608 C484 608 458 580 463 540 L484 369 Q485 364 490 364 Z"/>
+      <!-- M -->
+      <path d="M675 364 H727 Q731 364 733 368 L752 414 L781 368 Q783 364 787 364
+        H839 Q845 364 844 370 L815 600 Q814 605 809 605 H758 Q752 605 753 599
+        L771 456 L743 496 Q741 499 739 496 L721 456 L703 600 Q702 605 697 605
+        H646 Q640 605 641 599 L669 369 Q670 364 675 364 Z"/>
+      <!-- Q -->
+      <path d="M956 361 C999 361 1024 390 1019 433 L1006 537 Q1000 582 957 602
+        L954 630 Q953 635 948 635 H896 Q890 635 891 629 L895 602
+        Q856 582 862 537 L875 433 C880 391 912 361 956 361 Z
+        M938 429 L925 540 C923 557 942 557 944 540 L957 429 C959 412 940 412 938 429 Z"/>
+      <use xlink:href="#tee"/>
+      <use xlink:href="#tee" x="193"/>
+    </g>
+    <g id="signal">
+      <circle cx="1009" cy="336" r="11"/>
+      <path d="M1009 296 A40 40 0 0 1 1049 336
+               M1009 262 A74 74 0 0 1 1083 336
+               M1009 228 A108 108 0 0 1 1117 336"
+            fill="none" stroke-width="19" stroke-linecap="round"/>
+    </g>
+    <g id="next" transform="translate(1082 624) skewX(-17) scale(.97 1)">
+      <path d="M0 76 V0 H26 L50 37 V0 H76 V76 H50 L26 39 V76 Z"/>
+      <path transform="translate(3)" d="M88 76 V0 H146 V20 H114 V28 H142 V48 H114 V56 H146 V76 Z"/>
+      <path transform="translate(7)" d="M152 76 L180 38 L154 0 H185 L197 19 L209 0 H239 L212 37 L240 76
+        H208 L195 56 L182 76 Z"/>
+      <path transform="translate(12)" d="M244 0 H312 V21 H291 V76 H265 V21 H244 Z"/>
+    </g>
+  </defs>
+  <use xlink:href="#wordmark" fill="#f00" x="-14" y="3"/>
+  <use xlink:href="#wordmark" fill="#00f5ff" x="14" y="-3"/>
+  <use xlink:href="#signal" fill="#f00" stroke="#f00" x="-10"/>
+  <use xlink:href="#signal" fill="#00f5ff" stroke="#00f5ff" x="10"/>
+  <use xlink:href="#next" fill="#f00" x="-4" y="1"/>
+  <use xlink:href="#next" fill="#00f5ff" x="4" y="-1"/>
+  <g color="#fafafa">
+    <use xlink:href="#wordmark" fill="currentColor"/>
+    <use xlink:href="#signal" fill="currentColor" stroke="currentColor"/>
+    <use xlink:href="#next" fill="currentColor"/>
+  </g>
+</svg>
