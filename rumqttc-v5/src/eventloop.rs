@@ -1672,11 +1672,6 @@ impl EventLoop {
         self.session_store.loaded = false;
     }
 
-    fn reconcile_outgoing_tracking_after_connack(&mut self) {
-        self.state
-            .reconcile_outgoing_tracking_capacity(self.pending.is_empty());
-    }
-
     #[cfg(feature = "bounded-publish")]
     fn begin_publish_recovery(&self) {
         if let Some(admission) = &self.publish_admission {
@@ -2720,7 +2715,6 @@ impl EventLoop {
         if let Some(admission) = &self.publish_admission {
             admission.install_connack(&connack);
         }
-        self.reconcile_outgoing_tracking_after_connack();
         self.apply_connack_keep_alive(&connack);
 
         if !self.broker_only_session_resume {
@@ -7958,9 +7952,9 @@ mod tests {
     }
 
     fn fill_publish_window(eventloop: &mut EventLoop) {
-        let mut active = publish(QoS::AtLeastOnce);
-        active.pkid = 1;
-        eventloop.state.outgoing_pub[1] = Some(active);
+        eventloop
+            .state
+            .seed_outgoing_publish(1, publish(QoS::AtLeastOnce));
         eventloop.state.inflight = 1;
         eventloop.state.rebuild_outbound_pkid_index();
     }
@@ -8180,9 +8174,9 @@ mod tests {
 
         let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
 
-        let mut seeded = publish(QoS::AtLeastOnce);
-        seeded.pkid = 1;
-        eventloop.state.outgoing_pub[1] = Some(seeded);
+        eventloop
+            .state
+            .seed_outgoing_publish(1, publish(QoS::AtLeastOnce));
         eventloop.state.inflight = 1;
         mark_local_session(&mut eventloop);
 
@@ -8353,8 +8347,7 @@ mod tests {
         options.set_outgoing_inflight_upper_limit(1);
         let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
         fill_publish_window(&mut eventloop);
-        eventloop.state.outgoing_rel_replay.grow(3);
-        eventloop.state.outgoing_rel_replay.insert(2);
+        eventloop.state.seed_outgoing_pubrel_replay(2);
         eventloop.state.rebuild_outbound_pkid_index();
         eventloop
             .queued
@@ -9554,35 +9547,6 @@ mod tests {
             Err(err) => panic!("unexpected error: {err:?}"),
             Ok(_) => panic!("mismatched broker and transport should fail"),
         }
-    }
-
-    #[test]
-    fn connack_receive_max_does_not_resize_packet_identifier_tracking() {
-        let mut options = MqttOptions::new("test-client", "localhost");
-        options.set_outgoing_inflight_upper_limit(10);
-        let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
-        let mut publish = Publish::new(
-            "hello/world",
-            crate::mqttbytes::QoS::AtLeastOnce,
-            "payload",
-            None,
-        );
-        publish.pkid = 8;
-        push_pending(&mut eventloop, Request::Publish(publish));
-
-        eventloop
-            .state
-            .handle_incoming_packet(Incoming::ConnAck(build_connack_with_receive_max(3)))
-            .unwrap();
-
-        eventloop.reconcile_outgoing_tracking_after_connack();
-        assert_eq!(eventloop.state.outgoing_pub.len(), 11);
-
-        eventloop.pending.clear();
-        eventloop.reconcile_outgoing_tracking_after_connack();
-        assert_eq!(eventloop.state.outgoing_pub.len(), 11);
-        assert_eq!(eventloop.state.outgoing_pub_notice.len(), 11);
-        assert_eq!(eventloop.state.outgoing_rel_notice.len(), 11);
     }
 
     #[tokio::test]
@@ -12376,9 +12340,9 @@ mod tests {
         let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
 
         // Seed an unacked QoS 1 publish in outgoing_pub, simulating a previous session.
-        let mut seeded = publish(QoS::AtLeastOnce);
-        seeded.pkid = 1;
-        eventloop.state.outgoing_pub[1] = Some(seeded);
+        eventloop
+            .state
+            .seed_outgoing_publish(1, publish(QoS::AtLeastOnce));
         eventloop.state.inflight = 1;
         mark_local_session(&mut eventloop);
 

@@ -530,6 +530,12 @@
 
 ### Fixed
 
+- Rust MQTT 5 client: Pack outstanding QoS 1 and QoS 2 publishes into compact
+  storage indexed by packet ID. Idle and QoS 0-only clients allocate no publish
+  records, and record storage grows with the number of outstanding publishes.
+  Release the active PUBREL bitmap during reconnect cleanup and the replay
+  bitmap once its queue drains.
+
 - Rust MQTT 5: Roll back publish-budget reservations on ordered shutdown
   rejection without waking admission waiters.
 

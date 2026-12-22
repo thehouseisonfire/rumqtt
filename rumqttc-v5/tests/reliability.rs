@@ -1695,9 +1695,12 @@ async fn broker_only_session_resume_compatibility_mode_accepts_session_present()
 }
 
 #[tokio::test]
-async fn restored_session_store_accepts_session_present_and_replays_qos1() {
+async fn restored_version_two_checkpoint_replays_qos1_with_a_high_packet_identifier() {
     let (listener, port) = reserve_listener().await;
-    let store = MemorySessionStore::new(Some(persisted_qos1_session("dummy")));
+    let pkid = u16::MAX;
+    let checkpoint = persisted_qos1_session_with_pkid("dummy", pkid);
+    let bytes = checkpoint.encode().unwrap();
+    let store = MemorySessionStore::new(Some(PersistedSession::decode(&bytes).unwrap()));
     let mut options = MqttOptions::new("dummy", ("127.0.0.1", port));
     options
         .set_clean_start(false)
@@ -1736,12 +1739,13 @@ async fn restored_session_store_accepts_session_present_and_replays_qos1() {
         .await
         .expect("timed out waiting for restored replay event")
         .unwrap();
-    assert_matches!(event, Event::Outgoing(Outgoing::Publish(1)));
+    assert_matches!(event, Event::Outgoing(Outgoing::Publish(id)) if id == pkid);
 
     let publish = broker.await.unwrap();
-    assert_eq!(publish.pkid, 1);
+    assert_eq!(publish.pkid, pkid);
     assert!(publish.dup);
     assert_eq!(publish.payload.as_ref(), &[9, 1, 2, 3]);
+    assert_eq!(store.current().unwrap().encode().unwrap(), bytes);
 }
 
 #[tokio::test]
