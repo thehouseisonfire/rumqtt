@@ -380,12 +380,220 @@ impl IncomingPacketEffects {
     }
 }
 
-/// State of the mqtt connection.
-// Design: Methods will just modify the state of the object without doing any network operations
-// Design: All inflight queues are maintained in a pre initialized vec with index as packet id.
-// This is done for 2 reasons
-// Bad acks or out of order acks aren't O(n) causing cpu spikes
-// Any missing acks from the broker are detected during the next recycled use of packet ids
+#[derive(Debug, Default)]
+struct PendingPublish {
+    publish: Publish,
+    notice: Option<PublishNoticeTx>,
+}
+
+#[derive(Clone, Debug)]
+struct PublishSlotPage {
+    occupied: u64,
+    slots: [u16; PublishSlots::PAGE_SIZE],
+}
+
+/// Maps packet IDs to packed publish records without allocating for unused ID ranges.
+#[derive(Clone, Debug, Default)]
+struct PublishSlots {
+    // Empty directory entries are zero. Other entries index pages starting at one.
+    directory: Vec<u16>,
+    active: FixedBitSet,
+    pages: Vec<PublishSlotPage>,
+    free_pages: Vec<u16>,
+}
+
+impl PublishSlots {
+    const PAGE_SIZE: usize = u64::BITS as usize;
+    const ID_COUNT: usize = u16::MAX as usize + 1;
+
+    fn get(&self, pkid: u16) -> Option<u16> {
+        let id = usize::from(pkid);
+        let offset = id % Self::PAGE_SIZE;
+        let entry = *self.directory.get(id / Self::PAGE_SIZE)?;
+        let page = &self.pages[usize::from(entry.checked_sub(1)?)];
+        (page.occupied & (1 << offset) != 0).then_some(page.slots[offset])
+    }
+
+    /// Inserts a slot, returning whether it replaced an existing entry.
+    fn insert(&mut self, pkid: u16, slot: u16) -> bool {
+        let id = usize::from(pkid);
+        let number = id / Self::PAGE_SIZE;
+        let offset = id % Self::PAGE_SIZE;
+        if number >= self.directory.len() {
+            let pages = number + 1;
+            self.directory
+                .reserve_exact(pages.next_power_of_two() - self.directory.len());
+            self.directory.resize(pages, 0);
+            self.active.grow(pages);
+        }
+
+        let mut entry = self.directory[number];
+        if entry == 0 {
+            entry = self.free_pages.pop().unwrap_or_else(|| {
+                self.pages.push(PublishSlotPage {
+                    occupied: 0,
+                    slots: [0; Self::PAGE_SIZE],
+                });
+                u16::try_from(self.pages.len()).expect("publish page count fits in u16")
+            });
+            self.directory[number] = entry;
+            self.active.insert(number);
+        }
+
+        let page = &mut self.pages[usize::from(entry - 1)];
+        let mask = 1 << offset;
+        let replaced = page.occupied & mask != 0;
+        page.occupied |= mask;
+        page.slots[offset] = slot;
+        replaced
+    }
+
+    fn remove(&mut self, pkid: u16) -> Option<u16> {
+        let id = usize::from(pkid);
+        let number = id / Self::PAGE_SIZE;
+        let offset = id % Self::PAGE_SIZE;
+        let entry = *self.directory.get(number)?;
+        let page = &mut self.pages[usize::from(entry.checked_sub(1)?)];
+        let mask = 1 << offset;
+        if page.occupied & mask == 0 {
+            return None;
+        }
+
+        let slot = page.slots[offset];
+        page.occupied &= !mask;
+        if page.occupied == 0 {
+            self.directory[number] = 0;
+            self.active.set(number, false);
+            self.free_pages.push(entry);
+        }
+        Some(slot)
+    }
+
+    fn in_replay_order(&self, last_puback: u16) -> impl Iterator<Item = (u16, usize)> {
+        let first = usize::from(last_puback) + 1;
+        self.in_range(first, Self::ID_COUNT)
+            .chain(self.in_range(0, first))
+    }
+
+    fn in_range(&self, start: usize, end: usize) -> impl Iterator<Item = (u16, usize)> {
+        let first_page = start / Self::PAGE_SIZE;
+        let end_page = end.div_ceil(Self::PAGE_SIZE);
+        self.active
+            .ones()
+            .skip_while(move |&number| number < first_page)
+            .take_while(move |&number| number < end_page)
+            .flat_map(move |number| {
+                let base = number * Self::PAGE_SIZE;
+                let page = &self.pages[usize::from(self.directory[number] - 1)];
+                let first_offset = start.saturating_sub(base);
+                let end_offset = (end - base).min(Self::PAGE_SIZE);
+                let lower = u64::MAX << first_offset;
+                let upper = u64::MAX >> (Self::PAGE_SIZE - end_offset);
+                let mut occupied = page.occupied & lower & upper;
+                std::iter::from_fn(move || {
+                    if occupied == 0 {
+                        return None;
+                    }
+                    let offset = occupied.trailing_zeros() as usize;
+                    occupied &= occupied - 1;
+                    let pkid = u16::try_from(base + offset).expect("packet ID fits in u16");
+                    Some((pkid, usize::from(page.slots[offset])))
+                })
+            })
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingPublishes {
+    records: Vec<PendingPublish>,
+    slots: PublishSlots,
+}
+
+impl PendingPublishes {
+    fn contains(&self, pkid: u16) -> bool {
+        self.slots.get(pkid).is_some()
+    }
+
+    #[cfg(test)]
+    fn get(&self, pkid: u16) -> Option<&PendingPublish> {
+        self.slots
+            .get(pkid)
+            .map(|slot| &self.records[usize::from(slot)])
+    }
+
+    fn insert(&mut self, publish: Publish, notice: Option<PublishNoticeTx>, window: u16) {
+        let capacity = self.records.capacity();
+        if self.records.len() == capacity {
+            let growth = if capacity < 1024 {
+                capacity.max(4)
+            } else {
+                capacity / 4
+            };
+            // Keep spare records within the window and always make room for this publish.
+            let remaining = usize::from(window).saturating_sub(capacity);
+            self.records.reserve_exact(growth.min(remaining).max(1));
+        }
+        let slot = u16::try_from(self.records.len())
+            .expect("pending publishes cannot outnumber nonzero packet identifiers");
+        let replaced = self.slots.insert(publish.pkid, slot);
+        debug_assert!(!replaced);
+        self.records.push(PendingPublish { publish, notice });
+    }
+
+    fn remove(&mut self, pkid: u16) -> Option<PendingPublish> {
+        let slot = self.slots.remove(pkid)?;
+        let index = usize::from(slot);
+        let pending = self.records.swap_remove(index);
+        if let Some(moved) = self.records.get(index) {
+            let replaced = self.slots.insert(moved.publish.pkid, slot);
+            debug_assert!(replaced);
+        }
+        Some(pending)
+    }
+
+    fn clone_without_notices(&self) -> Self {
+        Self {
+            records: self
+                .records
+                .iter()
+                .map(|pending| PendingPublish {
+                    publish: pending.publish.clone(),
+                    notice: None,
+                })
+                .collect(),
+            slots: self.slots.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct PendingPubRelReplay {
+    ids: FixedBitSet,
+    len: usize,
+}
+
+impl PendingPubRelReplay {
+    fn insert(&mut self, index: usize) {
+        if !self.ids.contains(index) {
+            self.ids.grow_and_insert(index);
+            self.len += 1;
+        }
+    }
+
+    fn remove(&mut self, index: usize) -> bool {
+        if !self.ids.contains(index) {
+            return false;
+        }
+        self.ids.set(index, false);
+        self.len -= 1;
+        if self.len == 0 {
+            self.ids = FixedBitSet::new();
+        }
+        true
+    }
+}
+
+/// State of the MQTT connection.
 #[derive(Debug)]
 pub struct MqttState {
     ping: PingState,
@@ -397,12 +605,12 @@ pub struct MqttState {
     pub(crate) last_pkid: u16,
     /// Packet id of the last acked publish
     pub(crate) last_puback: u16,
+    /// Packet-ID range used by the cursors before a drained session adopts a smaller window.
+    outgoing_pkid_window: u16,
     /// Number of outgoing inflight publishes
     pub(crate) inflight: u16,
     /// Outgoing `QoS` 1, 2 publishes which aren't acked yet
-    pub(crate) outgoing_pub: Vec<Option<Publish>>,
-    /// Notice handles for outgoing `QoS` 1, 2 publishes
-    pub(crate) outgoing_pub_notice: Vec<Option<PublishNoticeTx>>,
+    outgoing_pub: PendingPublishes,
     /// Packet ids of outgoing publishes included in a network flush attempt.
     pub(crate) outgoing_pub_flush_attempted: FixedBitSet,
     /// Packet ids acked by broker while waiting to advance last contiguous ack boundary
@@ -410,9 +618,9 @@ pub struct MqttState {
     /// Packet ids of released `QoS` 2 publishes
     pub(crate) outgoing_rel: FixedBitSet,
     /// Packet ids of released `QoS` 2 publishes queued for replay after clean
-    pub(crate) outgoing_rel_replay: FixedBitSet,
+    outgoing_rel_replay: PendingPubRelReplay,
     /// Notice handles for outgoing `QoS` 2 pubrels
-    pub(crate) outgoing_rel_notice: Vec<Option<PublishNoticeTx>>,
+    outgoing_rel_notice: HashMap<u16, PublishNoticeTx>,
     /// Packet ids on incoming `QoS` 1 publishes waiting for PUBACK
     pub(crate) incoming_puback: FixedBitSet,
     /// Packet ids on incoming `QoS` 2 publishes
@@ -540,6 +748,9 @@ impl MqttStateBuilder {
 }
 
 impl MqttState {
+    const IDLE_TRACKING_CAPACITY: usize = 32;
+    const TRACKING_SHRINK_THRESHOLD: usize = 128;
+
     const fn initial_events_capacity() -> usize {
         128
     }
@@ -548,23 +759,8 @@ impl MqttState {
         u16::MAX as usize + 1
     }
 
-    fn outgoing_tracking_len(max_inflight: u16) -> usize {
-        usize::from(max_inflight) + 1
-    }
-
-    fn new_notice_slots_with_len(size: usize) -> Vec<Option<PublishNoticeTx>> {
-        std::iter::repeat_with(|| None).take(size).collect()
-    }
-
-    fn new_notice_slots(max_inflight: u16) -> Vec<Option<PublishNoticeTx>> {
-        Self::new_notice_slots_with_len(Self::outgoing_tracking_len(max_inflight))
-    }
-
     fn clean_pending_capacity(&self) -> usize {
-        self.outgoing_pub
-            .iter()
-            .filter(|publish| publish.is_some())
-            .count()
+        self.outgoing_pub.records.len()
             + usize::from(self.collision.is_some())
             + self.outgoing_rel.ones().count()
             + self.pending_subscribe.len()
@@ -621,12 +817,9 @@ impl MqttState {
         let pkid = publish.pkid;
         self.validate_outgoing_pkid_bound(pkid).is_ok()
             && self.packet_identifier_in_use(pkid)
-            && self
-                .outgoing_pub
-                .get(usize::from(pkid))
-                .is_some_and(Option::is_none)
+            && !self.outgoing_pub.contains(pkid)
             && !self.outgoing_rel.contains(usize::from(pkid))
-            && !self.outgoing_rel_replay.contains(usize::from(pkid))
+            && !self.outgoing_rel_replay.ids.contains(usize::from(pkid))
             && !self.pending_subscribe.contains_key(&pkid)
             && !self.pending_unsubscribe.contains_key(&pkid)
     }
@@ -635,7 +828,7 @@ impl MqttState {
         pkid != 0
             && self.packet_identifier_in_use(pkid)
             && !self.outgoing_rel.contains(usize::from(pkid))
-            && !self.outgoing_rel_replay.contains(usize::from(pkid))
+            && !self.outgoing_rel_replay.ids.contains(usize::from(pkid))
             && !self.pending_subscribe.contains_key(&pkid)
             && !self.pending_unsubscribe.contains_key(&pkid)
     }
@@ -668,15 +861,14 @@ impl MqttState {
             last_outgoing: Instant::now(),
             last_pkid: 0,
             last_puback: 0,
+            outgoing_pkid_window: max_inflight,
             inflight: 0,
-            // index 0 is wasted as 0 is not a valid packet id
-            outgoing_pub: vec![None; usize::from(max_inflight) + 1],
-            outgoing_pub_notice: Self::new_notice_slots(max_inflight),
-            outgoing_pub_flush_attempted: FixedBitSet::with_capacity(usize::from(max_inflight) + 1),
-            outgoing_pub_ack: FixedBitSet::with_capacity(usize::from(max_inflight) + 1),
-            outgoing_rel: FixedBitSet::with_capacity(usize::from(max_inflight) + 1),
-            outgoing_rel_replay: FixedBitSet::with_capacity(usize::from(max_inflight) + 1),
-            outgoing_rel_notice: Self::new_notice_slots(max_inflight),
+            outgoing_pub: PendingPublishes::default(),
+            outgoing_pub_flush_attempted: FixedBitSet::new(),
+            outgoing_pub_ack: FixedBitSet::new(),
+            outgoing_rel: FixedBitSet::new(),
+            outgoing_rel_replay: PendingPubRelReplay::default(),
+            outgoing_rel_notice: HashMap::new(),
             incoming_puback: FixedBitSet::with_capacity(usize::from(u16::MAX) + 1),
             incoming_pub: FixedBitSet::with_capacity(usize::from(u16::MAX) + 1),
             incoming_pubrec: FixedBitSet::with_capacity(usize::from(u16::MAX) + 1),
@@ -779,34 +971,11 @@ impl MqttState {
         self.auth.validate_successful_connack(connack)
     }
 
-    fn ensure_outgoing_tracking_capacity(&mut self, target_len: usize) {
-        if self.outgoing_pub.len() < target_len {
-            self.outgoing_pub.resize_with(target_len, || None);
-        }
-
-        if self.outgoing_pub_notice.len() < target_len {
-            self.outgoing_pub_notice.resize_with(target_len, || None);
-        }
-
-        if self.outgoing_pub_flush_attempted.len() < target_len {
-            self.outgoing_pub_flush_attempted.grow(target_len);
-        }
-
-        if self.outgoing_rel_notice.len() < target_len {
-            self.outgoing_rel_notice.resize_with(target_len, || None);
-        }
-
-        if self.outgoing_pub_ack.len() < target_len {
-            self.outgoing_pub_ack.grow(target_len);
-        }
-
-        if self.outgoing_rel.len() < target_len {
-            self.outgoing_rel.grow(target_len);
-        }
-
-        if self.outgoing_rel_replay.len() < target_len {
-            self.outgoing_rel_replay.grow(target_len);
-        }
+    #[cfg(test)]
+    pub(crate) fn seed_outgoing_publish(&mut self, pkid: u16, mut publish: Publish) {
+        publish.pkid = pkid;
+        self.outgoing_pub
+            .insert(publish, None, self.max_outgoing_inflight);
     }
 
     pub(crate) fn outbound_requests_drained(&self) -> bool {
@@ -815,13 +984,12 @@ impl MqttState {
             && self.collision_notice.is_none()
             && self.pending_subscribe.is_empty()
             && self.pending_unsubscribe.is_empty()
-            && self.outgoing_pub.iter().all(Option::is_none)
-            && self.outgoing_pub_notice.iter().all(Option::is_none)
-            && self.outgoing_rel_notice.iter().all(Option::is_none)
+            && self.outgoing_pub.records.is_empty()
+            && self.outgoing_rel_notice.is_empty()
             && self.outgoing_pub_flush_attempted.ones().next().is_none()
             && self.outgoing_pub_ack.ones().next().is_none()
             && self.outgoing_rel.ones().next().is_none()
-            && self.outgoing_rel_replay.ones().next().is_none()
+            && self.outgoing_rel_replay.len == 0
             && self.outbound_pkid_count == 0
     }
 
@@ -849,30 +1017,27 @@ impl MqttState {
         )
     }
 
-    fn maybe_shrink_outgoing_tracking_capacity(&mut self, target_len: usize, pending_empty: bool) {
-        if !pending_empty
-            || self.outgoing_pub.len() <= target_len
-            || !self.outbound_requests_drained()
+    fn shrink_idle_outgoing_rel_notices(&mut self) {
+        if self.outgoing_rel_notice.is_empty()
+            && self.outgoing_rel_notice.capacity() > Self::TRACKING_SHRINK_THRESHOLD
         {
-            return;
+            self.outgoing_rel_notice
+                .shrink_to(Self::IDLE_TRACKING_CAPACITY);
         }
-
-        self.outgoing_pub.truncate(target_len);
-        self.outgoing_pub_notice.truncate(target_len);
-        self.outgoing_rel_notice.truncate(target_len);
-        self.outgoing_pub_flush_attempted = FixedBitSet::with_capacity(target_len);
-        self.outgoing_pub_ack = FixedBitSet::with_capacity(target_len);
-        self.outgoing_rel = FixedBitSet::with_capacity(target_len);
-        self.outgoing_rel_replay = FixedBitSet::with_capacity(target_len);
-        // Ensure future packet id reuse starts from the beginning of the new range.
-        self.last_pkid = 0;
-        self.last_puback = 0;
     }
 
-    pub(crate) fn reconcile_outgoing_tracking_capacity(&mut self, pending_empty: bool) {
-        let target_len = Self::outgoing_tracking_len(self.max_outgoing_inflight);
-        self.ensure_outgoing_tracking_capacity(target_len);
-        self.maybe_shrink_outgoing_tracking_capacity(target_len, pending_empty);
+    pub(crate) fn reconcile_outgoing_packet_id_window(&mut self, pending_empty: bool) {
+        if pending_empty
+            && self.max_outgoing_inflight < self.outgoing_pkid_window
+            && self.outbound_requests_drained()
+        {
+            self.outgoing_pkid_window = self.max_outgoing_inflight;
+            self.last_pkid = 0;
+            self.last_puback = 0;
+            self.outgoing_pub_ack = FixedBitSet::new();
+            self.outgoing_pub_flush_attempted = FixedBitSet::new();
+            self.outgoing_rel = FixedBitSet::new();
+        }
     }
 
     pub(crate) fn reset_connection_scoped_state(&mut self) {
@@ -936,43 +1101,34 @@ impl MqttState {
         keep_replay_pkids_reserved: bool,
     ) -> Vec<CleanRequest> {
         let mut pending = Vec::with_capacity(self.clean_pending_capacity());
-        let mut released_publish_pkids = Vec::new();
-        let (first_half, second_half) = self
-            .outgoing_pub
-            .split_at_mut(usize::from(self.last_puback) + 1);
-        let (notice_first_half, notice_second_half) = self
-            .outgoing_pub_notice
-            .split_at_mut(usize::from(self.last_puback) + 1);
-
-        for (publish, notice) in second_half
-            .iter_mut()
-            .zip(notice_second_half.iter_mut())
-            .chain(first_half.iter_mut().zip(notice_first_half.iter_mut()))
-        {
-            if let Some(mut publish) = publish.take() {
-                if publish.qos != QoS::AtMostOnce
-                    && self
-                        .outgoing_pub_flush_attempted
-                        .contains(usize::from(publish.pkid))
-                {
-                    publish.dup = true;
-                }
-                if !keep_replay_pkids_reserved {
-                    released_publish_pkids.push(publish.pkid);
-                }
-                let request = Request::Publish(publish);
-                pending.push(CleanRequest {
-                    request,
-                    notice: notice.take().map(TrackedNoticeTx::Publish),
-                    replay: true,
-                });
-            } else {
-                _ = notice.take();
+        let PendingPublishes { mut records, slots } = std::mem::take(&mut self.outgoing_pub);
+        for (pkid, slot) in slots.in_replay_order(self.last_puback) {
+            let PendingPublish {
+                mut publish,
+                notice,
+            } = std::mem::take(&mut records[slot]);
+            if publish.qos != QoS::AtMostOnce
+                && self
+                    .outgoing_pub_flush_attempted
+                    .contains(usize::from(pkid))
+            {
+                publish.dup = true;
             }
+            if !keep_replay_pkids_reserved {
+                self.release_outbound_pkid(pkid);
+            }
+            pending.push(CleanRequest {
+                request: Request::Publish(publish),
+                notice: notice.map(TrackedNoticeTx::Publish),
+                replay: true,
+            });
         }
-        for pkid in released_publish_pkids {
-            self.release_outbound_pkid(pkid);
+        records.clear();
+        // Keep storage across bursts on a live connection and reclaim large buffers here.
+        if records.capacity() > Self::TRACKING_SHRINK_THRESHOLD {
+            records.shrink_to(Self::IDLE_TRACKING_CAPACITY);
         }
+        self.outgoing_pub.records = records;
 
         if let Some(publish) = self.collision.take() {
             pending.push(CleanRequest {
@@ -982,22 +1138,22 @@ impl MqttState {
             });
         }
 
-        // remove and collect pending releases
-        for pkid in self.outgoing_rel.ones() {
-            let pkid = u16::try_from(pkid).expect("fixedbitset index always fits in u16");
-            let request = Request::PubRel(PubRel::new(pkid, None));
+        self.outgoing_rel_replay = PendingPubRelReplay::default();
+        for index in self.outgoing_rel.ones() {
+            let pkid = u16::try_from(index).expect("fixedbitset index always fits in u16");
             pending.push(CleanRequest {
-                request,
-                notice: self.outgoing_rel_notice[usize::from(pkid)]
-                    .take()
+                request: Request::PubRel(PubRel::new(pkid, None)),
+                notice: self
+                    .outgoing_rel_notice
+                    .remove(&pkid)
                     .map(TrackedNoticeTx::Publish),
                 replay: true,
             });
+            self.outgoing_rel_replay.insert(index);
         }
-        self.outgoing_rel_replay = self.outgoing_rel.clone();
-        self.outgoing_rel.clear();
-        self.outgoing_pub_flush_attempted.clear();
-        self.outgoing_pub_ack.clear();
+        self.outgoing_rel = FixedBitSet::new();
+        self.outgoing_pub_flush_attempted = FixedBitSet::new();
+        self.outgoing_pub_ack = FixedBitSet::new();
 
         for (pkid, mut pending_subscribe) in std::mem::take(&mut self.pending_subscribe) {
             pending_subscribe.subscribe.pkid = pkid;
@@ -1028,6 +1184,7 @@ impl MqttState {
 
         self.ping.reset();
         self.inflight = 0;
+        self.shrink_idle_outgoing_rel_notices();
         pending
     }
 
@@ -1040,10 +1197,9 @@ impl MqttState {
     /// with `DUP=1`, as required when a client cannot know whether the broker
     /// received the original publish before the connection was lost.
     pub fn mark_outgoing_publishes_flush_attempted(&mut self) {
-        for (pkid, publish) in self.outgoing_pub.iter().enumerate() {
-            if publish.is_some() {
-                self.outgoing_pub_flush_attempted.set(pkid, true);
-            }
+        for pending in &self.outgoing_pub.records {
+            self.outgoing_pub_flush_attempted
+                .grow_and_insert(usize::from(pending.publish.pkid));
         }
     }
 
@@ -1090,25 +1246,18 @@ impl MqttState {
         let collision_notice = self.collision_notice.is_some();
         let pending_subscribe = self.pending_subscribe.len();
         let pending_unsubscribe = self.pending_unsubscribe.len();
-        let outgoing_publish = self
-            .outgoing_pub
-            .iter()
-            .filter(|publish| publish.is_some())
-            .count();
+        let outgoing_publish = self.outgoing_pub.records.len();
         let outgoing_publish_notices = self
-            .outgoing_pub_notice
+            .outgoing_pub
+            .records
             .iter()
-            .filter(|notice| notice.is_some())
+            .filter(|pending| pending.notice.is_some())
             .count();
         let outgoing_pub_flush_attempted = self.outgoing_pub_flush_attempted.ones().count();
         let outgoing_puback_waiting = self.outgoing_pub_ack.ones().count();
         let outgoing_pubrel = self.outgoing_rel.ones().count();
-        let outgoing_pubrel_replay = self.outgoing_rel_replay.ones().count();
-        let outgoing_pubrel_notices = self
-            .outgoing_rel_notice
-            .iter()
-            .filter(|notice| notice.is_some())
-            .count();
+        let outgoing_pubrel_replay = self.outgoing_rel_replay.len;
+        let outgoing_pubrel_notices = self.outgoing_rel_notice.len();
         let outbound_drained = self.inflight == 0
             && !collision
             && !collision_notice
@@ -1214,16 +1363,14 @@ impl MqttState {
     }
 
     pub(crate) fn fail_pending_notices(&mut self) {
-        for notice in &mut self.outgoing_pub_notice {
-            if let Some(tx) = notice.take() {
+        for pending in &mut self.outgoing_pub.records {
+            if let Some(tx) = pending.notice.take() {
                 tx.error(PublishNoticeError::SessionReset);
             }
         }
 
-        for notice in &mut self.outgoing_rel_notice {
-            if let Some(tx) = notice.take() {
-                tx.error(PublishNoticeError::SessionReset);
-            }
+        for (_, tx) in self.outgoing_rel_notice.drain() {
+            tx.error(PublishNoticeError::SessionReset);
         }
 
         if let Some(tx) = self.collision_notice.take() {
@@ -1385,7 +1532,7 @@ impl MqttState {
                     )
                     | None => None,
                 };
-                self.outgoing_pubrel_with_notice(pubrel, publish_notice)?
+                self.outgoing_pubrel_with_notice(pubrel, publish_notice, replay)?
             }
             Request::Subscribe(subscribe) => {
                 let request_notice = match notice {
@@ -1693,9 +1840,7 @@ impl MqttState {
             && let Some(max_inflight) = props.receive_max
         {
             self.max_outgoing_inflight = max_inflight.min(self.max_outgoing_inflight_upper_limit);
-            // Shrinking depends on pending retransmission state in eventloop.
-            // Grow immediately so incoming/outgoing packet-id indexed tracking stays valid.
-            self.reconcile_outgoing_tracking_capacity(false);
+            self.outgoing_pkid_window = self.outgoing_pkid_window.max(self.max_outgoing_inflight);
         }
         if let Some(props) = &connack.properties
             && let Some(retain_available) = props.retain_available
@@ -1787,21 +1932,17 @@ impl MqttState {
         &mut self,
         puback: &PubAck,
     ) -> Result<IncomingPacketEffects, StateError> {
-        let publish = self
-            .outgoing_pub
-            .get_mut(usize::from(puback.pkid))
-            .ok_or(StateError::Unsolicited(puback.pkid))?;
-
-        if publish.take().is_none() {
+        let Some(PendingPublish { notice, .. }) = self.outgoing_pub.remove(puback.pkid) else {
             error!("Unsolicited puback packet: {:?}", puback.pkid);
             return Err(StateError::Unsolicited(puback.pkid));
+        };
+        let index = usize::from(puback.pkid);
+        if self.outgoing_pub_flush_attempted.contains(index) {
+            self.outgoing_pub_flush_attempted.set(index, false);
         }
-        self.outgoing_pub_flush_attempted
-            .set(usize::from(puback.pkid), false);
         self.mark_outgoing_packet_id_complete(puback.pkid);
         self.release_outbound_pkid(puback.pkid);
 
-        let notice = self.outgoing_pub_notice[usize::from(puback.pkid)].take();
         self.inflight -= 1;
 
         if puback.reason != PubAckReason::Success
@@ -1828,19 +1969,15 @@ impl MqttState {
         &mut self,
         pubrec: &PubRec,
     ) -> Result<IncomingPacketEffects, StateError> {
-        let publish = self
-            .outgoing_pub
-            .get_mut(usize::from(pubrec.pkid))
-            .ok_or(StateError::Unsolicited(pubrec.pkid))?;
-
-        if publish.take().is_none() {
+        let Some(PendingPublish { notice, .. }) = self.outgoing_pub.remove(pubrec.pkid) else {
             error!("Unsolicited pubrec packet: {:?}", pubrec.pkid);
             return Err(StateError::Unsolicited(pubrec.pkid));
+        };
+        let index = usize::from(pubrec.pkid);
+        if self.outgoing_pub_flush_attempted.contains(index) {
+            self.outgoing_pub_flush_attempted.set(index, false);
         }
-        self.outgoing_pub_flush_attempted
-            .set(usize::from(pubrec.pkid), false);
 
-        let notice = self.outgoing_pub_notice[usize::from(pubrec.pkid)].take();
         if pubrec.reason != PubRecReason::Success
             && pubrec.reason != PubRecReason::NoMatchingSubscribers
         {
@@ -1863,8 +2000,10 @@ impl MqttState {
         }
 
         // NOTE: Inflight - 1 for qos2 in comp
-        self.outgoing_rel.insert(usize::from(pubrec.pkid));
-        self.outgoing_rel_notice[usize::from(pubrec.pkid)] = notice;
+        self.outgoing_rel.grow_and_insert(usize::from(pubrec.pkid));
+        if let Some(notice) = notice {
+            self.outgoing_rel_notice.insert(pubrec.pkid, notice);
+        }
         let event = Event::Outgoing(Outgoing::PubRel(pubrec.pkid));
         self.events.push_back(event);
 
@@ -1918,7 +2057,7 @@ impl MqttState {
             return Err(StateError::Unsolicited(pubcomp.pkid));
         }
         self.outgoing_rel.set(usize::from(pubcomp.pkid), false);
-        let notice = self.outgoing_rel_notice[usize::from(pubcomp.pkid)].take();
+        let notice = self.outgoing_rel_notice.remove(&pubcomp.pkid);
         self.mark_outgoing_packet_id_complete(pubcomp.pkid);
         self.release_outbound_pkid(pubcomp.pkid);
         self.inflight -= 1;
@@ -1947,10 +2086,8 @@ impl MqttState {
             let replay_publish = self.publish_for_replay_tracking(&publish);
             self.reserve_outbound_pkid(pkid)
                 .expect("collision replay packet identifier should have been released");
-            self.outgoing_pub[usize::from(pkid)] = Some(replay_publish);
-            self.outgoing_pub_notice[usize::from(pkid)] = notice;
-            self.outgoing_pub_flush_attempted
-                .set(usize::from(pkid), false);
+            self.outgoing_pub
+                .insert(replay_publish, notice, self.max_outgoing_inflight);
             self.inflight += 1;
             self.record_outgoing_topic_alias(&publish);
 
@@ -2106,53 +2243,49 @@ impl MqttState {
         self.validate_outgoing_topic_alias(&publish)?;
 
         if publish.qos != QoS::AtMostOnce {
+            // Automatically assigned identifiers are already known to be free.
             if publish.pkid == 0 {
                 if replay {
                     return Err(StateError::InvalidState);
                 }
                 publish.pkid = self.next_pkid().ok_or(StateError::InvalidState)?;
+            } else {
+                let pkid = publish.pkid;
+                self.validate_outgoing_pkid_bound(pkid)?;
+                if self.outgoing_pub.contains(pkid) {
+                    info!("Collision on packet id = {pkid:?}");
+                    if let Some(action) = auto_topic_alias_action {
+                        action.restore_for_replay(&mut publish);
+                    }
+                    self.collision = Some(publish);
+                    self.collision_notice = notice.take();
+                    let event = Event::Outgoing(Outgoing::AwaitAck(pkid));
+                    self.events.push_back(event);
+                    return Ok((None, None));
+                }
+
+                if self.outgoing_rel.contains(usize::from(pkid))
+                    || self.outgoing_rel_replay.ids.contains(usize::from(pkid))
+                    || self.pending_subscribe.contains_key(&pkid)
+                    || self.pending_unsubscribe.contains_key(&pkid)
+                {
+                    return Err(StateError::InvalidState);
+                }
             }
 
             let pkid = publish.pkid;
-            self.validate_outgoing_pkid_bound(pkid)?;
-            if self
-                .outgoing_pub
-                .get(usize::from(publish.pkid))
-                .ok_or(StateError::Unsolicited(publish.pkid))?
-                .is_some()
-            {
-                info!("Collision on packet id = {:?}", publish.pkid);
-                if let Some(action) = auto_topic_alias_action {
-                    action.restore_for_replay(&mut publish);
-                }
-                self.collision = Some(publish);
-                self.collision_notice = notice.take();
-                let event = Event::Outgoing(Outgoing::AwaitAck(pkid));
-                self.events.push_back(event);
-                return Ok((None, None));
-            }
-
-            if self.outgoing_rel.contains(usize::from(pkid))
-                || self.outgoing_rel_replay.contains(usize::from(pkid))
-                || self.pending_subscribe.contains_key(&pkid)
-                || self.pending_unsubscribe.contains_key(&pkid)
-            {
-                return Err(StateError::InvalidState);
-            }
-
-            // if there is an existing publish at this pkid, this implies that broker hasn't acked this
-            // packet yet. This error is possible only when broker isn't acking sequentially
             if replay {
                 self.accept_replayed_outbound_pkid(pkid)?;
             } else {
                 self.reserve_outbound_pkid(pkid)?;
             }
             let replay_publish = self.publish_for_replay_tracking(&publish);
-            self.outgoing_pub[usize::from(pkid)] = Some(replay_publish);
-            self.outgoing_pub_notice[usize::from(pkid)] = notice.take();
-            self.outgoing_pub_flush_attempted
-                .set(usize::from(pkid), false);
-            self.outgoing_pub_ack.set(usize::from(pkid), false);
+            self.outgoing_pub
+                .insert(replay_publish, notice.take(), self.max_outgoing_inflight);
+            let index = usize::from(pkid);
+            if self.outgoing_pub_ack.contains(index) {
+                self.outgoing_pub_ack.set(index, false);
+            }
             self.inflight += 1;
         }
 
@@ -2191,8 +2324,9 @@ impl MqttState {
         &mut self,
         pubrel: PubRel,
         notice: Option<PublishNoticeTx>,
+        replay: bool,
     ) -> Result<(Option<Packet>, Option<PublishNoticeTx>), StateError> {
-        let pubrel = self.save_pubrel_with_notice(pubrel, notice)?;
+        let pubrel = self.save_pubrel_with_notice(pubrel, notice, replay)?;
 
         debug!("Pubrel. Pkid = {}", pubrel.pkid);
 
@@ -2484,32 +2618,34 @@ impl MqttState {
         &mut self,
         pubrel: PubRel,
         notice: Option<PublishNoticeTx>,
+        replay: bool,
     ) -> Result<PubRel, StateError> {
-        self.validate_outgoing_pkid_bound(pubrel.pkid)?;
         let pkid_index = usize::from(pubrel.pkid);
-        let replaying_pubrel = self.outgoing_rel_replay.contains(pkid_index);
-        if !self.outgoing_rel.contains(pkid_index) && !replaying_pubrel {
+        if let Err(error) = self.validate_outgoing_pkid_bound(pubrel.pkid) {
+            if replay {
+                self.outgoing_rel_replay.remove(pkid_index);
+            }
+            return Err(error);
+        }
+        if !self.outgoing_rel_replay.remove(pkid_index) && !self.outgoing_rel.contains(pkid_index) {
             error!("Unsolicited pubrel request: {:?}", pubrel.pkid);
             return Err(StateError::Unsolicited(pubrel.pkid));
         }
-
-        if replaying_pubrel {
-            self.outgoing_rel_replay.set(pkid_index, false);
+        self.outgoing_rel.grow_and_insert(pkid_index);
+        if let Some(notice) = notice {
+            self.outgoing_rel_notice.insert(pubrel.pkid, notice);
         }
-        self.outgoing_rel.insert(pkid_index);
-        self.outgoing_rel_notice[pkid_index] = notice;
         self.inflight += 1;
         Ok(pubrel)
     }
 
     fn mark_outgoing_packet_id_complete(&mut self, pkid: u16) {
-        self.outgoing_pub_ack.set(usize::from(pkid), true);
+        self.outgoing_pub_ack.grow_and_insert(usize::from(pkid));
         self.advance_last_puback_frontier();
     }
 
     fn mark_control_packet_id_complete(&mut self, pkid: u16) {
         if self.control_packet_id_needs_frontier_completion(pkid) {
-            self.ensure_outgoing_tracking_capacity(usize::from(pkid) + 1);
             self.mark_outgoing_packet_id_complete(pkid);
         }
     }
@@ -2575,14 +2711,18 @@ impl MqttState {
             .expect("reserved packet identifier count should not underflow");
     }
 
+    pub(crate) fn discard_queued_pubrel_replay(&mut self, pkid: u16) {
+        // Keep the packet ID reserved for the broker session.
+        self.outgoing_rel_replay.remove(usize::from(pkid));
+    }
+
     pub(crate) fn discard_replayed_request(&mut self, request: &Request) {
         match request {
             Request::Publish(publish) if publish.qos != QoS::AtMostOnce => {
                 self.release_outbound_pkid(publish.pkid);
             }
             Request::PubRel(pubrel) => {
-                self.outgoing_rel_replay
-                    .set(usize::from(pubrel.pkid), false);
+                self.discard_queued_pubrel_replay(pubrel.pkid);
                 self.release_outbound_pkid(pubrel.pkid);
             }
             Request::Subscribe(subscribe) => {
@@ -2599,15 +2739,13 @@ impl MqttState {
     pub(crate) fn rebuild_outbound_pkid_index(&mut self) {
         self.outbound_pkid_in_use.clear();
 
-        for (pkid, publish) in self.outgoing_pub.iter().enumerate() {
-            if pkid != 0 && publish.is_some() {
-                self.outbound_pkid_in_use.insert(pkid);
-            }
+        for (pkid, _) in self.outgoing_pub.slots.in_replay_order(0) {
+            self.outbound_pkid_in_use.insert(usize::from(pkid));
         }
 
         self.outbound_pkid_in_use.union_with(&self.outgoing_rel);
         self.outbound_pkid_in_use
-            .union_with(&self.outgoing_rel_replay);
+            .union_with(&self.outgoing_rel_replay.ids);
 
         for &pkid in self.pending_subscribe.keys() {
             self.outbound_pkid_in_use.insert(usize::from(pkid));
@@ -2935,20 +3073,12 @@ impl MqttState {
 
     fn persisted_replay_requests(&self) -> Vec<PersistedRequest> {
         let mut replay = Vec::with_capacity(self.clean_pending_capacity());
-        let (first_half, second_half) = self
-            .outgoing_pub
-            .split_at(usize::from(self.last_puback) + 1);
-
-        for publish in second_half.iter().chain(first_half.iter()).flatten() {
-            let mut publish = publish.clone();
-            if publish.qos != QoS::AtMostOnce
-                && self
+        for (pkid, slot) in self.outgoing_pub.slots.in_replay_order(self.last_puback) {
+            let pending = &self.outgoing_pub.records[slot];
+            if let Some(mut persisted) = persisted_publish(&pending.publish) {
+                persisted.dup |= self
                     .outgoing_pub_flush_attempted
-                    .contains(usize::from(publish.pkid))
-            {
-                publish.dup = true;
-            }
-            if let Some(persisted) = persisted_publish(&publish) {
+                    .contains(usize::from(pkid));
                 replay.push(PersistedRequest::Publish(persisted));
             }
         }
@@ -3007,12 +3137,8 @@ impl MqttState {
 
         for request in &session.replay {
             let pkid = match request {
-                PersistedRequest::Publish(publish) => {
-                    self.ensure_outgoing_tracking_capacity(usize::from(publish.pkid) + 1);
-                    publish.pkid
-                }
+                PersistedRequest::Publish(publish) => publish.pkid,
                 PersistedRequest::PubRel(pubrel) => {
-                    self.ensure_outgoing_tracking_capacity(usize::from(pubrel.pkid) + 1);
                     self.outgoing_rel_replay.insert(usize::from(pubrel.pkid));
                     pubrel.pkid
                 }
@@ -3351,14 +3477,14 @@ impl Clone for MqttState {
             last_outgoing: self.last_outgoing,
             last_pkid: self.last_pkid,
             last_puback: self.last_puback,
+            outgoing_pkid_window: self.outgoing_pkid_window,
             inflight: self.inflight,
-            outgoing_pub: self.outgoing_pub.clone(),
-            outgoing_pub_notice: Self::new_notice_slots_with_len(self.outgoing_pub.len()),
+            outgoing_pub: self.outgoing_pub.clone_without_notices(),
             outgoing_pub_flush_attempted: self.outgoing_pub_flush_attempted.clone(),
             outgoing_pub_ack: self.outgoing_pub_ack.clone(),
             outgoing_rel: self.outgoing_rel.clone(),
             outgoing_rel_replay: self.outgoing_rel_replay.clone(),
-            outgoing_rel_notice: Self::new_notice_slots_with_len(self.outgoing_rel_notice.len()),
+            outgoing_rel_notice: HashMap::new(),
             incoming_puback: self.incoming_puback.clone(),
             incoming_pub: self.incoming_pub.clone(),
             incoming_pubrec: self.incoming_pubrec.clone(),
@@ -3971,13 +4097,13 @@ mod test {
             incoming_qos2: vec![],
         };
         let mut restored = MqttState::builder(10).build();
-        restored.outgoing_rel_replay = fixedbitset::FixedBitSet::with_capacity(2);
+        restored.outgoing_rel_replay.ids.grow(2);
 
         let replay = restored
             .restore_persisted_session(&options, &session)
             .expect("persisted session should restore");
 
-        assert!(restored.outgoing_rel_replay.contains(10));
+        assert!(restored.outgoing_rel_replay.ids.contains(10));
         assert!(matches!(
             &replay[0],
             Request::PubRel(pubrel) if pubrel.pkid == 10
@@ -4161,10 +4287,10 @@ mod test {
     #[test]
     fn clean_pending_capacity_counts_publish_rel_and_tracked_requests() {
         let mut mqtt = MqttState::builder(10).build();
-        mqtt.outgoing_pub[1] = Some(build_outgoing_publish(QoS::AtLeastOnce));
-        mqtt.outgoing_pub[2] = Some(build_outgoing_publish(QoS::ExactlyOnce));
-        mqtt.outgoing_rel.insert(3);
-        mqtt.outgoing_rel.insert(4);
+        mqtt.seed_outgoing_publish(1, build_outgoing_publish(QoS::AtLeastOnce));
+        mqtt.seed_outgoing_publish(2, build_outgoing_publish(QoS::ExactlyOnce));
+        mqtt.outgoing_rel.grow_and_insert(3);
+        mqtt.outgoing_rel.grow_and_insert(4);
 
         let filter = SubscribeFilter::new("a/b", QoS::AtMostOnce);
         let (sub_notice, _) = SubscribeNoticeTx::new();
@@ -4211,15 +4337,16 @@ mod test {
     #[test]
     fn outbound_diagnostics_reports_active_protocol_state() {
         let mut mqtt = MqttState::builder(2).build();
-        mqtt.outgoing_pub[1] = Some(build_outgoing_publish(QoS::AtLeastOnce));
         let (publish_notice, _) = PublishNoticeTx::new();
-        mqtt.outgoing_pub_notice[1] = Some(publish_notice);
-        mqtt.outgoing_pub_flush_attempted.insert(1);
-        mqtt.outgoing_pub_ack.insert(1);
-        mqtt.outgoing_rel.insert(2);
+        let mut publish = build_outgoing_publish(QoS::AtLeastOnce);
+        publish.pkid = 1;
+        mqtt.outgoing_pub.insert(publish, Some(publish_notice), 2);
+        mqtt.outgoing_pub_flush_attempted.grow_and_insert(1);
+        mqtt.outgoing_pub_ack.grow_and_insert(1);
+        mqtt.outgoing_rel.grow_and_insert(2);
         mqtt.outgoing_rel_replay.insert(2);
         let (pubrel_notice, _) = PublishNoticeTx::new();
-        mqtt.outgoing_rel_notice[2] = Some(pubrel_notice);
+        mqtt.outgoing_rel_notice.insert(2, pubrel_notice);
         mqtt.inflight = 2;
         mqtt.collision = Some(build_outgoing_publish(QoS::AtLeastOnce));
         let (collision_notice, _) = PublishNoticeTx::new();
@@ -4980,7 +5107,7 @@ mod test {
         assert!(matches!(err, StateError::RetainNotSupported));
         assert_eq!(mqtt.last_pkid, 0);
         assert_eq!(mqtt.inflight, 0);
-        assert!(mqtt.outgoing_pub.iter().all(Option::is_none));
+        assert!(mqtt.outgoing_pub.records.is_empty());
         assert!(mqtt.events.is_empty());
     }
 
@@ -5054,39 +5181,61 @@ mod test {
     }
 
     #[test]
-    fn connack_receive_max_can_grow_tracking_capacity_after_previous_shrink() {
+    fn qos0_connection_keeps_outgoing_tables_unallocated() {
+        for receive_max in [None, Some(20), Some(u16::MAX)] {
+            let mut mqtt = MqttState::builder(u16::MAX).build();
+            assert_eq!(mqtt.outgoing_pub.records.capacity(), 0);
+            assert_eq!(mqtt.outgoing_pub.slots.directory.capacity(), 0);
+            assert_eq!(mqtt.outgoing_pub.slots.pages.capacity(), 0);
+            mqtt.handle_incoming_packet(Incoming::ConnAck(build_connack(receive_max, None)))
+                .unwrap();
+            mqtt.reconcile_outgoing_packet_id_window(true);
+            mqtt.outgoing_publish(build_outgoing_publish(QoS::AtMostOnce))
+                .unwrap();
+
+            assert_eq!(mqtt.max_outgoing_inflight, receive_max.unwrap_or(u16::MAX));
+            assert_eq!(mqtt.outgoing_pub.records.capacity(), 0);
+            assert_eq!(mqtt.outgoing_pub.slots.directory.capacity(), 0);
+            assert_eq!(mqtt.outgoing_pub.slots.pages.capacity(), 0);
+            assert_eq!(mqtt.outgoing_rel_notice.capacity(), 0);
+            assert_eq!(mqtt.outgoing_pub_flush_attempted.len(), 0);
+            assert_eq!(mqtt.outgoing_pub_ack.len(), 0);
+            assert_eq!(mqtt.outgoing_rel.len(), 0);
+            assert_eq!(mqtt.outgoing_rel_replay.ids.len(), 0);
+        }
+    }
+
+    #[test]
+    fn connack_can_reopen_the_packet_id_window_without_allocating() {
         let mut mqtt = MqttState::builder(10).build();
         mqtt.handle_incoming_packet(Incoming::ConnAck(build_connack_with_receive_max(4)))
             .unwrap();
-        mqtt.reconcile_outgoing_tracking_capacity(true);
-        assert_eq!(mqtt.outgoing_pub.len(), 5);
+        mqtt.reconcile_outgoing_packet_id_window(true);
+        assert_eq!(mqtt.outgoing_pkid_window, 4);
 
         mqtt.reset_connection_scoped_state();
         mqtt.handle_incoming_packet(Incoming::ConnAck(build_connack_with_receive_max(9)))
             .unwrap();
-        assert_eq!(mqtt.outgoing_pub.len(), 10);
-        assert_eq!(mqtt.outgoing_pub_notice.len(), 10);
-        assert_eq!(mqtt.outgoing_rel_notice.len(), 10);
-        assert_eq!(mqtt.outgoing_pub_ack.len(), 10);
-        assert_eq!(mqtt.outgoing_rel.len(), 10);
+        assert_eq!(mqtt.outgoing_pkid_window, 9);
+        assert_eq!(mqtt.outgoing_pub.records.capacity(), 0);
+        let mut publish = build_outgoing_publish(QoS::AtLeastOnce);
+        publish.pkid = 9;
+        mqtt.outgoing_publish(publish).unwrap();
+        assert!(mqtt.outgoing_pub.contains(9));
     }
 
     #[test]
-    fn connack_receive_max_shrinks_when_tracking_is_empty_and_pending_is_empty() {
+    fn connack_resets_cursors_for_a_smaller_packet_id_window_when_drained() {
         let mut mqtt = MqttState::builder(10).build();
         mqtt.last_pkid = 9;
         mqtt.last_puback = 8;
 
         mqtt.handle_incoming_packet(Incoming::ConnAck(build_connack_with_receive_max(3)))
             .unwrap();
-        assert_eq!(mqtt.outgoing_pub.len(), 11);
+        assert_eq!(mqtt.outgoing_pkid_window, 10);
 
-        mqtt.reconcile_outgoing_tracking_capacity(true);
-        assert_eq!(mqtt.outgoing_pub.len(), 4);
-        assert_eq!(mqtt.outgoing_pub_notice.len(), 4);
-        assert_eq!(mqtt.outgoing_rel_notice.len(), 4);
-        assert_eq!(mqtt.outgoing_pub_ack.len(), 4);
-        assert_eq!(mqtt.outgoing_rel.len(), 4);
+        mqtt.reconcile_outgoing_packet_id_window(true);
+        assert_eq!(mqtt.outgoing_pkid_window, 3);
         assert_eq!(mqtt.last_pkid, 0);
         assert_eq!(mqtt.last_puback, 0);
     }
@@ -5119,19 +5268,20 @@ mod test {
     }
 
     #[test]
-    fn connack_receive_max_does_not_shrink_when_tracking_is_non_empty() {
+    fn connack_preserves_pending_acknowledgement_above_smaller_packet_id_window() {
         let mut mqtt = MqttState::builder(10).build();
         let mut publish = build_outgoing_publish(QoS::AtLeastOnce);
         publish.pkid = 8;
-        mqtt.outgoing_pub[8] = Some(publish);
-        mqtt.inflight = 1;
+        mqtt.outgoing_publish(publish).unwrap();
 
         mqtt.handle_incoming_packet(Incoming::ConnAck(build_connack_with_receive_max(3)))
             .unwrap();
-        mqtt.reconcile_outgoing_tracking_capacity(true);
+        mqtt.reconcile_outgoing_packet_id_window(true);
 
-        assert_eq!(mqtt.outgoing_pub.len(), 11);
-        assert_eq!(mqtt.outgoing_rel_notice.len(), 11);
+        assert_eq!(mqtt.outgoing_pkid_window, 10);
+        assert_eq!(mqtt.inflight(), 1);
+        mqtt.handle_incoming_puback(&PubAck::new(8, None)).unwrap();
+        assert!(mqtt.outgoing_pub.records.is_empty());
     }
 
     #[test]
@@ -5256,16 +5406,31 @@ mod test {
     }
 
     #[test]
-    fn clone_preserves_current_tracking_queue_lengths() {
+    fn clone_keeps_publish_and_rel_tracking_without_notices() {
         let mut mqtt = MqttState::builder(10).build();
-        mqtt.handle_incoming_packet(Incoming::ConnAck(build_connack_with_receive_max(3)))
-            .unwrap();
-        mqtt.reconcile_outgoing_tracking_capacity(true);
+        let _qos1_notice =
+            queue_publish_with_notice(&mut mqtt, build_outgoing_publish(QoS::AtLeastOnce));
+        let _qos2_notice =
+            queue_publish_with_notice(&mut mqtt, build_outgoing_publish(QoS::ExactlyOnce));
+        mqtt.mark_outgoing_publishes_flush_attempted();
+        mqtt.handle_incoming_pubrec(&PubRec::new(2, None)).unwrap();
 
-        let cloned = mqtt.clone();
-        assert_eq!(cloned.outgoing_pub.len(), 4);
-        assert_eq!(cloned.outgoing_pub_notice.len(), 4);
-        assert_eq!(cloned.outgoing_rel_notice.len(), 4);
+        let mut cloned = mqtt.clone();
+        assert_eq!(cloned.outbound_diagnostics().outgoing_publish, 1);
+        assert_eq!(cloned.outbound_diagnostics().outgoing_publish_notices, 0);
+        assert_eq!(
+            cloned.outbound_diagnostics().outgoing_pub_flush_attempted,
+            1
+        );
+        assert_eq!(cloned.outbound_diagnostics().outgoing_pubrel, 1);
+        assert_eq!(cloned.outbound_diagnostics().outgoing_pubrel_notices, 0);
+        cloned
+            .handle_incoming_puback(&PubAck::new(1, None))
+            .unwrap();
+        cloned
+            .handle_incoming_pubcomp(&PubComp::new(2, None))
+            .unwrap();
+        assert!(cloned.outbound_requests_drained());
     }
 
     #[test]
@@ -5290,7 +5455,7 @@ mod test {
         let mut mqtt = MqttState::builder(4).build();
         let mut active_publish = build_outgoing_publish(QoS::AtLeastOnce);
         active_publish.pkid = 1;
-        mqtt.outgoing_pub[1] = Some(active_publish);
+        mqtt.seed_outgoing_publish(1, active_publish);
         mqtt.inflight = 1;
         mqtt.last_pkid = 5;
         mqtt.rebuild_outbound_pkid_index();
@@ -5352,7 +5517,7 @@ mod test {
             mqtt.outgoing_publish(publish),
             Err(StateError::InvalidState)
         ));
-        assert!(mqtt.outgoing_pub[3].is_none());
+        assert!(!mqtt.outgoing_pub.contains(3));
 
         let mut publish = build_outgoing_publish(QoS::AtLeastOnce);
         publish.pkid = 4;
@@ -5369,17 +5534,17 @@ mod test {
             mqtt.outgoing_publish(publish),
             Err(StateError::InvalidState)
         ));
-        assert!(mqtt.outgoing_pub[4].is_none());
+        assert!(!mqtt.outgoing_pub.contains(4));
 
         let mut publish = build_outgoing_publish(QoS::AtLeastOnce);
         publish.pkid = 5;
-        mqtt.outgoing_rel.insert(5);
+        mqtt.outgoing_rel.grow_and_insert(5);
 
         assert!(matches!(
             mqtt.outgoing_publish(publish),
             Err(StateError::InvalidState)
         ));
-        assert!(mqtt.outgoing_pub[5].is_none());
+        assert!(!mqtt.outgoing_pub.contains(5));
     }
 
     #[test]
@@ -5483,61 +5648,172 @@ mod test {
     }
 
     #[test]
-    fn clean_is_calculating_pending_correctly() {
-        fn build_publish_with_pkid(pkid: u16) -> Publish {
-            let mut publish = Publish::new("test".to_owned(), QoS::AtLeastOnce, vec![], None);
-            publish.pkid = pkid;
-            publish
-        }
-
-        fn build_outgoing_pub() -> Vec<Option<Publish>> {
-            vec![
-                None,
-                Some(build_publish_with_pkid(1)),
-                Some(build_publish_with_pkid(2)),
-                Some(build_publish_with_pkid(3)),
-                None,
-                None,
-                Some(build_publish_with_pkid(6)),
-            ]
-        }
-
-        let mut mqtt = build_mqttstate();
-        mqtt.outgoing_pub = build_outgoing_pub();
-        mqtt.last_puback = 3;
-        let requests = mqtt.clean();
-        let expected = vec![6, 1, 2, 3];
-        for (req, pkid) in requests.iter().zip(expected) {
-            if let Request::Publish(publish) = req {
-                assert_eq!(publish.pkid, pkid);
-            } else {
-                unreachable!();
+    fn clean_and_checkpoint_keep_release_frontier_order() {
+        for (last_puback, expected) in [
+            (3, [63, 64, u16::MAX, 2]),
+            (0, [2, 63, 64, u16::MAX]),
+            (63, [64, u16::MAX, 2, 63]),
+            (64, [u16::MAX, 2, 63, 64]),
+            (u16::MAX, [2, 63, 64, u16::MAX]),
+        ] {
+            let mut mqtt = MqttState::builder(u16::MAX).build();
+            for pkid in [64, 2, u16::MAX, 63] {
+                mqtt.seed_outgoing_publish(pkid, build_outgoing_publish(QoS::AtLeastOnce));
             }
+            mqtt.last_puback = last_puback;
+            mqtt.mark_outgoing_publishes_flush_attempted();
+
+            let checkpointed: Vec<_> = mqtt
+                .persisted_replay_requests()
+                .into_iter()
+                .map(|request| {
+                    let PersistedRequest::Publish(publish) = request else {
+                        panic!("expected pending PUBLISH");
+                    };
+                    assert!(publish.dup);
+                    publish.pkid
+                })
+                .collect();
+            let replayed: Vec<_> = mqtt
+                .clean()
+                .into_iter()
+                .map(|request| {
+                    let Request::Publish(publish) = request else {
+                        panic!("expected pending PUBLISH");
+                    };
+                    assert!(publish.dup);
+                    publish.pkid
+                })
+                .collect();
+            assert_eq!(checkpointed, expected);
+            assert_eq!(replayed, expected);
+        }
+    }
+
+    #[test]
+    fn publish_tracking_grows_with_the_effective_window() {
+        for (client_limit, receive_max) in [(1, 20), (3, 20), (1025, 513), (2048, 1025)] {
+            let mut mqtt = MqttState::builder(client_limit).build();
+            mqtt.handle_incoming_packet(Incoming::ConnAck(build_connack_with_receive_max(
+                receive_max,
+            )))
+            .unwrap();
+            mqtt.reconcile_outgoing_packet_id_window(true);
+
+            let window = usize::from(client_limit.min(receive_max));
+            let publish = build_outgoing_publish(QoS::AtLeastOnce);
+            for _ in 0..window {
+                mqtt.outgoing_publish(publish.clone()).unwrap();
+                assert!(mqtt.outgoing_pub.records.capacity() <= window);
+            }
+            assert_eq!(mqtt.outgoing_pub.records.len(), window);
+            let pages = window / super::PublishSlots::PAGE_SIZE + 1;
+            let slots = &mqtt.outgoing_pub.slots;
+            assert_eq!(slots.directory.len(), pages);
+            assert_eq!(slots.directory.capacity(), pages.next_power_of_two());
+            assert_eq!(slots.active.len(), pages);
+        }
+    }
+
+    #[test]
+    fn publish_tracking_reuses_capacity_between_drained_bursts() {
+        let window = 256;
+        let mut mqtt = MqttState::builder(u16::MAX).build();
+        let publish = build_outgoing_publish(QoS::AtLeastOnce);
+
+        let mut warmed_capacity = None;
+        for first in [1, 257, u16::MAX - (window - 1), 1] {
+            mqtt.last_puback = first - 1;
+            let ids = first..=first + (window - 1);
+            for pkid in ids.clone() {
+                let mut publish = publish.clone();
+                publish.pkid = pkid;
+                mqtt.outgoing_publish(publish).unwrap();
+            }
+            let capacity = mqtt.outgoing_pub.records.capacity();
+            assert!(capacity > MqttState::TRACKING_SHRINK_THRESHOLD);
+            for pkid in ids {
+                mqtt.handle_incoming_puback(&PubAck::new(pkid, None))
+                    .unwrap();
+            }
+            assert!(mqtt.outbound_requests_drained());
+
+            let slots = &mqtt.outgoing_pub.slots;
+            assert_eq!(slots.free_pages.len(), slots.pages.len());
+            let after_drain = (
+                mqtt.outgoing_pub.records.capacity(),
+                slots.pages.capacity(),
+                slots.free_pages.capacity(),
+            );
+            assert_eq!(after_drain.0, capacity);
+            assert_eq!(*warmed_capacity.get_or_insert(after_drain), after_drain);
+            mqtt.events.clear();
         }
 
-        mqtt.outgoing_pub = build_outgoing_pub();
-        mqtt.last_puback = 0;
-        let requests = mqtt.clean();
-        let expected = vec![1, 2, 3, 6];
-        for (req, pkid) in requests.iter().zip(expected) {
-            if let Request::Publish(publish) = req {
-                assert_eq!(publish.pkid, pkid);
-            } else {
-                unreachable!();
+        assert!(mqtt.clean_with_notices_for_reconnect().is_empty());
+        assert!(mqtt.outgoing_pub.records.capacity() <= MqttState::IDLE_TRACKING_CAPACITY);
+        assert_eq!(mqtt.outgoing_pub.slots.directory.capacity(), 0);
+        assert_eq!(mqtt.outgoing_pub.slots.pages.capacity(), 0);
+    }
+
+    #[test]
+    fn pubrel_notice_storage_is_reused_between_drained_bursts() {
+        let window = 256;
+        let mut mqtt = MqttState::builder(window).build();
+        let publish = build_outgoing_publish(QoS::ExactlyOnce);
+
+        for _ in 0..2 {
+            for _ in 0..window {
+                let (notice, _) = PublishNoticeTx::new();
+                mqtt.outgoing_publish_with_notice(publish.clone(), Some(notice))
+                    .unwrap();
             }
+            for pkid in 1..=window {
+                mqtt.handle_incoming_packet(Incoming::PubRec(PubRec::new(pkid, None)))
+                    .unwrap();
+            }
+            assert_eq!(mqtt.outgoing_rel_notice.len(), usize::from(window));
+
+            for pkid in 1..=window {
+                mqtt.handle_incoming_packet(Incoming::PubComp(PubComp::new(pkid, None)))
+                    .unwrap();
+            }
+            assert!(mqtt.outbound_requests_drained());
+            assert!(mqtt.outgoing_rel_notice.capacity() > MqttState::TRACKING_SHRINK_THRESHOLD);
+            mqtt.events.clear();
         }
 
-        mqtt.outgoing_pub = build_outgoing_pub();
-        mqtt.last_puback = 6;
-        let requests = mqtt.clean();
-        let expected = vec![1, 2, 3, 6];
-        for (req, pkid) in requests.iter().zip(expected) {
-            if let Request::Publish(publish) = req {
-                assert_eq!(publish.pkid, pkid);
-            } else {
-                unreachable!();
-            }
+        assert!(mqtt.clean_with_notices_for_reconnect().is_empty());
+        assert!(mqtt.outgoing_rel_notice.capacity() <= MqttState::TRACKING_SHRINK_THRESHOLD);
+    }
+
+    #[test]
+    fn dense_publish_window_keeps_records_packed_after_out_of_order_acks() {
+        let window = 8_193;
+        let mut mqtt = MqttState::builder(window).build();
+        let publish = build_outgoing_publish(QoS::AtLeastOnce);
+        for _ in 0..window {
+            mqtt.outgoing_publish(publish.clone()).unwrap();
+            mqtt.events.clear();
         }
+        assert_eq!(mqtt.outgoing_pub.records.capacity(), usize::from(window));
+        let removed = [window / 2, 1, window];
+        for pkid in removed {
+            mqtt.handle_incoming_puback(&PubAck::new(pkid, None))
+                .unwrap();
+            assert!(!mqtt.outgoing_pub.contains(pkid));
+        }
+
+        let replay = mqtt.clean();
+        let expected: Vec<_> = (2..window).filter(|&pkid| pkid != window / 2).collect();
+        assert_eq!(replay.len(), expected.len());
+        for (request, pkid) in replay.into_iter().zip(expected) {
+            assert!(matches!(request, Request::Publish(publish) if publish.pkid == pkid));
+        }
+        assert!(mqtt.outbound_requests_drained());
+        assert!(mqtt.outgoing_pub.records.capacity() <= MqttState::IDLE_TRACKING_CAPACITY);
+        assert_eq!(mqtt.outgoing_pub.slots.directory.capacity(), 0);
+        assert_eq!(mqtt.outgoing_pub.slots.pages.capacity(), 0);
     }
 
     #[test]
@@ -5564,7 +5840,7 @@ mod test {
         let mut original = build_outgoing_publish(QoS::AtLeastOnce);
         original.pkid = 1;
         original.payload = Bytes::from_static(b"original");
-        mqtt.outgoing_pub[1] = Some(original);
+        mqtt.seed_outgoing_publish(1, original);
 
         let mut collision = build_outgoing_publish(QoS::AtLeastOnce);
         collision.pkid = 1;
@@ -7477,8 +7753,8 @@ mod test {
         mqtt.handle_incoming_puback(&PubAck::new(2, None)).unwrap();
         assert_eq!(mqtt.inflight, 0);
 
-        assert!(mqtt.outgoing_pub[1].is_none());
-        assert!(mqtt.outgoing_pub[2].is_none());
+        assert!(!mqtt.outgoing_pub.contains(1));
+        assert!(!mqtt.outgoing_pub.contains(2));
     }
 
     #[test]
@@ -7750,11 +8026,87 @@ mod test {
         assert_eq!(mqtt.inflight, 2);
 
         // check if the remaining element's pkid is 1
-        let backup = mqtt.outgoing_pub[1].clone();
-        assert_eq!(backup.unwrap().pkid, 1);
+        assert_eq!(mqtt.outgoing_pub.get(1).unwrap().publish.pkid, 1);
 
         // check if the qos2 element's release pkid is 2
         assert!(mqtt.outgoing_rel.contains(2));
+    }
+
+    #[test]
+    fn pending_pubrel_count_tracks_unique_ids_and_releases_storage_on_final_removal() {
+        let mut replay = super::PendingPubRelReplay::default();
+        let high_id = usize::from(u16::MAX);
+
+        replay.insert(high_id);
+        replay.insert(1);
+        replay.insert(high_id);
+        assert_eq!(replay.len, 2);
+
+        assert!(replay.remove(1));
+        assert!(!replay.remove(1));
+        assert_eq!(replay.len, 1);
+        assert!(replay.ids.contains(high_id));
+
+        assert!(replay.remove(high_id));
+        assert_eq!(replay.len, 0);
+        assert_eq!(replay.ids.len(), 0);
+    }
+
+    #[test]
+    fn reconnect_releases_active_pubrel_bitmap() {
+        let pkid = u16::MAX;
+        for completed in [false, true] {
+            let mut mqtt = MqttState::builder(pkid).build();
+            mqtt.last_puback = pkid - 1;
+            let mut publish = build_outgoing_publish(QoS::ExactlyOnce);
+            publish.pkid = pkid;
+            mqtt.outgoing_publish(publish).unwrap();
+            mqtt.handle_incoming_pubrec(&PubRec::new(pkid, None))
+                .unwrap();
+            if completed {
+                mqtt.handle_incoming_pubcomp(&PubComp::new(pkid, None))
+                    .unwrap();
+            }
+            assert_eq!(mqtt.outgoing_rel.len(), usize::from(pkid) + 1);
+
+            let mut pending = mqtt.clean_with_notices_for_reconnect();
+
+            assert_eq!(mqtt.outgoing_rel.len(), 0);
+            if !completed {
+                let replay = pending.pop().expect("unfinished PUBREL must be replayed");
+                assert!(replay.replay);
+                let (packet, _) = mqtt
+                    .handle_replayed_outgoing_packet_with_notice(replay.request, replay.notice)
+                    .unwrap();
+                assert!(matches!(packet, Some(Packet::PubRel(pubrel)) if pubrel.pkid == pkid));
+                assert_eq!(mqtt.outgoing_rel_replay.ids.len(), 0);
+                mqtt.handle_incoming_pubcomp(&PubComp::new(pkid, None))
+                    .unwrap();
+            }
+            assert!(pending.is_empty());
+            assert!(mqtt.outbound_requests_drained());
+        }
+    }
+
+    #[test]
+    fn rejecting_queued_pubrel_reclaims_replay_tracking() {
+        let pkid = u16::MAX;
+        let mut mqtt = MqttState::builder(pkid).build();
+        let mut publish = build_outgoing_publish(QoS::ExactlyOnce);
+        publish.pkid = pkid;
+        mqtt.outgoing_publish(publish).unwrap();
+        mqtt.handle_incoming_pubrec(&PubRec::new(pkid, None))
+            .unwrap();
+        let mut pending = mqtt.clean_with_notices_for_reconnect();
+        let replay = pending.pop().expect("unfinished PUBREL must be replayed");
+        mqtt.max_outgoing_inflight = 1;
+
+        assert!(matches!(
+            mqtt.handle_replayed_outgoing_packet_with_notice(replay.request, replay.notice),
+            Err(StateError::Unsolicited(id)) if id == pkid
+        ));
+        assert_eq!(mqtt.outgoing_rel_replay.ids.len(), 0);
+        assert!(mqtt.packet_identifier_in_use(pkid));
     }
 
     #[test]
@@ -7793,8 +8145,8 @@ mod test {
             .handle_outgoing_packet(Request::Publish(publish))
             .unwrap_err();
         assert!(matches!(got, StateError::InvalidState));
-        assert!(mqtt.outgoing_pub[1].is_none());
-        assert!(mqtt.outgoing_rel_replay.contains(1));
+        assert!(!mqtt.outgoing_pub.contains(1));
+        assert!(mqtt.outgoing_rel_replay.ids.contains(1));
 
         let packet = mqtt
             .handle_outgoing_packet(pending.remove(0))
@@ -7804,7 +8156,7 @@ mod test {
             Packet::PubRel(pubrel) => assert_eq!(pubrel.pkid, 1),
             packet => panic!("Invalid network request: {packet:?}"),
         }
-        assert!(!mqtt.outgoing_rel_replay.contains(1));
+        assert!(!mqtt.outgoing_rel_replay.ids.contains(1));
         assert!(mqtt.outgoing_rel.contains(1));
     }
 
@@ -7827,7 +8179,7 @@ mod test {
             Ok(PublishResult::Qos2PubRecRejected(pubrec))
         );
         assert_eq!(mqtt.inflight, 0);
-        assert!(mqtt.outgoing_pub[1].is_none());
+        assert!(!mqtt.outgoing_pub.contains(1));
         assert!(!mqtt.outgoing_rel.contains(1));
     }
 
@@ -7981,7 +8333,7 @@ mod test {
             packet => panic!("Invalid network request: {packet:?}"),
         }
 
-        assert!(mqtt.outgoing_pub[1].is_some());
+        assert!(mqtt.outgoing_pub.contains(1));
         assert_eq!(mqtt.inflight, 1);
 
         let packet = mqtt
@@ -8028,7 +8380,7 @@ mod test {
         assert_eq!(mqtt.inflight, 1);
         assert!(mqtt.collision.is_none());
         assert!(!mqtt.outgoing_rel.contains(1));
-        assert!(mqtt.outgoing_pub[1].is_some());
+        assert!(mqtt.outgoing_pub.contains(1));
 
         let packet = mqtt
             .handle_incoming_pubrec(&PubRec::new(1, None))

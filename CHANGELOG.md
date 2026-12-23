@@ -5,6 +5,18 @@
 ### Deprecated
 ### Removed
 ### Fixed
+
+- MQTT 5 clients allocate outgoing QoS 1 and QoS 2 publish tracking as needed.
+  Idle and QoS 0-only clients stay small even when the broker omits Receive
+  Maximum. Bound record growth by the effective send window and grow the
+  packet-ID directory as IDs are used. Reuse tracking storage between live
+  bursts and reclaim oversized buffers during reconnect cleanup.
+  Checkpoint and drain publishes in replay order
+  through the compact packet-ID index. Release the active PUBREL bitmap on
+  reconnect cleanup and the replay bitmap after the last tracked PUBREL is
+  sent or discarded. Preserve PUBRELs handed off through state cleanup when
+  draining the event loop's queues.
+
 ### Security
 
 ---

@@ -11,7 +11,7 @@ use tokio::{task, time};
 mod broker;
 
 use broker::{Broker as TestBroker, ConnectBehavior};
-use rumqttc::mqttbytes::v5::{ConnAck, ConnectReturnCode, Packet};
+use rumqttc::mqttbytes::v5::{ConnAck, ConnectReturnCode, Packet, PubRec, Publish};
 use rumqttc::*;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1016,9 +1016,18 @@ async fn broker_only_session_resume_compatibility_mode_accepts_session_present()
 }
 
 #[tokio::test]
-async fn restored_session_store_accepts_session_present_and_replays_qos1() {
+async fn restored_version_one_checkpoint_replays_qos1_with_a_high_packet_identifier() {
     let (listener, port) = reserve_listener().await;
-    let store = MemorySessionStore::new(Some(persisted_qos1_session("dummy")));
+    let pkid = u16::MAX;
+    let mut checkpoint = persisted_qos1_session("dummy");
+    let [PersistedRequest::Publish(publish)] = checkpoint.replay.as_mut_slice() else {
+        panic!("expected one checkpointed PUBLISH");
+    };
+    publish.pkid = pkid;
+    checkpoint.last_pkid = pkid - 1;
+    checkpoint.last_puback = pkid - 2;
+    let bytes = checkpoint.encode().unwrap();
+    let store = MemorySessionStore::new(Some(PersistedSession::decode(&bytes).unwrap()));
     let mut options = MqttOptions::new("dummy", ("127.0.0.1", port));
     options
         .set_clean_start(false)
@@ -1057,12 +1066,13 @@ async fn restored_session_store_accepts_session_present_and_replays_qos1() {
         .await
         .expect("timed out waiting for restored replay event")
         .unwrap();
-    assert_matches!(event, Event::Outgoing(Outgoing::Publish(1)));
+    assert_matches!(event, Event::Outgoing(Outgoing::Publish(id)) if id == pkid);
 
     let publish = broker.await.unwrap();
-    assert_eq!(publish.pkid, 1);
+    assert_eq!(publish.pkid, pkid);
     assert!(publish.dup);
     assert_eq!(publish.payload.as_ref(), &[9, 1, 2, 3]);
+    assert_eq!(store.current().unwrap().encode().unwrap(), bytes);
 }
 
 #[tokio::test]
@@ -1959,4 +1969,53 @@ async fn server_keep_alive_zero_disables_keepalive_pings() {
         packet.is_none(),
         "PINGREQ should not be sent when Server Keep Alive is 0, but received {packet:?}"
     );
+}
+
+#[test]
+fn draining_replay_preserves_pubrel_handed_off_from_state() {
+    for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce] {
+        let options = MqttOptions::new("pubrel-handoff", "localhost");
+        let (_client, mut eventloop) = AsyncClient::builder(options).build();
+        let mut queued = Publish::new("test/queued", qos, "queued publish", None);
+        queued.pkid = 1;
+        eventloop
+            .state
+            .handle_outgoing_packet(Request::Publish(queued))
+            .unwrap();
+        if qos == QoS::ExactlyOnce {
+            eventloop
+                .state
+                .handle_incoming_packet(Incoming::PubRec(PubRec::new(1, None)))
+                .unwrap();
+        }
+        eventloop.clean();
+        assert_eq!(eventloop.pending_len(), 1);
+
+        let mut publish =
+            Publish::new("test/handoff", QoS::ExactlyOnce, "handed-off publish", None);
+        publish.pkid = 2;
+        eventloop
+            .state
+            .handle_outgoing_packet(Request::Publish(publish))
+            .unwrap();
+        eventloop
+            .state
+            .handle_incoming_packet(Incoming::PubRec(PubRec::new(2, None)))
+            .unwrap();
+        let mut handed_off = eventloop.state.clean();
+        assert_matches!(handed_off.as_slice(), [Request::PubRel(pubrel)] if pubrel.pkid == 2);
+
+        assert_eq!(
+            eventloop.drain_pending_as_failed(NoticeFailureReason::SessionReset),
+            1
+        );
+        let outbound = eventloop.diagnostics().outbound;
+        assert_eq!(outbound.outgoing_pubrel_replay, 1);
+        assert_eq!(outbound.packet_identifiers_in_use, 2);
+
+        assert_matches!(
+            eventloop.state.handle_outgoing_packet(handed_off.pop().unwrap()),
+            Ok(Some(Packet::PubRel(pubrel))) if pubrel.pkid == 2
+        );
+    }
 }

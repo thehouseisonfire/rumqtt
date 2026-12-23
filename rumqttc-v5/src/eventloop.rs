@@ -786,24 +786,29 @@ impl EventLoop {
             && self.state.outbound_requests_drained()
     }
 
-    /// Drains pending retransmission queue and fails tracked notices with the given reason.
+    /// Drains pending and scheduled requests and fails tracked notices with the given reason.
     ///
     /// Returns the number of pending requests removed from the queue.
     pub fn drain_pending_as_failed(&mut self, reason: NoticeFailureReason) -> usize {
-        let mut drained = 0;
-        for envelope in self.pending.drain(..) {
-            drained += 1;
-            if let Some(notice) = envelope.notice {
-                Self::fail_tracked_notice(notice, reason);
-            }
-        }
-        for envelope in self.queued.drain() {
-            drained += 1;
-            if let Some(notice) = envelope.notice {
-                Self::fail_tracked_notice(notice, reason);
-            }
-        }
+        self.discard_pending_requests(|notice| Self::fail_tracked_notice(notice, reason))
+    }
 
+    fn discard_pending_requests(
+        &mut self,
+        mut discard_notice: impl FnMut(TrackedNoticeTx),
+    ) -> usize {
+        let mut drained = 0;
+        for envelope in self.pending.drain(..).chain(self.queued.drain()) {
+            if envelope.replay
+                && let Request::PubRel(pubrel) = &envelope.request
+            {
+                self.state.discard_queued_pubrel_replay(pubrel.pkid);
+            }
+            if let Some(notice) = envelope.notice {
+                discard_notice(notice);
+            }
+            drained += 1;
+        }
         drained
     }
 
@@ -825,10 +830,8 @@ impl EventLoop {
     }
 
     fn drop_unprocessed_requests(&mut self) {
-        // These requests never became MQTT protocol state. Dropping their notice senders
-        // resolves tracked handles with the existing Recv error.
-        self.pending.clear();
-        self.queued.clear();
+        // Dropping notice senders resolves tracked handles with the existing Recv error.
+        self.discard_pending_requests(drop);
         self.requests_rx.drain().for_each(drop);
         self.control_requests_rx.drain().for_each(drop);
     }
@@ -869,9 +872,9 @@ impl EventLoop {
         self.session_store.loaded = false;
     }
 
-    fn reconcile_outgoing_tracking_after_connack(&mut self) {
+    fn reconcile_outgoing_packet_ids_after_connack(&mut self) {
         self.state
-            .reconcile_outgoing_tracking_capacity(self.pending.is_empty());
+            .reconcile_outgoing_packet_id_window(self.pending.is_empty());
     }
 
     async fn load_persisted_session_if_needed(&mut self) -> Result<(), ConnectionError> {
@@ -1168,7 +1171,7 @@ impl EventLoop {
             crate::instrumentation::connection_attempt_failed(attempt, "mqtt_handshake", &error);
             return Err(error);
         }
-        self.reconcile_outgoing_tracking_after_connack();
+        self.reconcile_outgoing_packet_ids_after_connack();
 
         #[cfg(feature = "tracing")]
         {
@@ -4051,9 +4054,9 @@ mod tests {
     }
 
     fn fill_publish_window(eventloop: &mut EventLoop) {
-        let mut active = publish(QoS::AtLeastOnce);
-        active.pkid = 1;
-        eventloop.state.outgoing_pub[1] = Some(active);
+        eventloop
+            .state
+            .seed_outgoing_publish(1, publish(QoS::AtLeastOnce));
         eventloop.state.inflight = 1;
         eventloop.state.rebuild_outbound_pkid_index();
     }
@@ -4273,9 +4276,9 @@ mod tests {
 
         let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
 
-        let mut seeded = publish(QoS::AtLeastOnce);
-        seeded.pkid = 1;
-        eventloop.state.outgoing_pub[1] = Some(seeded);
+        eventloop
+            .state
+            .seed_outgoing_publish(1, publish(QoS::AtLeastOnce));
         eventloop.state.inflight = 1;
         mark_local_session(&mut eventloop);
 
@@ -5001,7 +5004,7 @@ mod tests {
     }
 
     #[test]
-    fn connack_resize_skips_shrink_until_pending_retransmit_queue_is_empty() {
+    fn smaller_packet_id_window_preserves_cursors_until_pending_retransmits_are_empty() {
         let mut options = MqttOptions::new("test-client", "localhost");
         options.set_outgoing_inflight_upper_limit(10);
         let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
@@ -5013,20 +5016,22 @@ mod tests {
         );
         publish.pkid = 8;
         push_pending(&mut eventloop, Request::Publish(publish));
+        eventloop.state.last_pkid = 9;
+        eventloop.state.last_puback = 7;
 
         eventloop
             .state
             .handle_incoming_packet(Incoming::ConnAck(build_connack_with_receive_max(3)))
             .unwrap();
 
-        eventloop.reconcile_outgoing_tracking_after_connack();
-        assert_eq!(eventloop.state.outgoing_pub.len(), 11);
+        eventloop.reconcile_outgoing_packet_ids_after_connack();
+        assert_eq!(eventloop.state.last_pkid, 9);
+        assert_eq!(eventloop.state.last_puback, 7);
 
         eventloop.pending.clear();
-        eventloop.reconcile_outgoing_tracking_after_connack();
-        assert_eq!(eventloop.state.outgoing_pub.len(), 4);
-        assert_eq!(eventloop.state.outgoing_pub_notice.len(), 4);
-        assert_eq!(eventloop.state.outgoing_rel_notice.len(), 4);
+        eventloop.reconcile_outgoing_packet_ids_after_connack();
+        assert_eq!(eventloop.state.last_pkid, 0);
+        assert_eq!(eventloop.state.last_puback, 0);
     }
 
     #[tokio::test]
@@ -5363,17 +5368,44 @@ mod tests {
             .pending
             .push_back(RequestEnvelope::tracked_publish(publish, notice_tx));
         eventloop
-            .pending
+            .queued
             .push_back(RequestEnvelope::plain(Request::PingReq));
 
         let drained = eventloop.drain_pending_as_failed(NoticeFailureReason::SessionReset);
 
         assert_eq!(drained, 2);
-        assert!(eventloop.pending.is_empty());
+        assert!(eventloop.pending_is_empty());
         assert_eq!(
             notice.wait_async().await.unwrap_err(),
             PublishNoticeError::SessionReset
         );
+    }
+
+    #[test]
+    fn draining_pending_pubrel_reclaims_replay_tracking() {
+        let options = MqttOptions::new("test-client", "localhost");
+        let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
+        let mut publish = publish(QoS::ExactlyOnce);
+        publish.pkid = u16::MAX;
+        eventloop
+            .state
+            .handle_outgoing_packet(Request::Publish(publish))
+            .unwrap();
+        eventloop
+            .state
+            .handle_incoming_packet(Incoming::PubRec(PubRec::new(u16::MAX, None)))
+            .unwrap();
+        eventloop.clean();
+        assert_eq!(eventloop.diagnostics().outbound.outgoing_pubrel_replay, 1);
+
+        assert_eq!(
+            eventloop.drain_pending_as_failed(NoticeFailureReason::SessionReset),
+            1
+        );
+
+        let outbound = eventloop.diagnostics().outbound;
+        assert_eq!(outbound.outgoing_pubrel_replay, 0);
+        assert_eq!(outbound.packet_identifiers_in_use, 1);
     }
 
     #[tokio::test]
@@ -7160,9 +7192,9 @@ mod tests {
         let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
 
         // Seed an unacked QoS 1 publish in outgoing_pub, simulating a previous session.
-        let mut seeded = publish(QoS::AtLeastOnce);
-        seeded.pkid = 1;
-        eventloop.state.outgoing_pub[1] = Some(seeded);
+        eventloop
+            .state
+            .seed_outgoing_publish(1, publish(QoS::AtLeastOnce));
         eventloop.state.inflight = 1;
         mark_local_session(&mut eventloop);
 
