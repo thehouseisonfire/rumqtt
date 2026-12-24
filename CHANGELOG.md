@@ -9,7 +9,7 @@
 
 ---
 
-## [rumqttc-next 0.35.1] - 24-12-2026
+## [rumqttc-next 0.35.1-alpha] - 24-12-2026
 
 ### Fixed
 
