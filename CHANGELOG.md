@@ -5,6 +5,13 @@
 ### Deprecated
 ### Removed
 ### Fixed
+### Security
+
+---
+
+## [rumqttc-next 0.35.1] - 24-12-2026
+
+### Fixed
 
 - MQTT 5 clients allocate outgoing QoS 1 and QoS 2 publish tracking as needed.
   Idle and QoS 0-only clients stay small even when the broker omits Receive
@@ -16,8 +23,6 @@
   reconnect cleanup and the replay bitmap after the last tracked PUBREL is
   sent or discarded. Preserve PUBRELs handed off through state cleanup when
   draining the event loop's queues.
-
-### Security
 
 ---
 

@@ -1,12 +1,6 @@
-# rumqttc-next 0.35.0
+# rumqttc-next 0.35.1
 
-This stable release includes the client changes from
-[0.35.0-alpha-1](https://github.com/thehouseisonfire/rumqtt/releases/tag/rumqttc-next-0.35.0-alpha-1).
-
-- Keep-alive probes continue during publish and subscription traffic. [#14](https://github.com/thehouseisonfire/rumqtt/issues/14)
-- `Connection::try_recv()` drives the event loop and resumes pending work across receive calls. [#15](https://github.com/thehouseisonfire/rumqtt/issues/15)
-- Both synchronous clients support tracked publishes. [#16](https://github.com/thehouseisonfire/rumqtt/issues/16)
-
-Synchronous clients that access the event loop directly should follow the
-[migration guide](https://github.com/thehouseisonfire/rumqtt/blob/rumqttc-next-0.35.0/MIGRATION.md#synchronous-receive), which now includes a
-`recv_timeout()` example.
+MQTT 5 clients now allocate outgoing QoS 1 and QoS 2 publish tracking as
+needed. Idle and QoS 0-only clients use less memory when the broker omits
+Receive Maximum. Clients reuse tracking storage between bursts and reclaim
+larger buffers during reconnect cleanup.

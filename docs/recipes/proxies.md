@@ -3,7 +3,7 @@
 Enable the `proxy` feature when the client must connect through an HTTP proxy.
 
 ```toml
-rumqttc-v5-next = { version = "0.35.0", features = ["proxy"] }
+rumqttc-v5-next = { version = "0.35.1", features = ["proxy"] }
 ```
 
 ## HTTP Proxy
