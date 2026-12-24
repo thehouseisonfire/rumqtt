@@ -530,6 +530,12 @@
 
 ### Fixed
 
+- Rust MQTT 3.1.1 and MQTT 5 clients preserve PUBLISH send order and keep PUBRELs
+  in PUBREC receipt order across partial reconnect replay and session checkpoints.
+  On resume, older PUBRELs go out before a QoS 2 PUBLISH can trigger a newer one.
+  Discarding queued PUBRELs clears their replay markers in linear time while
+  keeping their packet IDs reserved for the session.
+
 - Rust MQTT 5 client: Pack outstanding QoS 1 and QoS 2 publishes into compact
   storage indexed by packet ID. Idle and QoS 0-only clients allocate no publish
   records, and record storage grows with the number of outstanding publishes.

@@ -112,6 +112,10 @@ pub struct RequestEnvelope {
 }
 
 impl RequestEnvelope {
+    fn from_clean(clean: crate::state::CleanRequest) -> Self {
+        Self::from_parts_with_replay(clean.request, clean.notice, clean.replay)
+    }
+
     const fn from_parts_with_replay(
         request: Request,
         notice: Option<TrackedNoticeTx>,
@@ -825,30 +829,21 @@ impl EventLoop {
         self.keepalive_timeout = None;
         self.keepalive_scan_deadline = None;
         self.pending_disconnect = None;
-        #[cfg(feature = "ordered-shutdown")]
-        let older_pending = if self.requests_rx.gate().has_fence() {
-            std::mem::take(&mut self.pending)
-        } else {
-            VecDeque::new()
-        };
+        let pending_len = self.pending.len();
 
-        for clean in self.state.clean_with_notices_for_reconnect() {
-            self.pending
-                .push_back(RequestEnvelope::from_parts_with_replay(
-                    clean.request,
-                    clean.notice,
-                    clean.replay,
-                ));
-        }
-
-        #[cfg(feature = "ordered-shutdown")]
-        self.pending.extend(older_pending);
+        let (active, newer_pubrel) = self.state.clean_with_notices_for_reconnect();
+        self.pending
+            .extend(active.into_iter().map(RequestEnvelope::from_clean));
 
         for envelope in self.queued.drain() {
             if should_replay_after_reconnect(&envelope.request) {
                 self.pending.push_back(envelope);
             }
         }
+
+        // Sent and scheduled packets precede the requests still waiting in pending.
+        self.pending.rotate_left(pending_len);
+        self.insert_newer_pubrel(newer_pubrel.into_iter().map(RequestEnvelope::from_clean));
 
         // drain requests from channel which weren't yet received
         for envelope in self.requests_rx.drain() {
@@ -875,6 +870,48 @@ impl EventLoop {
             self.telemetry.connection_generation(),
             &self.diagnostics(),
         );
+    }
+
+    fn prioritize_replay_pubrel(&mut self) {
+        let Some(first_qos2) = self.pending.iter().position(|envelope| {
+            matches!(&envelope.request, Request::Publish(publish)
+                if publish.qos == crate::mqttbytes::QoS::ExactlyOnce)
+        }) else {
+            return;
+        };
+        let is_replayed_pubrel = |envelope: &RequestEnvelope| {
+            envelope.replay && matches!(&envelope.request, Request::PubRel(_))
+        };
+        if !self.pending.range(first_qos2..).any(is_replayed_pubrel) {
+            return;
+        }
+
+        // Finish sending older PUBRELs before a PUBLISH can elicit a new PUBREC.
+        // Keep the relative order of PUBLISHes and of replayed PUBRELs.
+        let mut pending: Vec<_> = std::mem::take(&mut self.pending).into();
+        let pubrels: Vec<_> = pending
+            .extract_if(first_qos2.., |envelope| is_replayed_pubrel(envelope))
+            .collect();
+        pending.splice(first_qos2..first_qos2, pubrels);
+        self.pending = pending.into();
+    }
+
+    fn insert_newer_pubrel(&mut self, requests: impl ExactSizeIterator<Item = RequestEnvelope>) {
+        let count = requests.len();
+        if count == 0 {
+            return;
+        }
+
+        // Follow the older PUBRELs without moving past later control requests.
+        let position = self
+            .pending
+            .iter()
+            .rposition(|envelope| {
+                envelope.replay && matches!(&envelope.request, Request::PubRel(_))
+            })
+            .map_or(0, |last| last + 1);
+        self.pending.extend(requests);
+        self.pending.make_contiguous()[position..].rotate_right(count);
     }
 
     /// Discards manual incoming-publish acknowledgements currently waiting for event-loop
@@ -1018,24 +1055,29 @@ impl EventLoop {
             && self.state.outbound_requests_drained()
     }
 
-    /// Drains pending retransmission queue and fails tracked notices with the given reason.
+    /// Drains pending and scheduled requests and fails tracked notices with the given reason.
     ///
     /// Returns the number of pending requests removed from the queue.
     pub fn drain_pending_as_failed(&mut self, reason: NoticeFailureReason) -> usize {
-        let mut drained = 0;
-        for envelope in self.pending.drain(..) {
-            drained += 1;
-            if let Some(notice) = envelope.notice {
-                Self::fail_tracked_notice(notice, reason);
-            }
-        }
-        for envelope in self.queued.drain() {
-            drained += 1;
-            if let Some(notice) = envelope.notice {
-                Self::fail_tracked_notice(notice, reason);
-            }
-        }
+        self.discard_pending_requests(|notice| Self::fail_tracked_notice(notice, reason))
+    }
 
+    fn discard_pending_requests(
+        &mut self,
+        mut discard_notice: impl FnMut(TrackedNoticeTx),
+    ) -> usize {
+        let mut drained = 0;
+        for envelope in self.pending.drain(..).chain(self.queued.drain()) {
+            if envelope.replay
+                && let Request::PubRel(pubrel) = &envelope.request
+            {
+                self.state.discard_queued_pubrel_replay(pubrel.pkid);
+            }
+            if let Some(notice) = envelope.notice {
+                discard_notice(notice);
+            }
+            drained += 1;
+        }
         drained
     }
 
@@ -1061,18 +1103,13 @@ impl EventLoop {
         if self.requests_rx.gate().has_fence() {
             self.pending.extend(self.requests_rx.drain());
             self.pending.extend(self.control_requests_rx.drain());
-            self.pending.extend(self.queued.drain());
-            for envelope in &mut self.pending {
-                if let Some(notice) = envelope.notice.take() {
-                    Self::discard_shutdown_notice(notice, false, false);
-                }
-            }
+            self.discard_pending_requests(|notice| {
+                Self::discard_shutdown_notice(notice, false, false);
+            });
         }
 
-        // These requests never became MQTT protocol state. Dropping their notice senders
-        // resolves tracked handles with the existing Recv error.
-        self.pending.clear();
-        self.queued.clear();
+        // Dropping notice senders resolves tracked handles with the existing Recv error.
+        self.discard_pending_requests(drop);
         self.requests_rx.drain().for_each(drop);
         self.control_requests_rx.drain().for_each(drop);
     }
@@ -1188,19 +1225,15 @@ impl EventLoop {
             return SessionSave(None);
         };
 
-        let pending_replay = self
-            .pending
-            .iter()
-            .filter(|envelope| envelope.replay)
-            .map(|envelope| &envelope.request);
-        let queued_replay = self
+        let buffered_replay = self
             .queued
             .iter()
+            .chain(self.pending.iter())
             .filter(|envelope| envelope.replay)
             .map(|envelope| &envelope.request);
         let session = self
             .state
-            .persisted_session(&self.mqtt_options, pending_replay.chain(queued_replay));
+            .persisted_session(&self.mqtt_options, buffered_replay);
         SessionSave(Some((
             store,
             self.mqtt_options.session_store_key(),
@@ -1403,6 +1436,9 @@ impl EventLoop {
 
         self.session_client_id = Some(self.mqtt_options.client_id());
         self.session_store_key = Some(self.mqtt_options.session_store_key());
+        if !reconciliation.is_fresh() {
+            self.prioritize_replay_pubrel();
+        }
         self.network = Some(network);
         #[cfg(feature = "session-recovery")]
         self.recovery.establish(
@@ -4015,6 +4051,254 @@ mod tests {
 
     fn publish(qos: QoS) -> Publish {
         Publish::new("hello/world", qos, "payload")
+    }
+
+    #[test]
+    fn partial_replay_preserves_publish_order_across_queues_and_checkpoint() {
+        for cleanup in [
+            EventLoop::clean as fn(&mut EventLoop),
+            #[cfg(feature = "ordered-shutdown")]
+            |eventloop| eventloop.discard_shutdown_work(false),
+        ] {
+            let mut options = MqttOptions::new("replay-order", "localhost");
+            options
+                .set_clean_session(false)
+                .set_session_store(MemorySessionStore::new(None));
+            let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 4);
+            for pkid in [1, 2, 3] {
+                let packet = eventloop
+                    .state
+                    .handle_outgoing_packet(Request::Publish(publish(QoS::AtLeastOnce)))
+                    .unwrap();
+                assert!(matches!(packet, Some(Packet::Publish(publish)) if publish.pkid == pkid));
+            }
+            eventloop.clean();
+
+            let sent = eventloop.pending.pop_front().unwrap();
+            let (packet, _) = eventloop
+                .state
+                .handle_replayed_outgoing_packet_with_notice(sent.request, sent.notice)
+                .unwrap();
+            assert!(matches!(packet, Some(Packet::Publish(publish)) if publish.pkid == 1));
+            eventloop
+                .queued
+                .push_back(eventloop.pending.pop_front().unwrap());
+
+            let checkpoint_ids = |eventloop: &EventLoop| {
+                let SessionSave(Some((_, _, checkpoint))) = eventloop.persisted_session_save()
+                else {
+                    panic!("expected a session checkpoint");
+                };
+                checkpoint
+                    .replay
+                    .into_iter()
+                    .map(|request| {
+                        let crate::PersistedRequest::Publish(publish) = request else {
+                            panic!("expected a checkpointed PUBLISH");
+                        };
+                        publish.pkid
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(checkpoint_ids(&eventloop), [1, 2, 3]);
+
+            cleanup(&mut eventloop);
+            let pending_ids: Vec<_> = eventloop
+                .pending
+                .iter()
+                .map(|envelope| {
+                    let Request::Publish(publish) = &envelope.request else {
+                        panic!("expected a pending PUBLISH");
+                    };
+                    publish.pkid
+                })
+                .collect();
+            assert_eq!(pending_ids, [1, 2, 3]);
+            assert_eq!(checkpoint_ids(&eventloop), [1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn interrupted_replay_preserves_pubrel_receipt_order_in_queues_and_checkpoints() {
+        for (cleanup, leave_buffered) in [
+            (EventLoop::clean as fn(&mut EventLoop), true),
+            (EventLoop::clean, false),
+            #[cfg(feature = "ordered-shutdown")]
+            (
+                |eventloop: &mut EventLoop| eventloop.discard_shutdown_work(false),
+                true,
+            ),
+        ] {
+            let mut options = MqttOptions::new("pubrel-order", "localhost");
+            options
+                .set_clean_session(false)
+                .set_session_store(MemorySessionStore::new(None));
+            let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 4);
+            for _ in 0..5 {
+                eventloop
+                    .state
+                    .handle_outgoing_packet(Request::Publish(publish(QoS::ExactlyOnce)))
+                    .unwrap();
+            }
+            for pkid in [4, 2, 3] {
+                eventloop
+                    .state
+                    .handle_incoming_packet(Incoming::PubRec(PubRec::new(pkid)))
+                    .unwrap();
+            }
+            eventloop.clean();
+
+            let publish = eventloop.pending.pop_front().unwrap();
+            let (packet, _) = eventloop
+                .state
+                .handle_replayed_outgoing_packet_with_notice(publish.request, publish.notice)
+                .unwrap();
+            assert!(matches!(packet, Some(Packet::Publish(publish)) if publish.pkid == 1));
+            eventloop
+                .state
+                .handle_incoming_packet(Incoming::PubRec(PubRec::new(1)))
+                .unwrap();
+            // Leave the later PUBLISH buffered while older PUBRELs make progress.
+            let buffered_publish = eventloop.pending.pop_front().unwrap();
+            assert!(
+                matches!(&buffered_publish.request, Request::Publish(publish) if publish.pkid == 5)
+            );
+            let pubrel = eventloop.pending.pop_front().unwrap();
+            let (packet, _) = eventloop
+                .state
+                .handle_replayed_outgoing_packet_with_notice(pubrel.request, pubrel.notice)
+                .unwrap();
+            assert!(matches!(packet, Some(Packet::PubRel(pubrel)) if pubrel.pkid == 4));
+            if leave_buffered {
+                eventloop
+                    .queued
+                    .push_back(eventloop.pending.pop_front().unwrap());
+            } else {
+                for pkid in [2, 3] {
+                    let pubrel = eventloop.pending.pop_front().unwrap();
+                    let (packet, _) = eventloop
+                        .state
+                        .handle_replayed_outgoing_packet_with_notice(pubrel.request, pubrel.notice)
+                        .unwrap();
+                    assert!(matches!(packet, Some(Packet::PubRel(pubrel)) if pubrel.pkid == pkid));
+                }
+            }
+
+            eventloop.pending.push_back(buffered_publish);
+            eventloop
+                .pending
+                .push_back(RequestEnvelope::plain(Request::Disconnect(Disconnect)));
+
+            let packet_id = |request: &Request| match request {
+                Request::PubRel(pubrel) => pubrel.pkid,
+                Request::Publish(publish) => publish.pkid,
+                _ => panic!("expected a replayed PUBLISH or PUBREL"),
+            };
+            let checkpoint_ids = |eventloop: &EventLoop| {
+                let SessionSave(Some((_, _, checkpoint))) = eventloop.persisted_session_save()
+                else {
+                    panic!("expected a session checkpoint");
+                };
+                eventloop
+                    .state
+                    .clone()
+                    .restore_persisted_session(&eventloop.mqtt_options, &checkpoint)
+                    .unwrap()
+                    .iter()
+                    .map(packet_id)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(checkpoint_ids(&eventloop), [4, 2, 3, 1, 5]);
+
+            cleanup(&mut eventloop);
+            assert!(matches!(
+                eventloop.pending.pop_back().unwrap().request,
+                Request::Disconnect(_)
+            ));
+            let pending_ids: Vec<_> = eventloop
+                .pending
+                .iter()
+                .map(|envelope| packet_id(&envelope.request))
+                .collect();
+            assert_eq!(pending_ids, [4, 2, 3, 1, 5]);
+            assert_eq!(checkpoint_ids(&eventloop), [4, 2, 3, 1, 5]);
+        }
+    }
+
+    #[test]
+    fn discarding_queued_pubrel_preserves_pubrel_handed_off_from_state() {
+        for terminal in [false, true] {
+            let options = MqttOptions::new("pubrel-handoff", "localhost");
+            let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 2);
+            for pkid in 1..=4 {
+                eventloop
+                    .state
+                    .handle_outgoing_packet(Request::Publish(publish(QoS::ExactlyOnce)))
+                    .unwrap();
+                eventloop
+                    .state
+                    .handle_incoming_packet(Incoming::PubRec(PubRec::new(pkid)))
+                    .unwrap();
+            }
+            eventloop.clean();
+
+            // Interrupt replay with both sent and unsent PUBRELs left to discard.
+            for pkid in 1..=2 {
+                let envelope = eventloop.pending.pop_front().unwrap();
+                let (packet, _) = eventloop
+                    .state
+                    .handle_replayed_outgoing_packet_with_notice(envelope.request, envelope.notice)
+                    .unwrap();
+                assert!(matches!(packet, Some(Packet::PubRel(pubrel)) if pubrel.pkid == pkid));
+            }
+            eventloop.clean();
+            let replay_ids: Vec<_> = eventloop
+                .pending
+                .iter()
+                .map(|envelope| {
+                    let Request::PubRel(pubrel) = &envelope.request else {
+                        panic!("expected a pending PUBREL");
+                    };
+                    pubrel.pkid
+                })
+                .collect();
+            assert_eq!(replay_ids, [1, 2, 3, 4]);
+
+            if terminal {
+                eventloop
+                    .queued
+                    .push_back(eventloop.pending.pop_front().unwrap());
+            }
+
+            eventloop
+                .state
+                .handle_outgoing_packet(Request::Publish(publish(QoS::ExactlyOnce)))
+                .unwrap();
+            eventloop
+                .state
+                .handle_incoming_packet(Incoming::PubRec(PubRec::new(5)))
+                .unwrap();
+            let mut handed_off = eventloop.state.clean();
+            assert_eq!(eventloop.diagnostics().outbound.outgoing_pubrel_replay, 5);
+
+            if terminal {
+                eventloop.drop_unprocessed_requests();
+            } else {
+                assert_eq!(
+                    eventloop.drain_pending_as_failed(NoticeFailureReason::SessionReset),
+                    4
+                );
+            }
+            assert!(eventloop.pending_is_empty());
+            let outbound = eventloop.diagnostics().outbound;
+            assert_eq!(outbound.outgoing_pubrel_replay, 1);
+            assert_eq!(outbound.packet_identifiers_in_use, 5);
+            assert!(matches!(
+                eventloop.state.handle_outgoing_packet(handed_off.pop().unwrap()).unwrap(),
+                Some(Packet::PubRel(pubrel)) if pubrel.pkid == 5
+            ));
+            assert_eq!(eventloop.diagnostics().outbound.outgoing_pubrel_replay, 0);
+        }
     }
 
     fn fill_publish_window(eventloop: &mut EventLoop) {

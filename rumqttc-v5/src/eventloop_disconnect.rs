@@ -330,17 +330,22 @@ impl EventLoop {
     }
 
     pub(super) fn discard_shutdown_work(&mut self, immediate: bool) {
-        for clean in self.state.clean_with_notices_for_reconnect() {
-            let mut envelope =
-                RequestEnvelope::from_parts_with_replay(clean.request, clean.notice, clean.replay);
+        let pending_len = self.pending.len();
+        let (active, newer_pubrel) = self.state.clean_with_notices_for_reconnect();
+        let discard_clean_notice = |clean| {
+            let mut envelope = RequestEnvelope::from_clean(clean);
             if let Some(notice) = envelope.notice.take() {
                 Self::discard_shutdown_notice(notice, immediate, false);
             }
-            self.pending.push_back(envelope);
-        }
+            envelope
+        };
+        self.pending
+            .extend(active.into_iter().map(discard_clean_notice));
+        self.pending.extend(self.queued.drain());
+        self.pending.rotate_left(pending_len);
+        self.insert_newer_pubrel(newer_pubrel.into_iter().map(discard_clean_notice));
         self.pending.extend(self.requests_rx.drain());
         self.pending.extend(self.control_requests_rx.drain());
-        self.pending.extend(self.queued.drain());
         for envelope in &mut self.pending {
             if let Some(notice) = envelope.notice.take() {
                 Self::discard_shutdown_notice(notice, immediate, false);

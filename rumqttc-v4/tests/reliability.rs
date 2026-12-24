@@ -1183,6 +1183,95 @@ async fn reconnection_with_out_of_order_pubacks_resends_oldest_unacked_publish_f
     broker.ack(first_replayed.pkid).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn replay_preserves_pubrel_wire_order_across_reconnects() {
+    async fn read_pubrel(broker: &mut TestBroker, publish_replayed: &mut bool) -> u16 {
+        loop {
+            match broker.read_packet().await.unwrap() {
+                Packet::PingReq => broker.pingresp().await,
+                Packet::Publish(publish) => {
+                    assert!(publish.dup);
+                    assert_eq!(publish.pkid, 2);
+                    assert!(!*publish_replayed);
+                    *publish_replayed = true;
+                    // Return PUBREC before the next replay deadline.
+                    broker.pubrec(publish.pkid).await;
+                }
+                Packet::PubRel(pubrel) => return pubrel.pkid,
+                packet => panic!("unexpected packet during replay: {packet:?}"),
+            }
+        }
+    }
+
+    let (peer_tx, peer_rx) = flume::bounded(1);
+    let mut options = MqttOptions::new("pubrel-replay-order", "localhost");
+    options
+        .set_clean_session(false)
+        .set_keep_alive(0)
+        .set_pending_throttle(Duration::from_millis(2500))
+        .set_max_request_batch(1)
+        .set_socket_connector(move |_, _| {
+            let peer_tx = peer_tx.clone();
+            async move {
+                let (client, peer) = tokio::io::duplex(1024);
+                peer_tx.send_async(peer).await.unwrap();
+                Ok(client)
+            }
+        });
+    let (client, mut eventloop) = AsyncClient::builder(options).capacity(2).build();
+    let client_task = task::spawn(async move {
+        let mut interruptions = 0;
+        loop {
+            match eventloop.poll().await {
+                Ok(Event::Incoming(Packet::PubComp(pubcomp))) if pubcomp.pkid == 2 => break,
+                Ok(_) => {}
+                Err(ConnectionError::MqttState(StateError::ConnectionAborted)) => {
+                    interruptions += 1
+                }
+                Err(error) => panic!("unexpected client error: {error}"),
+            }
+        }
+        assert_eq!(interruptions, 2);
+    });
+
+    time::timeout(TEST_TIMEOUT, async {
+        let peer = peer_rx.recv_async().await.unwrap();
+        let mut broker = TestBroker::from_socket(peer, 0, false).await;
+        for pkid in 1..=2 {
+            client
+                .publish("test/qos2", vec![pkid], PublishOptions::new(QoS::ExactlyOnce))
+                .await
+                .unwrap();
+            assert_matches!(broker.read_publish().await, Some(publish)
+                if publish.pkid == u16::from(pkid) && !publish.dup);
+        }
+        broker.pubrec(1).await;
+        assert_matches!(broker.read_packet().await, Some(Packet::PubRel(pubrel)) if pubrel.pkid == 1);
+        drop(broker);
+
+        for interrupted in [true, false] {
+            let peer = peer_rx.recv_async().await.unwrap();
+            let mut broker = TestBroker::from_socket(peer, 0, true).await;
+            let mut publish_replayed = false;
+            let pkid = read_pubrel(&mut broker, &mut publish_replayed).await;
+            assert_eq!(pkid, 1, "the older PUBREL must go out first");
+            if interrupted {
+                continue;
+            }
+            broker.pubcomp(pkid).await;
+
+            let pkid = read_pubrel(&mut broker, &mut publish_replayed).await;
+            assert_eq!(pkid, 2);
+            assert!(publish_replayed);
+            broker.pubcomp(pkid).await;
+            client_task.await.unwrap();
+            break;
+        }
+    })
+    .await
+    .expect("timed out waiting for QoS 2 replay");
+}
+
 #[tokio::test]
 async fn graceful_disconnect_completes_qos2_handshakes_before_disconnect() {
     let (listener, port) = reserve_listener().await;

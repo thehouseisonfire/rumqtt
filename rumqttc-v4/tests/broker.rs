@@ -41,6 +41,10 @@ impl Broker {
     /// writing the `CONNACK` fails unexpectedly.
     pub async fn from_listener(listener: TcpListener, connack: u8, session_saved: bool) -> Self {
         let (stream, _) = listener.accept().await.unwrap();
+        Self::from_socket(stream, connack, session_saved).await
+    }
+
+    pub async fn from_socket(stream: impl N + 'static, connack: u8, session_saved: bool) -> Self {
         let mut framed = Network::new(stream, 10 * 1024);
         let mut incoming = VecDeque::new();
         let (outgoing_tx, outgoing_rx) = bounded(10);

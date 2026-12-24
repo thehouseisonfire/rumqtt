@@ -256,10 +256,10 @@ pub struct MqttState {
     pub(crate) outgoing_rel: FixedBitSet,
     /// Packet identifiers in the order their PUBREC packets were received.
     outgoing_rel_order: VecDeque<u16>,
+    /// Active PUBRELs replayed from an earlier connection.
+    outgoing_rel_recovery: FixedBitSet,
     /// Packet ids of released `QoS` 2 publishes queued for replay after clean
     pub(crate) outgoing_rel_replay: FixedBitSet,
-    /// Restored PUBREL packet identifiers in replay order.
-    outgoing_rel_replay_order: VecDeque<u16>,
     /// Notice handles for outgoing `QoS` 2 pubrels
     pub(crate) outgoing_rel_notice: Vec<Option<PublishNoticeTx>>,
     /// Packet ids on incoming `QoS` 1 publishes waiting for PUBACK
@@ -385,7 +385,6 @@ impl MqttState {
             && self.outgoing_rel.ones().next().is_none()
             && self.outgoing_rel_order.is_empty()
             && self.outgoing_rel_replay.ones().next().is_none()
-            && self.outgoing_rel_replay_order.is_empty()
             && self.outbound_pkid_count == 0
     }
 
@@ -425,7 +424,6 @@ impl MqttState {
         self.outgoing_rel = FixedBitSet::with_capacity(target_len);
         self.outgoing_rel_order.clear();
         self.outgoing_rel_replay = FixedBitSet::with_capacity(target_len);
-        self.outgoing_rel_replay_order.clear();
         self.last_pkid = 0;
     }
 
@@ -538,8 +536,8 @@ impl MqttState {
             outgoing_pub_notice: Self::new_notice_slots_with_len(tracking_len),
             outgoing_rel: FixedBitSet::with_capacity(tracking_len),
             outgoing_rel_order: VecDeque::new(),
+            outgoing_rel_recovery: FixedBitSet::new(),
             outgoing_rel_replay: FixedBitSet::with_capacity(tracking_len),
-            outgoing_rel_replay_order: VecDeque::new(),
             outgoing_rel_notice: Self::new_notice_slots_with_len(tracking_len),
             incoming_puback: FixedBitSet::with_capacity(usize::from(u16::MAX) + 1),
             incoming_pub: FixedBitSet::with_capacity(usize::from(u16::MAX) + 1),
@@ -572,8 +570,22 @@ impl MqttState {
             .collect()
     }
 
-    pub(crate) fn clean_with_notices_for_reconnect(&mut self) -> Vec<CleanRequest> {
-        self.clean_with_notices_internal(true)
+    /// Returns requests to replay before and after older buffered PUBRELs.
+    pub(crate) fn clean_with_notices_for_reconnect(
+        &mut self,
+    ) -> (Vec<CleanRequest>, Vec<CleanRequest>) {
+        if self.outgoing_rel_replay.is_clear() && self.outgoing_rel_recovery.is_clear() {
+            return (self.clean_with_notices_internal(true), Vec::new());
+        }
+
+        let recovered = std::mem::take(&mut self.outgoing_rel_recovery);
+        let mut active = self.clean_with_notices_internal(true);
+        let newer_pubrel = active
+            .extract_if(.., |clean| {
+                matches!(&clean.request, Request::PubRel(pubrel) if !recovered.contains(usize::from(pubrel.pkid)))
+            })
+            .collect();
+        (active, newer_pubrel)
     }
 
     fn clean_with_notices_internal(
@@ -627,9 +639,8 @@ impl MqttState {
         }
 
         // remove and collect pending releases
-        let mut newly_replayed_pubrel = Vec::new();
         for pkid in self.outgoing_rel_order.drain(..) {
-            newly_replayed_pubrel.push(pkid);
+            self.outgoing_rel_replay.insert(usize::from(pkid));
             let request = Request::PubRel(PubRel::new(pkid));
             pending.push(CleanRequest {
                 request,
@@ -642,13 +653,8 @@ impl MqttState {
                 replay: true,
             });
         }
-        for pkid in newly_replayed_pubrel {
-            self.outgoing_rel_replay.insert(usize::from(pkid));
-            if !self.outgoing_rel_replay_order.contains(&pkid) {
-                self.outgoing_rel_replay_order.push_back(pkid);
-            }
-        }
         self.outgoing_rel.clear();
+        self.outgoing_rel_recovery = FixedBitSet::new();
 
         for (pkid, mut pending_subscribe) in std::mem::take(&mut self.pending_subscribe) {
             pending_subscribe.subscribe.pkid = pkid;
@@ -1266,8 +1272,14 @@ impl MqttState {
             return Err(StateError::Unsolicited(pubcomp.pkid));
         }
 
-        self.outgoing_rel.set(usize::from(pubcomp.pkid), false);
+        let pkid_index = usize::from(pubcomp.pkid);
+        self.outgoing_rel.set(pkid_index, false);
         remove_ordered_pkid(&mut self.outgoing_rel_order, pubcomp.pkid);
+        if self.outgoing_rel_order.is_empty() {
+            self.outgoing_rel_recovery = FixedBitSet::new();
+        } else if self.outgoing_rel_recovery.contains(pkid_index) {
+            self.outgoing_rel_recovery.set(pkid_index, false);
+        }
         self.release_outbound_pkid(pubcomp.pkid);
         let notice = self
             .outgoing_rel_notice
@@ -1646,9 +1658,9 @@ impl MqttState {
                 });
             }
             self.outgoing_rel_replay.set(pkid_index, false);
-            remove_ordered_pkid(&mut self.outgoing_rel_replay_order, pubrel.pkid);
             self.outgoing_rel.insert(pkid_index);
             self.outgoing_rel_order.push_back(pubrel.pkid);
+            self.outgoing_rel_recovery.grow_and_insert(pkid_index);
             self.inflight += 1;
         }
         self.ensure_outgoing_tracking_capacity(usize::from(pubrel.pkid) + 1);
@@ -1708,6 +1720,14 @@ impl MqttState {
             .outbound_pkid_count
             .checked_sub(1)
             .expect("reserved packet identifier count should not underflow");
+    }
+
+    pub(crate) fn discard_queued_pubrel_replay(&mut self, pkid: u16) {
+        // Keep the packet ID reserved for the broker session.
+        let index = usize::from(pkid);
+        if self.outgoing_rel_replay.contains(index) {
+            self.outgoing_rel_replay.set(index, false);
+        }
     }
 
     #[cfg(test)]
@@ -1823,11 +1843,34 @@ impl MqttState {
         replay_requests: impl IntoIterator<Item = &'a Request>,
     ) -> PersistedSession {
         let mut replay = self.persisted_replay_requests();
+        let active_len = replay.len();
         replay.extend(
             replay_requests
                 .into_iter()
                 .filter_map(Self::persisted_request_from_request),
         );
+
+        // Follow the same PUBREL insertion order as in-memory reconnect cleanup.
+        if !self.outgoing_rel_order.is_empty()
+            && (!self.outgoing_rel_recovery.is_clear()
+                || replay[active_len..]
+                    .iter()
+                    .any(|request| matches!(request, PersistedRequest::PubRel(_))))
+        {
+            let newer_pubrel: Vec<_> = replay
+                .extract_if(..active_len, |request| {
+                    matches!(request, PersistedRequest::PubRel(pubrel)
+                        if !self.outgoing_rel_recovery.contains(usize::from(pubrel.pkid)))
+                })
+                .collect();
+            if !newer_pubrel.is_empty() {
+                let position = replay
+                    .iter()
+                    .rposition(|request| matches!(request, PersistedRequest::PubRel(_)))
+                    .map_or(0, |last| last + 1);
+                replay.splice(position..position, newer_pubrel);
+            }
+        }
 
         PersistedSession {
             format_version: 2,
@@ -1918,7 +1961,6 @@ impl MqttState {
                 PersistedRequest::PubRel(pubrel) => {
                     self.ensure_outgoing_tracking_capacity(usize::from(pubrel.pkid) + 1);
                     self.outgoing_rel_replay.insert(usize::from(pubrel.pkid));
-                    self.outgoing_rel_replay_order.push_back(pubrel.pkid);
                     pubrel.pkid
                 }
                 PersistedRequest::Subscribe(subscribe) => subscribe.pkid,
@@ -2180,8 +2222,8 @@ impl Clone for MqttState {
             outgoing_pub_notice: Self::new_notice_slots_with_len(tracking_len),
             outgoing_rel: self.outgoing_rel.clone(),
             outgoing_rel_order: self.outgoing_rel_order.clone(),
+            outgoing_rel_recovery: self.outgoing_rel_recovery.clone(),
             outgoing_rel_replay: self.outgoing_rel_replay.clone(),
-            outgoing_rel_replay_order: self.outgoing_rel_replay_order.clone(),
             outgoing_rel_notice: Self::new_notice_slots_with_len(self.outgoing_rel_notice.len()),
             incoming_puback: self.incoming_puback.clone(),
             incoming_pub: self.incoming_pub.clone(),
@@ -2485,7 +2527,7 @@ mod test {
 
         mqtt.outgoing_publish(build_outgoing_publish(QoS::AtLeastOnce))
             .unwrap();
-        let replay = mqtt.clean_with_notices_for_reconnect();
+        let replay = mqtt.clean_with_notices_internal(true);
         assert_eq!(replay.len(), 1);
         assert_outbound_pkid_count_consistent(&mqtt);
         assert_eq!(mqtt.outbound_diagnostics().packet_identifiers_in_use, 1);
