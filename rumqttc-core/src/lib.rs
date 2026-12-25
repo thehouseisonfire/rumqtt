@@ -51,7 +51,9 @@ mod websockets;
 pub use proxy::HttpProxyError;
 #[cfg(any(feature = "http-proxy", feature = "socks-proxy"))]
 pub use proxy::{Proxy, ProxyError, ProxyProtocol};
-pub use scheduler::{OutboundScheduler, RequestClass, RequestReadiness, ScheduledRequest};
+pub use scheduler::{
+    OutboundScheduler, RequestClass, RequestReadiness, ScheduledRequest, SchedulerScan,
+};
 #[cfg(feature = "custom-tls")]
 pub use tls::Error as TlsError;
 #[cfg(all(feature = "websocket", feature = "use-rustls-no-provider"))]

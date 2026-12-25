@@ -1184,7 +1184,7 @@ async fn reconnection_with_out_of_order_pubacks_resends_oldest_unacked_publish_f
 }
 
 #[tokio::test(start_paused = true)]
-async fn replay_preserves_pubrel_wire_order_across_reconnects() {
+async fn throttled_replay_preserves_pubrel_wire_order_across_reconnects() {
     async fn read_pubrel(broker: &mut TestBroker, publish_replayed: &mut bool) -> u16 {
         loop {
             match broker.read_packet().await.unwrap() {
@@ -1207,9 +1207,9 @@ async fn replay_preserves_pubrel_wire_order_across_reconnects() {
     let mut options = MqttOptions::new("pubrel-replay-order", "localhost");
     options
         .set_clean_session(false)
-        .set_keep_alive(0)
+        .set_keep_alive(1)
         .set_pending_throttle(Duration::from_millis(2500))
-        .set_max_request_batch(1)
+        .set_max_request_batch(2)
         .set_socket_connector(move |_, _| {
             let peer_tx = peer_tx.clone();
             async move {
@@ -1252,6 +1252,10 @@ async fn replay_preserves_pubrel_wire_order_across_reconnects() {
         for interrupted in [true, false] {
             let peer = peer_rx.recv_async().await.unwrap();
             let mut broker = TestBroker::from_socket(peer, 0, true).await;
+            // Keepalive must still run before the first replay delay expires.
+            assert_matches!(broker.read_packet().await, Some(Packet::PingReq));
+            broker.pingresp().await;
+
             let mut publish_replayed = false;
             let pkid = read_pubrel(&mut broker, &mut publish_replayed).await;
             assert_eq!(pkid, 1, "the older PUBREL must go out first");

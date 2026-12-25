@@ -21,6 +21,18 @@ pub struct ScheduledRequest {
     pub readiness: RequestReadiness,
 }
 
+/// Scan position while new requests are appended to a blocked scheduler.
+///
+/// Start a new scan after changing readiness or modifying the queue other than by
+/// appending requests or selecting one with `pop_next_from`.
+pub struct SchedulerScan(Option<usize>);
+
+impl Default for SchedulerScan {
+    fn default() -> Self {
+        Self(Some(0))
+    }
+}
+
 #[derive(Debug)]
 pub struct OutboundScheduler<T> {
     queue: VecDeque<T>,
@@ -65,28 +77,39 @@ impl<T> OutboundScheduler<T> {
     where
         F: Fn(&T) -> ScheduledRequest,
     {
-        self.next_ready_index(classify).is_some()
+        self.next_ready_index(&mut SchedulerScan::default(), classify)
+            .is_some()
     }
 
     pub fn pop_next<F>(&mut self, classify: F) -> Option<T>
     where
         F: Fn(&T) -> ScheduledRequest,
     {
-        let index = self.next_ready_index(classify)?;
-        self.queue.remove(index)
+        self.pop_next_from(&mut SchedulerScan::default(), classify)
     }
 
-    fn next_ready_index<F>(&self, classify: F) -> Option<usize>
+    /// Look for a ready request, reusing a scan of the preceding blocked requests.
+    pub fn pop_next_from<F>(&mut self, scan: &mut SchedulerScan, classify: F) -> Option<T>
     where
         F: Fn(&T) -> ScheduledRequest,
     {
-        let mut can_bypass = true;
+        let index = self.next_ready_index(scan, classify)?;
+        *scan = SchedulerScan::default();
+        self.queue.remove(index)
+    }
 
-        for (index, item) in self.queue.iter().enumerate() {
+    fn next_ready_index<F>(&self, scan: &mut SchedulerScan, classify: F) -> Option<usize>
+    where
+        F: Fn(&T) -> ScheduledRequest,
+    {
+        let start = scan.0?;
+        for (offset, item) in self.queue.range(start..).enumerate() {
+            let index = start + offset;
             let request = classify(item);
             // Stop searching at the boundary, including when it is blocked at
             // the front. No later application control may cross it.
             if request.class == RequestClass::Fence {
+                scan.0 = None;
                 return (index == 0 && request.readiness == RequestReadiness::Ready)
                     .then_some(index);
             }
@@ -94,16 +117,18 @@ impl<T> OutboundScheduler<T> {
                 (_, RequestReadiness::Ready) if index == 0 => {
                     return Some(index);
                 }
-                (RequestClass::Control, RequestReadiness::Ready) if can_bypass => {
+                (RequestClass::Control, RequestReadiness::Ready) => {
                     return Some(index);
                 }
                 (RequestClass::FlowControlledPublish, RequestReadiness::Blocked) => {}
                 _ => {
-                    can_bypass = false;
+                    scan.0 = None;
+                    return None;
                 }
             }
         }
 
+        scan.0 = Some(self.queue.len());
         None
     }
 }
@@ -111,6 +136,30 @@ impl<T> OutboundScheduler<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn scanning_appended_requests_visits_each_blocked_publish_once() {
+        let mut scheduler = OutboundScheduler::default();
+        let mut scan = SchedulerScan::default();
+        let checks = Cell::new(0);
+        let classify_once = |item: &Item| {
+            checks.set(checks.get() + 1);
+            classify(item)
+        };
+
+        for _ in 0..1024 {
+            scheduler.push_back(Item::BlockedFlowPublish);
+            assert!(scheduler.pop_next_from(&mut scan, classify_once).is_none());
+        }
+        scheduler.push_back(Item::ReadyControl);
+        assert!(matches!(
+            scheduler.pop_next_from(&mut scan, classify_once),
+            Some(Item::ReadyControl)
+        ));
+        assert_eq!(checks.get(), 1025);
+        assert_eq!(scheduler.len(), 1024);
+    }
 
     #[derive(Clone, Copy)]
     enum Item {

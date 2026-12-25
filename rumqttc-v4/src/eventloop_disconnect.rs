@@ -231,6 +231,7 @@ impl EventLoop {
     }
 
     pub(super) fn finish_ordered(&mut self, result: Result<(), crate::DisconnectNoticeError>) {
+        self.finish_deferred_control_snapshot();
         self.shutdown_phase = match &result {
             Ok(()) => crate::ShutdownPhase::Completed,
             Err(crate::DisconnectNoticeError::DisconnectTimeout) => crate::ShutdownPhase::TimedOut,
@@ -307,6 +308,8 @@ impl EventLoop {
     }
 
     pub(super) fn discard_shutdown_work(&mut self, immediate: bool) {
+        self.finish_deferred_control_snapshot();
+        self.pending_wait_started = None;
         let pending_len = self.pending.len();
         let (active, newer_pubrel) = self.state.clean_with_notices_for_reconnect();
         let discard_clean_notice = |clean| {

@@ -23,7 +23,8 @@ use rumqttc_core::admission::TryRecvError;
 use rumqttc_core::admission::{Receiver, Sender, bounded, unbounded};
 
 use rumqttc_core::{
-    OutboundScheduler, RequestClass, RequestReadiness, ScheduledRequest, socket_address,
+    OutboundScheduler, RequestClass, RequestReadiness, ScheduledRequest, SchedulerScan,
+    socket_address,
 };
 use tokio::select;
 use tokio::time::{self, Instant, Sleep};
@@ -64,6 +65,7 @@ enum PollReady {
     Closed,
     Immediate(RequestEnvelope),
     Control(RequestEnvelope),
+    ControlSnapshot,
     Request(Result<RequestEnvelope, ConnectionError>),
     Network(IncomingFrame),
     KeepAlive,
@@ -71,6 +73,7 @@ enum PollReady {
 
 // Bound normal and control request bursts without probing an idle socket for every request.
 const MAX_REQUEST_BURST: u8 = 8;
+const MAX_REPLAY_ADMISSIONS_PER_TURN: usize = 128;
 
 #[derive(Clone, Copy)]
 enum PollSource {
@@ -102,11 +105,19 @@ impl PollSource {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayDelay {
+    Apply,
+    Skip,
+    DeferredControl { buffered_requests_eligible: bool },
+}
+
 #[derive(Debug)]
 pub struct RequestEnvelope {
     pub(crate) request: Request,
     pub(crate) notice: Option<TrackedNoticeTx>,
     pub(crate) replay: bool,
+    replay_delay: ReplayDelay,
     #[cfg(feature = "ordered-shutdown")]
     pub(crate) meta: crate::disconnect::RequestMeta,
 }
@@ -125,62 +136,45 @@ impl RequestEnvelope {
             request,
             notice,
             replay,
+            replay_delay: ReplayDelay::Apply,
             #[cfg(feature = "ordered-shutdown")]
             meta: crate::disconnect::RequestMeta::new(),
         }
     }
 
     pub(crate) const fn plain(request: Request) -> Self {
-        Self {
-            request,
-            notice: None,
-            replay: false,
-            #[cfg(feature = "ordered-shutdown")]
-            meta: crate::disconnect::RequestMeta::new(),
-        }
+        Self::from_parts_with_replay(request, None, false)
     }
 
     pub(crate) const fn plain_replay(request: Request) -> Self {
-        Self {
-            request,
-            notice: None,
-            replay: true,
-            #[cfg(feature = "ordered-shutdown")]
-            meta: crate::disconnect::RequestMeta::new(),
-        }
+        Self::from_parts_with_replay(request, None, true)
     }
 
     pub(crate) const fn tracked_publish(publish: Publish, notice: PublishNoticeTx) -> Self {
-        Self {
-            request: Request::Publish(publish),
-            notice: Some(TrackedNoticeTx::Publish(notice)),
-            replay: false,
-            #[cfg(feature = "ordered-shutdown")]
-            meta: crate::disconnect::RequestMeta::new(),
-        }
+        Self::from_parts_with_replay(
+            Request::Publish(publish),
+            Some(TrackedNoticeTx::Publish(notice)),
+            false,
+        )
     }
 
     pub(crate) const fn tracked_subscribe(subscribe: Subscribe, notice: SubscribeNoticeTx) -> Self {
-        Self {
-            request: Request::Subscribe(subscribe),
-            notice: Some(TrackedNoticeTx::Subscribe(notice)),
-            replay: false,
-            #[cfg(feature = "ordered-shutdown")]
-            meta: crate::disconnect::RequestMeta::new(),
-        }
+        Self::from_parts_with_replay(
+            Request::Subscribe(subscribe),
+            Some(TrackedNoticeTx::Subscribe(notice)),
+            false,
+        )
     }
 
     pub(crate) const fn tracked_unsubscribe(
         unsubscribe: Unsubscribe,
         notice: UnsubscribeNoticeTx,
     ) -> Self {
-        Self {
-            request: Request::Unsubscribe(unsubscribe),
-            notice: Some(TrackedNoticeTx::Unsubscribe(notice)),
-            replay: false,
-            #[cfg(feature = "ordered-shutdown")]
-            meta: crate::disconnect::RequestMeta::new(),
-        }
+        Self::from_parts_with_replay(
+            Request::Unsubscribe(unsubscribe),
+            Some(TrackedNoticeTx::Unsubscribe(notice)),
+            false,
+        )
     }
 }
 
@@ -560,6 +554,10 @@ pub struct EventLoop {
     disconnect_complete: bool,
     #[cfg(feature = "tracing")]
     telemetry: crate::instrumentation::ConnectionTelemetry,
+    /// Start of the pending queue head's delay, retained across poll cancellations.
+    pending_wait_started: Option<Instant>,
+    /// Normal requests in the channel ahead of the control at the back of pending.
+    deferred_control_requests: usize,
 }
 
 /// Keep a response deadline attached only while its batch future is alive.
@@ -805,6 +803,8 @@ impl EventLoop {
             disconnect_complete: false,
             #[cfg(feature = "tracing")]
             telemetry: crate::instrumentation::ConnectionTelemetry::default(),
+            pending_wait_started: None,
+            deferred_control_requests: 0,
         }
     }
 
@@ -817,6 +817,8 @@ impl EventLoop {
     /// > Use [`pending_len`](Self::pending_len) or [`pending_is_empty`](Self::pending_is_empty)
     /// > for observation-only checks.
     pub fn clean(&mut self) {
+        self.finish_deferred_control_snapshot();
+        self.pending_wait_started = None;
         #[cfg(feature = "session-recovery")]
         self.recovery.disconnected(
             self.mqtt_options.client_id(),
@@ -829,14 +831,22 @@ impl EventLoop {
         self.keepalive_timeout = None;
         self.keepalive_scan_deadline = None;
         self.pending_disconnect = None;
+        self.pending.retain_mut(|envelope| {
+            if envelope.replay_delay == ReplayDelay::Apply {
+                return true;
+            }
+            envelope.replay_delay = ReplayDelay::Apply;
+            should_replay_after_reconnect(&envelope.request)
+        });
         let pending_len = self.pending.len();
 
         let (active, newer_pubrel) = self.state.clean_with_notices_for_reconnect();
         self.pending
             .extend(active.into_iter().map(RequestEnvelope::from_clean));
 
-        for envelope in self.queued.drain() {
+        for mut envelope in self.queued.drain() {
             if should_replay_after_reconnect(&envelope.request) {
+                envelope.replay_delay = ReplayDelay::Apply;
                 self.pending.push_back(envelope);
             }
         }
@@ -926,6 +936,14 @@ impl EventLoop {
     /// This is an instantaneous drain, not a producer lock: callers are responsible for
     /// synchronizing acknowledgement producers across the surrounding generation transition.
     pub fn discard_pending_manual_acknowledgements(&mut self) {
+        self.finish_deferred_control_snapshot();
+        if self
+            .pending
+            .front()
+            .is_some_and(|envelope| !should_replay_after_reconnect(&envelope.request))
+        {
+            self.pending_wait_started = None;
+        }
         self.pending
             .retain(|envelope| should_replay_after_reconnect(&envelope.request));
 
@@ -1056,6 +1074,7 @@ impl EventLoop {
     }
 
     /// Drains pending and scheduled requests and fails tracked notices with the given reason.
+    /// Requests buffered in the client channels remain available for admission.
     ///
     /// Returns the number of pending requests removed from the queue.
     pub fn drain_pending_as_failed(&mut self, reason: NoticeFailureReason) -> usize {
@@ -1066,6 +1085,8 @@ impl EventLoop {
         &mut self,
         mut discard_notice: impl FnMut(TrackedNoticeTx),
     ) -> usize {
+        self.deferred_control_requests = 0;
+        self.pending_wait_started = None;
         let mut drained = 0;
         for envelope in self.pending.drain(..).chain(self.queued.drain()) {
             if envelope.replay
@@ -1659,6 +1680,8 @@ impl EventLoop {
     /// established. Connection errors return to `poll`, which normalizes the lifecycle through
     /// [`Self::handle_network_result`] before another establishment attempt.
     async fn select(&mut self) -> Result<Event, ConnectionError> {
+        let mut scan = SchedulerScan::default();
+        let mut replay_remaining = MAX_REPLAY_ADMISSIONS_PER_TURN;
         loop {
             #[cfg(feature = "ordered-shutdown")]
             self.ensure_ordered_deadline()?;
@@ -1676,7 +1699,7 @@ impl EventLoop {
 
             self.check_keepalive_scan_timeout()?;
 
-            if self.pending_disconnect.is_none() && self.handle_ready_requests().await? {
+            if self.pending_disconnect.is_none() && self.handle_ready_requests(&mut scan).await? {
                 if let Some(event) = self.state.events.pop_front() {
                     return Ok(event);
                 }
@@ -1701,18 +1724,52 @@ impl EventLoop {
                 continue;
             }
 
+            let pending_before = self.pending.len();
+            let from_pending = pending_before != 0;
             match self.next_ready().await {
                 PollReady::Immediate(envelope) => {
                     return self.handle_immediate_disconnect(envelope).await;
                 }
+                PollReady::Control(envelope) if from_pending => {
+                    self.defer_control_during_replay(envelope);
+                }
                 PollReady::Control(envelope) => {
-                    self.try_admit_existing_normal_requests().await;
+                    self.try_admit_existing_normal_requests(self.requests_rx.len(), false);
                     self.queued.push_back(envelope);
                 }
-                PollReady::Request(Ok(envelope)) => self.admit_normal_request_batch(envelope).await,
+                PollReady::Request(Ok(envelope)) if from_pending => {
+                    self.admit_normal_request_batch(envelope, Some(replay_remaining));
+                    replay_remaining -= pending_before - self.pending.len();
+                }
+                PollReady::ControlSnapshot => {
+                    let limit = self.deferred_control_requests.min(replay_remaining);
+                    let already_eligible = matches!(
+                        self.pending.back().map(|envelope| envelope.replay_delay),
+                        Some(ReplayDelay::DeferredControl {
+                            buffered_requests_eligible: true
+                        })
+                    );
+                    let (admitted, completed_chunk) =
+                        self.try_admit_existing_normal_requests(limit, already_eligible);
+                    self.deferred_control_requests = if completed_chunk {
+                        self.deferred_control_requests - admitted
+                    } else {
+                        0
+                    };
+                    replay_remaining -= admitted;
+                }
+                PollReady::Request(Ok(envelope)) => {
+                    self.admit_normal_request_batch(envelope, None);
+                }
                 PollReady::Closed | PollReady::Request(Err(_)) => {}
                 PollReady::Network(first) => return self.handle_network_read(first).await,
                 PollReady::KeepAlive => return self.handle_keepalive_ping().await,
+            }
+            if replay_remaining == 0 {
+                // Yield even when the executor supplies no Tokio task budget.
+                self.next_poll_source = PollSource::Network;
+                tokio::task::yield_now().await;
+                replay_remaining = MAX_REPLAY_ADMISSIONS_PER_TURN;
             }
         }
     }
@@ -1722,8 +1779,8 @@ impl EventLoop {
     /// Only frame acquisition participates in arbitration; protocol transitions
     /// and response writes finish after the winning read.
     async fn next_ready(&mut self) -> PollReady {
-        let requests_enabled = (self.normal_request_admission_allowed()
-            || !self.pending.is_empty())
+        let requests_enabled = (!self.pending.is_empty()
+            || self.normal_request_admission_allowed())
             && (!self.pending.is_empty()
                 || !self.requests_rx.is_empty()
                 || !self.requests_rx.is_disconnected());
@@ -1746,8 +1803,12 @@ impl EventLoop {
             }
         }
         let immediate_enabled = !self.immediate_disconnect_rx.is_disconnected();
-        let control_enabled =
-            !self.control_requests_rx.is_empty() || !self.control_requests_rx.is_disconnected();
+        // Observe a control before replay progresses, including with zero throttle.
+        let control_enabled = self.pending.back().is_none_or(|envelope| {
+            !matches!(envelope.replay_delay, ReplayDelay::DeferredControl { .. })
+        }) && (!self.control_requests_rx.is_empty()
+            || !self.control_requests_rx.is_disconnected());
+        let control_snapshot_ready = self.deferred_control_requests != 0 && self.pending.len() == 1;
         let keepalive_enabled =
             self.keepalive_timeout.is_some() && !self.mqtt_options.keep_alive.is_zero();
         let keepalive = &mut self.keepalive_timeout;
@@ -1755,6 +1816,7 @@ impl EventLoop {
         let mut control = std::pin::pin!(self.control_requests_rx.recv_async());
         let mut request = std::pin::pin!(Self::next_request(
             &mut self.pending,
+            &mut self.pending_wait_started,
             &self.requests_rx,
             self.mqtt_options.pending_throttle,
         ));
@@ -1775,6 +1837,8 @@ impl EventLoop {
                     PollSource::Request(_) => {
                         if control_enabled && let Poll::Ready(result) = control.as_mut().poll(cx) {
                             Poll::Ready(result.map_or(PollReady::Closed, PollReady::Control))
+                        } else if control_snapshot_ready {
+                            Poll::Ready(PollReady::ControlSnapshot)
                         } else if requests_enabled {
                             request.as_mut().poll(cx).map(PollReady::Request)
                         } else {
@@ -2003,10 +2067,27 @@ impl EventLoop {
             .expect("immediate disconnect transition must queue an event"))
     }
 
-    async fn handle_ready_requests(&mut self) -> Result<bool, ConnectionError> {
-        let Some(envelope) = self.next_scheduled_request() else {
+    async fn handle_ready_requests(
+        &mut self,
+        scan: &mut SchedulerScan,
+    ) -> Result<bool, ConnectionError> {
+        let Some(envelope) = self
+            .queued
+            .pop_next_from(scan, |envelope| classify_envelope(&self.state, envelope))
+        else {
             return Ok(false);
         };
+
+        if self.deferred_control_requests != 0 {
+            // A ready replay request made the buffered prefix eligible before
+            // sending it could fill the window. Keep that decision for this snapshot.
+            self.pending
+                .back_mut()
+                .expect("deferred control")
+                .replay_delay = ReplayDelay::DeferredControl {
+                buffered_requests_eligible: true,
+            };
+        }
 
         let mut should_flush = false;
         let mut qos0_notices = Vec::new();
@@ -2049,46 +2130,88 @@ impl EventLoop {
                 .has_ready(|envelope| classify_envelope(&self.state, envelope))
     }
 
-    async fn try_admit_existing_normal_requests(&mut self) {
-        let ready = self.pending.len() + self.requests_rx.len();
-        for _ in 0..ready {
-            if !self.normal_request_admission_allowed() && self.pending.is_empty() {
-                break;
-            }
+    fn defer_control_during_replay(&mut self, mut control: RequestEnvelope) {
+        self.deferred_control_requests = self.requests_rx.len();
+        control.replay_delay = ReplayDelay::DeferredControl {
+            buffered_requests_eligible: false,
+        };
+        self.pending.push_back(control);
+    }
 
-            let Some(envelope) = Self::try_next_request(
-                &mut self.pending,
-                &self.requests_rx,
-                self.mqtt_options.pending_throttle,
-            )
-            .await
-            else {
+    // Cleanup already drains the request channels. Materialize the remaining
+    // prefix first so the control keeps its position through the drain.
+    fn finish_deferred_control_snapshot(&mut self) {
+        let remaining = std::mem::take(&mut self.deferred_control_requests);
+        if remaining == 0 {
+            return;
+        }
+        let control = self.pending.pop_back().expect("deferred control");
+        debug_assert!(matches!(
+            control.replay_delay,
+            ReplayDelay::DeferredControl { .. }
+        ));
+        for _ in 0..remaining {
+            let Some(mut envelope) = self.requests_rx.try_recv().ok() else {
                 break;
             };
-
             let stop_batch = is_disconnect_request(&envelope.request);
-            self.queued.push_back(envelope);
+            envelope.replay_delay = ReplayDelay::Skip;
+            self.pending.push_back(envelope);
             if stop_batch {
                 break;
             }
         }
+        self.pending.push_back(control);
     }
 
-    async fn admit_normal_request_batch(&mut self, first: RequestEnvelope) {
+    // Return the number admitted and whether the full chunk was consumed.
+    fn try_admit_existing_normal_requests(
+        &mut self,
+        limit: usize,
+        already_eligible: bool,
+    ) -> (usize, bool) {
+        for admitted in 0..limit {
+            if !already_eligible && !self.normal_request_admission_allowed() {
+                return (admitted, false);
+            }
+            let Some(envelope) = self.requests_rx.try_recv().ok() else {
+                return (admitted, false);
+            };
+            let stop_batch = is_disconnect_request(&envelope.request);
+            self.queued.push_back(envelope);
+            if stop_batch {
+                return (admitted + 1, false);
+            }
+        }
+        (limit, true)
+    }
+
+    fn admit_normal_request_batch(&mut self, first: RequestEnvelope, replay_limit: Option<usize>) {
         let stop_batch = is_disconnect_request(&first.request);
         self.queued.push_back(first);
-        if stop_batch || !self.normal_request_admission_allowed() && self.pending.is_empty() {
+        if stop_batch {
             return;
         }
 
-        for _ in 1..self.mqtt_options.max_request_batch.max(1) {
+        let followups = self.mqtt_options.max_request_batch.saturating_sub(1);
+        let followups = if let Some(replay_limit) = replay_limit {
+            // Poll waiting controls before reading fresh publishes.
+            let reserved = usize::from(self.deferred_control_requests != 0);
+            followups
+                .min(self.pending.len() - reserved)
+                .min(replay_limit - 1)
+        } else if self.normal_request_admission_allowed() {
+            followups
+        } else {
+            return;
+        };
+        for _ in 0..followups {
             let Some(envelope) = Self::try_next_request(
                 &mut self.pending,
+                &mut self.pending_wait_started,
                 &self.requests_rx,
                 self.mqtt_options.pending_throttle,
-            )
-            .await
-            else {
+            ) else {
                 break;
             };
             let stop_batch = is_disconnect_request(&envelope.request);
@@ -2111,6 +2234,7 @@ impl EventLoop {
             request,
             notice,
             replay,
+            ..
         } = envelope;
 
         #[cfg(not(feature = "ordered-shutdown"))]
@@ -2178,6 +2302,7 @@ impl EventLoop {
             notice,
             replay,
             meta,
+            ..
         } = envelope;
 
         #[cfg(feature = "ordered-shutdown")]
@@ -2496,19 +2621,49 @@ impl EventLoop {
         adaptive.clamp(1, MAX_READ_BATCH_SIZE)
     }
 
-    async fn try_next_request(
+    fn pending_request_delay(
+        envelope: &RequestEnvelope,
+        wait_started: &mut Option<Instant>,
+        throttle: Duration,
+    ) -> Duration {
+        if throttle.is_zero() || envelope.replay_delay != ReplayDelay::Apply {
+            return Duration::ZERO;
+        }
+
+        let started = wait_started.get_or_insert_with(Instant::now);
+        throttle.saturating_sub(started.elapsed())
+    }
+
+    async fn next_pending_request(
         pending: &mut VecDeque<RequestEnvelope>,
+        wait_started: &mut Option<Instant>,
+        throttle: Duration,
+    ) -> Option<RequestEnvelope> {
+        let envelope = pending.front()?;
+        let remaining = Self::pending_request_delay(envelope, wait_started, throttle);
+        if remaining.is_zero() {
+            tokio::task::consume_budget().await;
+        } else {
+            time::sleep(remaining).await;
+        }
+        // A cancelled poll leaves both the request and its wait start in place.
+        *wait_started = None;
+        pending.pop_front()
+    }
+
+    fn try_next_request(
+        pending: &mut VecDeque<RequestEnvelope>,
+        wait_started: &mut Option<Instant>,
         rx: &Receiver<RequestEnvelope>,
         pending_throttle: Duration,
     ) -> Option<RequestEnvelope> {
-        if !pending.is_empty() {
-            if pending_throttle.is_zero() {
-                tokio::task::yield_now().await;
-            } else {
-                time::sleep(pending_throttle).await;
+        if let Some(envelope) = pending.front() {
+            if !Self::pending_request_delay(envelope, wait_started, pending_throttle).is_zero()
+                || tokio::task::consume_budget().now_or_never().is_none()
+            {
+                return None;
             }
-            // We must call .pop_front() AFTER sleep() otherwise we would have
-            // advanced the iterator but the future might be canceled before return
+            *wait_started = None;
             return pending.pop_front();
         }
 
@@ -2523,25 +2678,19 @@ impl EventLoop {
 
     async fn next_request(
         pending: &mut VecDeque<RequestEnvelope>,
+        wait_started: &mut Option<Instant>,
         rx: &Receiver<RequestEnvelope>,
         pending_throttle: Duration,
     ) -> Result<RequestEnvelope, ConnectionError> {
-        if pending.is_empty() {
-            rx.recv_async()
-                .await
-                .map_err(|_| ConnectionError::RequestsDone)
-        } else {
-            if pending_throttle.is_zero() {
-                tokio::task::yield_now().await;
-            } else {
-                time::sleep(pending_throttle).await;
-            }
-            // We must call .pop_front() AFTER sleep() otherwise we would have
-            // advanced the iterator but the future might be canceled before return
-            Ok(pending
-                .pop_front()
-                .expect("pending queue was checked as non-empty"))
+        if let Some(envelope) =
+            Self::next_pending_request(pending, wait_started, pending_throttle).await
+        {
+            return Ok(envelope);
         }
+
+        rx.recv_async()
+            .await
+            .map_err(|_| ConnectionError::RequestsDone)
     }
 }
 
@@ -2971,6 +3120,476 @@ mod response_write_tests;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn unthrottled_replay_reserves_the_waiting_disconnect() {
+        let mut options = MqttOptions::new("unthrottled-disconnect", "localhost");
+        options.set_keep_alive(0).set_max_request_batch(1);
+        let (client, mut eventloop) = crate::AsyncClient::builder(options).capacity(4).build();
+        eventloop
+            .pending
+            .push_back(RequestEnvelope::plain(Request::Publish(publish(
+                QoS::AtMostOnce,
+            ))));
+        let (socket, _peer) = tokio::io::duplex(1024);
+        eventloop.network = Some(Network::new(socket, 1024, 1024));
+        client
+            .try_disconnect_with(crate::DisconnectOptions::graceful_with_timeout(
+                Duration::from_secs(1),
+            ))
+            .unwrap();
+
+        assert!(matches!(
+            eventloop.select().await.unwrap(),
+            Event::Outgoing(Outgoing::Publish(0))
+        ));
+        client
+            .try_publish(
+                "later",
+                vec![1],
+                crate::PublishOptions::new(QoS::AtLeastOnce),
+            )
+            .unwrap();
+        assert!(matches!(
+            time::timeout(Duration::from_secs(2), eventloop.select())
+                .await
+                .unwrap()
+                .unwrap(),
+            Event::Outgoing(Outgoing::Disconnect)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn throttled_control_snapshot_admits_only_one_chunk_before_polling_network() {
+        use tokio::io::AsyncWriteExt;
+
+        const BUFFERED: usize = 2 * MAX_REPLAY_ADMISSIONS_PER_TURN;
+        let mut options = MqttOptions::new("snapshot-budget", "localhost");
+        options
+            .set_keep_alive(0)
+            .set_pending_throttle(Duration::from_secs(5))
+            .set_max_request_batch(BUFFERED);
+        let (client, mut eventloop) = crate::AsyncClient::builder(options)
+            .capacity(BUFFERED)
+            .build();
+        eventloop
+            .pending
+            .push_back(RequestEnvelope::plain(Request::Publish(publish(
+                QoS::AtMostOnce,
+            ))));
+        let (socket, mut peer) = tokio::io::duplex(32 * 1024);
+        eventloop.network = Some(Network::new(socket, 1024, 1024));
+        for _ in 0..BUFFERED {
+            client
+                .try_publish(
+                    "earlier",
+                    vec![1],
+                    crate::PublishOptions::new(QoS::AtMostOnce),
+                )
+                .unwrap();
+        }
+        client
+            .try_disconnect_with(crate::DisconnectOptions::graceful())
+            .unwrap();
+
+        assert!(
+            time::timeout(Duration::from_secs(1), eventloop.select())
+                .await
+                .is_err()
+        );
+        assert_eq!(eventloop.requests_rx.len(), BUFFERED);
+        client
+            .try_publish(
+                "later",
+                vec![2],
+                crate::PublishOptions::new(QoS::AtLeastOnce),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            eventloop.select().await.unwrap(),
+            Event::Outgoing(Outgoing::Publish(0))
+        ));
+
+        tokio::task::unconstrained(async {
+            {
+                let mut select = std::pin::pin!(eventloop.select());
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(select.as_mut().poll(&mut context).is_pending());
+            }
+            assert_eq!(
+                eventloop.requests_rx.len(),
+                BUFFERED - MAX_REPLAY_ADMISSIONS_PER_TURN
+            );
+            client
+                .try_publish(
+                    "later",
+                    vec![2],
+                    crate::PublishOptions::new(QoS::AtLeastOnce),
+                )
+                .unwrap();
+            peer.write_all(&[0xd0, 0]).await.unwrap();
+            for _ in 0..MAX_REPLAY_ADMISSIONS_PER_TURN {
+                assert!(matches!(
+                    eventloop.select().await.unwrap(),
+                    Event::Outgoing(Outgoing::Publish(0))
+                ));
+            }
+            assert!(matches!(
+                eventloop.select().await.unwrap(),
+                Event::Incoming(Packet::PingResp)
+            ));
+            assert_eq!(
+                eventloop.requests_rx.len(),
+                BUFFERED - MAX_REPLAY_ADMISSIONS_PER_TURN + 1
+            );
+
+            for _ in 0..(BUFFERED - MAX_REPLAY_ADMISSIONS_PER_TURN) {
+                assert!(matches!(
+                    eventloop.select().await.unwrap(),
+                    Event::Outgoing(Outgoing::Publish(0))
+                ));
+            }
+            assert!(matches!(
+                eventloop.select().await.unwrap(),
+                Event::Outgoing(Outgoing::Disconnect)
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_disconnect_preserves_eligible_publishes_when_replay_fills_the_window() {
+        use tokio::io::AsyncWriteExt;
+
+        for delay in [Duration::ZERO, Duration::from_millis(50)] {
+            let mut options = MqttOptions::new("graceful-replay-window", "localhost");
+            options
+                .set_inflight(1)
+                .set_keep_alive(0)
+                .set_max_request_batch(1)
+                .set_pending_throttle(delay);
+            let (client, mut eventloop) = crate::AsyncClient::builder(options).capacity(4).build();
+            for _ in 0..2 {
+                client
+                    .try_publish(
+                        "replay",
+                        vec![1],
+                        crate::PublishOptions::new(QoS::AtLeastOnce),
+                    )
+                    .unwrap();
+            }
+            eventloop.clean();
+            let (socket, mut broker) = tokio::io::duplex(1024);
+            eventloop.network = Some(Network::new(socket, 1024, 1024));
+            client
+                .try_publish(
+                    "earlier",
+                    vec![2],
+                    crate::PublishOptions::new(QoS::AtMostOnce),
+                )
+                .unwrap();
+            client
+                .try_disconnect_with(crate::DisconnectOptions::graceful_with_timeout(
+                    Duration::from_secs(1),
+                ))
+                .unwrap();
+
+            assert!(matches!(
+                eventloop.select().await.unwrap(),
+                Event::Outgoing(Outgoing::Publish(1))
+            ));
+            client
+                .try_publish(
+                    "later",
+                    vec![3],
+                    crate::PublishOptions::new(QoS::AtLeastOnce),
+                )
+                .unwrap();
+            assert!(
+                time::timeout(Duration::from_millis(100), eventloop.select())
+                    .await
+                    .is_err()
+            );
+            broker.write_all(&[0x40, 0x02, 0, 1]).await.unwrap();
+
+            let mut sent = vec![1];
+            time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match eventloop.select().await.unwrap() {
+                        Event::Outgoing(Outgoing::Publish(pkid)) => {
+                            sent.push(pkid);
+                            if pkid != 0 {
+                                let [high, low] = pkid.to_be_bytes();
+                                broker.write_all(&[0x40, 0x02, high, low]).await.unwrap();
+                            }
+                        }
+                        Event::Incoming(Packet::PubAck(_)) => {}
+                        Event::Outgoing(Outgoing::Disconnect) => break,
+                        event => panic!("unexpected event: {event:?}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(sent, [1, 2, 0], "throttle {delay:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_disconnect_preserves_its_publish_snapshot_during_replay() {
+        for (buffered_before_disconnect, batch_size) in [(false, 1), (true, 4)] {
+            let mut options = MqttOptions::new("graceful-replay", "localhost");
+            options
+                .set_keep_alive(0)
+                .set_pending_throttle(Duration::from_secs(5))
+                .set_max_request_batch(batch_size);
+            let (client, mut eventloop) = crate::AsyncClient::builder(options).capacity(4).build();
+            let qos0 = crate::PublishOptions::new(QoS::AtMostOnce);
+            client
+                .publish("replay", vec![1], qos0.clone())
+                .await
+                .unwrap();
+            eventloop.clean();
+            let (socket, _peer) = tokio::io::duplex(1024);
+            eventloop.network = Some(Network::new(socket, 1024, 1024));
+            if buffered_before_disconnect {
+                client.publish("earlier", vec![2], qos0).await.unwrap();
+            }
+            client
+                .disconnect_with(crate::DisconnectOptions::graceful_with_timeout(
+                    Duration::from_secs(1),
+                ))
+                .await
+                .unwrap();
+
+            // Let the event loop pick up the disconnect and then cancel the poll
+            // while the older replay request is still throttled.
+            assert!(
+                time::timeout(Duration::from_secs(1), eventloop.select())
+                    .await
+                    .is_err()
+            );
+            client
+                .publish(
+                    "later",
+                    vec![3],
+                    crate::PublishOptions::new(QoS::AtLeastOnce),
+                )
+                .await
+                .unwrap();
+
+            let first = time::timeout(Duration::from_secs(5), eventloop.select())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(first, Event::Outgoing(Outgoing::Publish(0))));
+            if buffered_before_disconnect {
+                let earlier = time::timeout(Duration::from_secs(1), eventloop.select())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(earlier, Event::Outgoing(Outgoing::Publish(0))));
+            }
+            let disconnect = time::timeout(Duration::from_secs(2), eventloop.select())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(disconnect, Event::Outgoing(Outgoing::Disconnect)));
+        }
+    }
+
+    #[test]
+    fn replay_yields_and_polls_network_outside_a_tokio_task() {
+        use tokio::io::AsyncWriteExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let backlog = 2 * MAX_REPLAY_ADMISSIONS_PER_TURN;
+        for batch_size in [1, backlog] {
+            let mut options = MqttOptions::new("external-replay-poll", "localhost");
+            options
+                .set_inflight(1)
+                .set_keep_alive(0)
+                .set_max_request_batch(batch_size);
+            let (mut eventloop, _sender) = EventLoop::new_for_async_client(options, 1);
+            let (socket, mut peer) = tokio::io::duplex(1024);
+            eventloop.network = Some(Network::new(socket, 1024, 1024));
+            eventloop
+                .state
+                .handle_outgoing_packet(Request::Publish(publish(QoS::AtLeastOnce)))
+                .unwrap();
+            eventloop.state.events.clear();
+            eventloop.pending.extend(
+                (0..backlog)
+                    .map(|_| RequestEnvelope::plain(Request::Publish(publish(QoS::AtLeastOnce)))),
+            );
+
+            let event = {
+                let mut select = std::pin::pin!(eventloop.select());
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(select.as_mut().poll(&mut context).is_pending());
+                peer.write_all(&[0x40, 0x02, 0x00, 0x01])
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+                select
+                    .as_mut()
+                    .now_or_never()
+                    .expect("the socket should be polled before admitting another replay batch")
+                    .unwrap()
+            };
+            assert!(matches!(event, Event::Incoming(Packet::PubAck(ack)) if ack.pkid == 1));
+            assert_eq!(
+                eventloop.pending.len(),
+                backlog - MAX_REPLAY_ADMISSIONS_PER_TURN
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admits_subscribe_during_throttled_replay_on_zero_capacity_channel() {
+        for (use_try, batch_size) in [(true, 1), (false, 4)] {
+            let mut options = MqttOptions::new("replay-control-admission", "localhost");
+            options
+                .set_keep_alive(0)
+                .set_pending_throttle(Duration::from_secs(5))
+                .set_max_request_batch(batch_size);
+            let (client, mut eventloop) = crate::AsyncClient::builder(options).capacity(0).build();
+            for _ in 0..2 {
+                eventloop
+                    .state
+                    .handle_outgoing_packet(Request::Publish(publish(QoS::AtLeastOnce)))
+                    .unwrap();
+            }
+            eventloop.clean();
+            eventloop.state.events.clear();
+            let (socket, _peer) = tokio::io::duplex(1024);
+            eventloop.network = Some(Network::new(socket, 1024, 1024));
+
+            let (first_event, ()) = tokio::join!(
+                biased;
+                eventloop.select(),
+                async {
+                    if use_try {
+                        client.try_subscribe("control", QoS::AtMostOnce).unwrap();
+                    } else {
+                        time::timeout(
+                            Duration::from_secs(1),
+                            client.subscribe("control", QoS::AtMostOnce),
+                        )
+                        .await
+                        .expect("subscribe should be admitted during the replay delay")
+                        .unwrap();
+                    }
+                }
+            );
+            assert!(matches!(
+                first_event.unwrap(),
+                Event::Outgoing(Outgoing::Publish(1))
+            ));
+            assert!(matches!(
+                eventloop.select().await.unwrap(),
+                Event::Outgoing(Outgoing::Publish(2))
+            ));
+            let control = time::timeout(Duration::from_secs(1), eventloop.select())
+                .await
+                .expect("a fresh control should have no replay delay of its own")
+                .unwrap();
+            assert!(matches!(control, Event::Outgoing(Outgoing::Subscribe(_))));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_publish_batch_lets_subscribe_bypass_blocked_replay() {
+        let mut options = MqttOptions::new("replay-control", "localhost");
+        options
+            .set_inflight(1)
+            .set_keep_alive(0)
+            .set_max_request_batch(4);
+        let (mut eventloop, requests, controls, _immediate) =
+            EventLoop::new_for_async_client_with_capacity(
+                options,
+                RequestChannelCapacity::Bounded(4),
+            );
+        let (client, _peer) = tokio::io::duplex(1024);
+        eventloop.network = Some(Network::new(client, 1024, 1024));
+        eventloop
+            .state
+            .handle_outgoing_packet(Request::Publish(publish(QoS::AtLeastOnce)))
+            .unwrap();
+        eventloop.state.events.clear();
+        for _ in 0..2 {
+            eventloop
+                .pending
+                .push_back(RequestEnvelope::plain(Request::Publish(publish(
+                    QoS::AtLeastOnce,
+                ))));
+        }
+        requests
+            .try_send(RequestEnvelope::plain(Request::Publish(publish(
+                QoS::AtMostOnce,
+            ))))
+            .unwrap();
+        controls
+            .try_send(RequestEnvelope::plain(Request::Subscribe(Subscribe::new(
+                "control",
+                QoS::AtMostOnce,
+            ))))
+            .unwrap();
+
+        let event = time::timeout(Duration::from_secs(1), eventloop.select())
+            .await
+            .expect("SUBSCRIBE should be sent without a PUBACK")
+            .unwrap();
+        assert!(matches!(event, Event::Outgoing(Outgoing::Subscribe(_))));
+        assert_eq!(eventloop.requests_rx.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn blocked_replay_yields_even_when_admitting_a_large_batch() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut options = MqttOptions::new("replay-budget", "localhost");
+        options
+            .set_inflight(1)
+            .set_keep_alive(0)
+            .set_max_request_batch(4096);
+        let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        eventloop.network = Some(Network::new(socket, 1024, 1024));
+        eventloop
+            .state
+            .handle_outgoing_packet(Request::Publish(publish(QoS::AtLeastOnce)))
+            .unwrap();
+        eventloop.state.events.clear();
+        for _ in 0..2048 {
+            eventloop
+                .pending
+                .push_back(RequestEnvelope::plain(Request::Publish(publish(
+                    QoS::AtLeastOnce,
+                ))));
+        }
+        tokio::spawn(async move {
+            {
+                let mut poll = std::pin::pin!(eventloop.select());
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(poll.as_mut().poll(&mut context).is_pending());
+            }
+            assert!(!eventloop.pending.is_empty());
+            assert!(!eventloop.queued.is_empty());
+            assert_eq!(eventloop.state.inflight(), 1);
+
+            // The peer can release the window while replay still has work left.
+            peer.write_all(&[0x40, 0x02, 0x00, 0x01]).await.unwrap();
+            assert!(matches!(eventloop.select().await.unwrap(),
+                Event::Incoming(Packet::PubAck(ack)) if ack.pkid == 1));
+        })
+        .await
+        .unwrap();
+    }
+
     use super::*;
     use crate::mqttbytes::QoS;
     use crate::{
@@ -3611,7 +4230,12 @@ mod tests {
                 ))));
         }
 
-        assert!(eventloop.handle_ready_requests().await.unwrap());
+        assert!(
+            eventloop
+                .handle_ready_requests(&mut SchedulerScan::default())
+                .await
+                .unwrap()
+        );
         let checkpoints = store.history();
         assert_eq!(checkpoints.len(), 3);
         let publishes: Vec<_> = checkpoints
@@ -3715,7 +4339,10 @@ mod tests {
                 ))));
         }
 
-        eventloop.handle_ready_requests().await.unwrap();
+        eventloop
+            .handle_ready_requests(&mut SchedulerScan::default())
+            .await
+            .unwrap();
 
         let observed = observed.lock().unwrap();
         assert!(!observed.is_empty());
@@ -5116,6 +5743,7 @@ mod tests {
 
         let request = EventLoop::next_request(
             &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
             &eventloop.requests_rx,
             Duration::ZERO,
         )
@@ -5125,6 +5753,7 @@ mod tests {
 
         let err = EventLoop::next_request(
             &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
             &eventloop.requests_rx,
             Duration::ZERO,
         )
@@ -5133,23 +5762,118 @@ mod tests {
         assert!(matches!(err, ConnectionError::RequestsDone));
     }
 
-    #[tokio::test]
-    async fn next_request_is_cancellation_safe_for_pending_queue() {
+    #[tokio::test(start_paused = true)]
+    async fn pending_throttle_survives_cancellation_and_resets_when_replay_is_rebuilt() {
         let options = MqttOptions::new("test-client", "localhost");
-        let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
+        let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 2);
         push_pending(&mut eventloop, Request::PingReq);
+        push_pending(&mut eventloop, Request::PingResp);
+        let throttle = Duration::from_millis(100);
 
         let delayed = EventLoop::next_request(
             &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
             &eventloop.requests_rx,
-            Duration::from_millis(50),
+            throttle,
         );
-        let timed_out = time::timeout(Duration::from_millis(5), delayed).await;
+        assert!(
+            time::timeout(Duration::from_millis(70), delayed)
+                .await
+                .is_err()
+        );
 
-        assert!(timed_out.is_err());
+        time::advance(Duration::from_millis(31)).await;
+        let request = EventLoop::try_next_request(
+            &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
+            &eventloop.requests_rx,
+            throttle,
+        )
+        .expect("batch admission should use the elapsed delay");
+        assert!(matches!(request.request, Request::PingReq));
+
+        let delayed = EventLoop::next_request(
+            &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
+            &eventloop.requests_rx,
+            throttle,
+        );
+        assert!(
+            time::timeout(Duration::from_millis(70), delayed)
+                .await
+                .is_err()
+        );
+
+        eventloop.clean();
+        let delayed = EventLoop::next_request(
+            &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
+            &eventloop.requests_rx,
+            throttle,
+        );
+        assert!(
+            time::timeout(Duration::from_millis(50), delayed)
+                .await
+                .is_err()
+        );
         assert!(matches!(
             pending_front_request(&eventloop),
-            Some(Request::PingReq)
+            Some(Request::PingResp)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_sends_the_ready_publish_while_the_next_pending_publish_is_throttled() {
+        let mut options = MqttOptions::new("batch-throttle", "localhost");
+        options
+            .set_pending_throttle(Duration::from_millis(100))
+            .set_max_request_batch(2);
+        let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 2);
+        for _ in 0..2 {
+            push_pending(&mut eventloop, Request::Publish(publish(QoS::AtMostOnce)));
+        }
+        let (socket, _broker) = tokio::io::duplex(1024);
+        eventloop.network = Some(Network::new(socket, 1024, 1024));
+        let event = time::timeout(Duration::from_millis(150), eventloop.select())
+            .await
+            .expect("the first PUBLISH should not wait for the next batch item")
+            .unwrap();
+        assert!(matches!(event, Event::Outgoing(Outgoing::Publish(0))));
+        assert_eq!(eventloop.pending.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_control_stays_behind_unthrottled_replay_with_network_traffic() {
+        use tokio::io::AsyncWriteExt;
+
+        let options = MqttOptions::new("pending-ready", "localhost");
+        let (mut eventloop, _requests, controls, _immediate) =
+            EventLoop::new_for_async_client_with_capacity(
+                options,
+                RequestChannelCapacity::Bounded(2),
+            );
+        push_pending(&mut eventloop, Request::Publish(publish(QoS::AtMostOnce)));
+        controls
+            .try_send(RequestEnvelope::plain(Request::Subscribe(Subscribe::new(
+                "probe",
+                QoS::AtMostOnce,
+            ))))
+            .unwrap();
+        let (socket, mut broker) = tokio::io::duplex(1024);
+        broker.write_all(&[0xd0, 0x00]).await.unwrap();
+        eventloop.network = Some(Network::new(socket, 1024, 1024));
+
+        assert!(matches!(
+            eventloop.select().await.unwrap(),
+            Event::Outgoing(Outgoing::Publish(0))
+        ));
+        assert!(matches!(
+            eventloop.select().await.unwrap(),
+            Event::Outgoing(Outgoing::Subscribe(_))
+        ));
+        assert!(matches!(
+            eventloop.select().await.unwrap(),
+            Event::Incoming(Packet::PingResp)
         ));
     }
 
@@ -5162,6 +5886,7 @@ mod tests {
 
         let first = EventLoop::next_request(
             &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
             &eventloop.requests_rx,
             Duration::ZERO,
         )
@@ -5171,12 +5896,11 @@ mod tests {
 
         let delayed = EventLoop::try_next_request(
             &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
             &eventloop.requests_rx,
             Duration::from_millis(50),
         );
-        let timed_out = time::timeout(Duration::from_millis(5), delayed).await;
-
-        assert!(timed_out.is_err());
+        assert!(delayed.is_none());
         assert!(matches!(
             pending_front_request(&eventloop),
             Some(Request::Disconnect(_))
@@ -5192,16 +5916,12 @@ mod tests {
             .await
             .unwrap();
 
-        let received = time::timeout(
-            Duration::from_millis(20),
-            EventLoop::try_next_request(
-                &mut eventloop.pending,
-                &eventloop.requests_rx,
-                Duration::from_secs(1),
-            ),
-        )
-        .await
-        .unwrap();
+        let received = EventLoop::try_next_request(
+            &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
+            &eventloop.requests_rx,
+            Duration::from_secs(1),
+        );
 
         assert!(matches!(
             received,
@@ -5224,6 +5944,7 @@ mod tests {
 
         let first = EventLoop::next_request(
             &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
             &eventloop.requests_rx,
             Duration::ZERO,
         )
@@ -5234,6 +5955,7 @@ mod tests {
 
         let second = EventLoop::next_request(
             &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
             &eventloop.requests_rx,
             Duration::ZERO,
         )
@@ -5268,6 +5990,7 @@ mod tests {
 
         let first = EventLoop::next_request(
             &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
             &eventloop.requests_rx,
             Duration::ZERO,
         )
@@ -5277,6 +6000,7 @@ mod tests {
 
         let second = EventLoop::next_request(
             &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
             &eventloop.requests_rx,
             Duration::ZERO,
         )
@@ -5289,6 +6013,7 @@ mod tests {
 
         let third = EventLoop::next_request(
             &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
             &eventloop.requests_rx,
             Duration::ZERO,
         )
@@ -5597,6 +6322,60 @@ mod tests {
             notice.wait_async().await.unwrap_err(),
             PublishNoticeError::SessionReset
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_only_drain_preserves_buffered_publishes_in_a_control_snapshot() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut options = MqttOptions::new("pending-only-drain", "localhost");
+        options
+            .set_keep_alive(0)
+            .set_pending_throttle(Duration::from_secs(5));
+        let (client, mut eventloop) = crate::AsyncClient::builder(options).capacity(4).build();
+        eventloop
+            .pending
+            .push_back(RequestEnvelope::plain(Request::Publish(publish(
+                QoS::AtMostOnce,
+            ))));
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        eventloop.network = Some(Network::new(socket, 1024, 1024));
+        let notice = client
+            .try_publish_tracked(
+                "buffered",
+                vec![1],
+                crate::PublishOptions::new(QoS::AtLeastOnce),
+            )
+            .unwrap();
+        client
+            .try_disconnect_with(crate::DisconnectOptions::graceful())
+            .unwrap();
+        assert!(
+            time::timeout(Duration::from_secs(1), eventloop.select())
+                .await
+                .is_err()
+        );
+
+        assert_eq!(eventloop.deferred_control_requests, 1);
+        let pending_before = eventloop.pending_len();
+        assert_eq!(pending_before, 2);
+        assert_eq!(
+            eventloop.drain_pending_as_failed(NoticeFailureReason::SessionReset),
+            pending_before
+        );
+        assert!(eventloop.pending_is_empty());
+        assert_eq!(eventloop.deferred_control_requests, 0);
+        assert_eq!(eventloop.requests_rx.len(), 1);
+        assert!(matches!(
+            eventloop.select().await.unwrap(),
+            Event::Outgoing(Outgoing::Publish(1))
+        ));
+        peer.write_all(&[0x40, 0x02, 0x00, 0x01]).await.unwrap();
+        assert!(matches!(
+            eventloop.select().await.unwrap(),
+            Event::Incoming(Packet::PubAck(ack)) if ack.pkid == 1
+        ));
+        notice.wait_completion_async().await.unwrap();
     }
 
     #[tokio::test]

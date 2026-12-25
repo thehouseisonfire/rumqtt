@@ -535,6 +535,17 @@
   On resume, older PUBRELs go out before a QoS 2 PUBLISH can trigger a newer one.
   Discarding queued PUBRELs clears their replay markers in linear time while
   keeping their packet IDs reserved for the session.
+- Rust MQTT 3.1.1 and MQTT 5 clients retain progress towards the pending-request
+  throttle deadline while processing incoming packets and keepalive events.
+  Control admission and batch filling yield to network and keepalive polling
+  when the next pending request is still throttled. Immediate replay also
+  yields cooperatively when admitting large backlogs of blocked publishes. Replay
+  batches also give waiting controls a turn before taking fresh publishes.
+  Controls can be admitted during replay at any throttle setting. A graceful
+  disconnect stays ahead of publishes submitted while it waits for replay.
+  Eligible buffered publishes are admitted in bounded chunks and keep their
+  place when replay fills the send window.
+  Large replay backlogs yield even when polled outside a Tokio task.
 
 - Rust MQTT 5 client: Pack outstanding QoS 1 and QoS 2 publishes into compact
   storage indexed by packet ID. Idle and QoS 0-only clients allocate no publish
