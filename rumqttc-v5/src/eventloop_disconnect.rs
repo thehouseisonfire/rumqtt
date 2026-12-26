@@ -144,8 +144,35 @@ impl EventLoop {
             }
             error => crate::DisconnectNoticeError::Transport(Arc::new(error)),
         };
+        // Close admission before checking for immediate requests accepted during this poll.
         gate.terminate();
+        let aborted_redirect = matches!(reason, crate::DisconnectNoticeError::Redirected);
+        let reason = if aborted_redirect && self.immediate_disconnect_requested() {
+            crate::DisconnectNoticeError::SupersededByImmediate
+        } else if aborted_redirect && self.ensure_ordered_deadline().is_err() {
+            crate::DisconnectNoticeError::DisconnectTimeout
+        } else {
+            reason
+        };
+        let immediate = aborted_redirect
+            && matches!(reason, crate::DisconnectNoticeError::SupersededByImmediate);
         self.finish_ordered(Err(reason.clone()));
+        if aborted_redirect {
+            // An isolated rollback clears the target's requests and restores the origin's.
+            if immediate
+                && self
+                    .active_redirect
+                    .as_ref()
+                    .is_some_and(|redirect| !redirect.session_preserved)
+            {
+                self.discard_shutdown_work(true);
+            }
+            if let Err(error) = self.rollback_redirect() {
+                log::warn!(
+                    "failed to restore the redirect origin during ordered shutdown: {error}"
+                );
+            }
+        }
         self.shutdown_phase = if matches!(reason, crate::DisconnectNoticeError::DisconnectTimeout) {
             crate::ShutdownPhase::TimedOut
         } else {
@@ -155,12 +182,16 @@ impl EventLoop {
         self.keepalive_timeout = None;
         self.keepalive_scan_deadline = None;
         self.pending_disconnect = None;
-        self.discard_shutdown_work(false);
+        self.discard_shutdown_work(immediate);
         self.disconnect_complete = true;
         let preserve_deferred_events = self.pending_connection_error.take().is_some();
         let checkpoint_required = matches!(reason, crate::DisconnectNoticeError::DisconnectTimeout)
             && self.session_store.loaded;
-        let mut error = ConnectionError::OrderedDisconnect(reason);
+        let mut error = if immediate {
+            ConnectionError::RequestsDone
+        } else {
+            ConnectionError::OrderedDisconnect(reason)
+        };
         if checkpoint_required {
             self.prepare_terminal_checkpoint();
             if let Some(checkpoint) = self.terminal_checkpoint.as_mut()

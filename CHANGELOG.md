@@ -535,6 +535,14 @@
   On resume, older PUBRELs go out before a QoS 2 PUBLISH can trigger a newer one.
   Discarding queued PUBRELs clears their replay markers in linear time while
   keeping their packet IDs reserved for the session.
+- Rust MQTT 5 keeps subscription requests collected during a session-preserving
+  redirect behind the existing replay backlog. Fresh subscription requests skip
+  the replay delay once the target confirms session resumption and they reach
+  the front of the queue. Ordered shutdown can still flush DISCONNECT after a
+  fresh CONNACK when only unsent redirect controls are discarded. An ordered
+  shutdown admitted during the redirect policy callback blocks the redirect.
+  An immediate disconnect supersedes it, an expired deadline reports
+  `DisconnectTimeout`, and a live fence reports `Redirected`.
 - Rust MQTT 3.1.1 and MQTT 5 clients retain progress towards the pending-request
   throttle deadline while processing incoming packets and keepalive events.
   Control admission and batch filling yield to network and keepalive polling

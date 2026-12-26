@@ -100,9 +100,16 @@ Nonzero MQTT 5 expiry preserves replay state; zero expiry clears it.
 
 Recoverable transport loss can reconnect using a persistent session while the
 same event loop and deadline remain alive. Earlier replayable work stays before
-the fence. Clean-session loss, reset, redirect, unavailable replay, protocol
-failure, or ambiguous unflushed QoS 0 work fail the shutdown instead of silently
-downgrading its guarantee. Fences and their completion senders are never persisted:
+the fence. Losing publishes covered by the fence fails shutdown. An explicit
+session reset, a redirect during shutdown, unavailable replay, a protocol
+failure, or ambiguous unflushed QoS 0 work also fails shutdown.
+
+When the MQTT 5 client admits an ordered disconnect after resolving a redirect,
+a fresh CONNACK can discard unsent controls collected during that redirect. If
+those controls are the only work discarded, DISCONNECT can still flush. Tracked
+control notices report the session reset separately.
+
+Fences and their completion senders are never persisted:
 session checkpoints are MQTT recovery state, not a durable application outbox.
 
 Normal DISCONNECT can suppress a Will only when the server receives and processes

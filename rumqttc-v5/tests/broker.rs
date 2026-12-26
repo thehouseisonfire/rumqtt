@@ -272,8 +272,7 @@ impl Broker {
         self.framed.write(packet).await.unwrap();
     }
 
-    #[cfg(feature = "ordered-shutdown")]
-    #[allow(dead_code)] // Used by the ordered-disconnect integration target.
+    #[allow(dead_code)] // Used by the reliability and ordered-disconnect integration targets.
     pub async fn send_packet(&mut self, packet: Packet) {
         self.framed.write(packet).await.unwrap();
     }

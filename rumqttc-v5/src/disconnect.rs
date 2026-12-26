@@ -201,6 +201,7 @@ pub struct RequestMeta {
     pub sequence: u64,
     pub closing: bool,
     pub invalid_timeout: bool,
+    pub(crate) staged_redirect_control: bool,
     pub deadline: Option<Instant>,
     pub completion: Option<Arc<Completion>>,
 }
@@ -210,6 +211,7 @@ impl RequestMeta {
             sequence: 0,
             closing: false,
             invalid_timeout: false,
+            staged_redirect_control: false,
             deadline: None,
             completion: None,
         }

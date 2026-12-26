@@ -117,7 +117,14 @@ impl PollSource {
 enum ReplayDelay {
     Apply,
     Skip,
+    RedirectControl,
     DeferredControl { buffered_requests_eligible: bool },
+}
+
+impl ReplayDelay {
+    const fn needs_alias_repair(self) -> bool {
+        matches!(self, Self::Skip | Self::DeferredControl { .. })
+    }
 }
 
 #[derive(Debug)]
@@ -1243,7 +1250,7 @@ impl EventLoop {
         let repair_pending = self
             .pending
             .iter()
-            .any(|envelope| envelope.replay_delay != ReplayDelay::Apply);
+            .any(|envelope| envelope.replay_delay.needs_alias_repair());
         #[cfg(feature = "ordered-shutdown")]
         let repair_pending = repair_pending || self.requests_rx.gate().has_fence();
         if !repair_pending {
@@ -1251,7 +1258,7 @@ impl EventLoop {
         }
         let mut pending = std::mem::take(&mut self.pending);
         pending.retain(|envelope| {
-            envelope.replay_delay == ReplayDelay::Apply
+            !envelope.replay_delay.needs_alias_repair()
                 || should_replay_after_reconnect(&envelope.request)
         });
         pending
@@ -1415,7 +1422,9 @@ impl EventLoop {
         mut envelope: RequestEnvelope,
         replay_topic_aliases: &mut std::collections::HashMap<u16, bytes::Bytes>,
     ) {
-        envelope.replay_delay = ReplayDelay::Apply;
+        if envelope.replay_delay.needs_alias_repair() {
+            envelope.replay_delay = ReplayDelay::Apply;
+        }
         // Cleanup can reject queued publishes before normal request handling observes them.
         // Attach their observation first so replay rejection also fails ordered shutdown.
         #[cfg(feature = "ordered-shutdown")]
@@ -1713,9 +1722,14 @@ impl EventLoop {
 
     fn reset_session_state_internal(&mut self, store_reset: SessionStoreResetAction) {
         self.reconnect_topic_aliases = None;
+        // Fresh controls staged during a redirect are outside the publish fence.
         #[cfg(feature = "ordered-shutdown")]
         if self.requests_rx.gate().has_fence()
-            && (!self.pending.is_empty() || self.ordered_packet.is_some())
+            && (self.ordered_packet.is_some()
+                || self
+                    .pending
+                    .iter()
+                    .any(|envelope| !envelope.meta.staged_redirect_control))
         {
             self.finish_ordered(Err(crate::DisconnectNoticeError::SessionReset));
             self.requests_rx.gate().terminate();
@@ -2116,12 +2130,24 @@ impl EventLoop {
             return true;
         }
 
-        let control_requests: Vec<_> = self.control_requests_rx.drain().collect();
-        let requested = control_requests
-            .iter()
-            .any(|envelope| is_graceful_disconnect_request(&envelope.request));
-        for envelope in control_requests {
-            self.queued.push_back(envelope);
+        let mut requested = false;
+        for mut envelope in self.control_requests_rx.drain() {
+            requested |= is_graceful_disconnect_request(&envelope.request);
+            match envelope.request {
+                // Manual ACKs keep the existing control path.
+                Request::PubAck(_) | Request::PubRec(_) => self.queued.push_back(envelope),
+                Request::Subscribe(_) | Request::Unsubscribe(_) | Request::Auth(_)
+                    if !envelope.replay =>
+                {
+                    envelope.replay_delay = ReplayDelay::RedirectControl;
+                    #[cfg(feature = "ordered-shutdown")]
+                    {
+                        envelope.meta.staged_redirect_control = true;
+                    }
+                    self.pending.push_back(envelope);
+                }
+                _ => self.pending.push_back(envelope),
+            }
         }
         requested
     }
@@ -2140,6 +2166,23 @@ impl EventLoop {
         let graceful = self.graceful_disconnect_requested();
         let immediate = self.immediate_disconnect_requested();
         graceful || immediate
+    }
+
+    fn finish_redirect_controls(&mut self, session_resumed: bool) {
+        for envelope in &mut self.pending {
+            if envelope.replay_delay == ReplayDelay::RedirectControl {
+                // Only fresh subscription changes get an exemption on the resumed connection.
+                envelope.replay_delay = if session_resumed
+                    && matches!(
+                        envelope.request,
+                        Request::Subscribe(_) | Request::Unsubscribe(_)
+                    ) {
+                    ReplayDelay::Skip
+                } else {
+                    ReplayDelay::Apply
+                };
+            }
+        }
     }
 
     fn finish_redirected_shutdown(&mut self) -> ConnectionError {
@@ -2334,18 +2377,22 @@ impl EventLoop {
         preserve_session
     }
 
+    fn rollback_redirect(&mut self) -> Result<(), SessionRestoreError> {
+        self.last_redirect_diagnostics = Some(self.diagnostics().redirect);
+        self.finish_redirect_controls(false);
+        self.restore_redirect_origin()?;
+        self.observe_configuration_route();
+        Ok(())
+    }
+
     fn redirect_failure(
         &mut self,
         outcome: RedirectOutcome,
         failure: RedirectFailure,
     ) -> ConnectionError {
-        self.last_redirect_diagnostics = Some(self.diagnostics().redirect);
-        if self.active_redirect.is_some()
-            && let Err(error) = self.restore_redirect_origin()
-        {
+        if let Err(error) = self.rollback_redirect() {
             return error.into();
         }
-        self.observe_configuration_route();
         RedirectError { outcome, failure }.into()
     }
 
@@ -2423,6 +2470,10 @@ impl EventLoop {
             session_expiry_interval: self.options.session_expiry_interval(),
         };
         let decision = policy.decide(&context);
+        #[cfg(feature = "ordered-shutdown")]
+        if self.requests_rx.gate().has_fence() {
+            return Err(crate::DisconnectNoticeError::Redirected.into());
+        }
         if self.pending_redirect_shutdown || self.redirect_shutdown_requested() {
             return Err(self.finish_redirected_shutdown());
         }
@@ -2667,6 +2718,10 @@ impl EventLoop {
             }
 
             let error = result.expect_err("an unsuccessful redirect attempt has an error");
+            #[cfg(feature = "ordered-shutdown")]
+            if matches!(&error, ConnectionError::OrderedDisconnect(_)) {
+                return Err(error);
+            }
             let terminal_failure = crate::TerminalTransportError::find(&error).is_some();
             #[cfg(feature = "use-rustls-no-provider")]
             let terminal_failure = terminal_failure || {
@@ -2806,7 +2861,9 @@ impl EventLoop {
         let session_diagnostics = reconciliation.diagnostics(connack.session_present);
         self.connack_session = Some(session_diagnostics);
 
-        self.record_established_redirect();
+        self.record_established_redirect(
+            !reconciliation.is_fresh() && !self.broker_only_session_resume,
+        );
 
         if self.keepalive_timeout.is_none() && !self.effective_keep_alive.is_zero() {
             self.keepalive_timeout = Some(Box::pin(time::sleep(self.effective_keep_alive)));
@@ -2852,11 +2909,13 @@ impl EventLoop {
         Err(failure.error)
     }
 
-    fn record_established_redirect(&mut self) {
+    fn record_established_redirect(&mut self, session_resumed: bool) {
         if let Some(active) = self.active_redirect.as_mut() {
+            let first_connection = !active.established;
             active.established = true;
-        }
-        if self.active_redirect.is_some() {
+            if first_connection {
+                self.finish_redirect_controls(session_resumed);
+            }
             self.last_redirect_diagnostics = Some(self.diagnostics().redirect);
         }
         if self
@@ -4361,7 +4420,12 @@ impl EventLoop {
         wait_started: &mut Option<Instant>,
         throttle: Duration,
     ) -> Duration {
-        if throttle.is_zero() || envelope.replay_delay != ReplayDelay::Apply {
+        if throttle.is_zero()
+            || matches!(
+                envelope.replay_delay,
+                ReplayDelay::Skip | ReplayDelay::DeferredControl { .. }
+            )
+        {
             return Duration::ZERO;
         }
 
@@ -13729,6 +13793,365 @@ mod tests {
             auth_notice.wait_async().await.unwrap_err(),
             crate::notice::AuthNoticeError::Redirected
         );
+    }
+
+    fn subscription_redirect_options(throttle: Duration) -> MqttOptions {
+        let policy =
+            crate::RedirectPolicy::new(std::num::NonZeroUsize::new(1).unwrap(), |context| {
+                RedirectDecision::follow(
+                    RedirectTargetProfile::isolated(
+                        context.references[0].clone(),
+                        Transport::tcp(),
+                    )
+                    .unwrap()
+                    .client_id(RedirectClientId::Reuse)
+                    .session(RedirectSession::Reuse {
+                        store_scope: "shared".into(),
+                    }),
+                )
+            });
+        let mut options = MqttOptions::new("client", "primary.example");
+        options
+            .set_clean_start(false)
+            .set_session_expiry_interval(Some(60))
+            .set_session_store_scope("shared")
+            .set_pending_throttle(throttle)
+            .set_redirect_policy(policy);
+        options
+    }
+
+    async fn connect_to_resumed_redirect(eventloop: &mut EventLoop) -> DuplexStream {
+        let (peer_tx, peer_rx) = flume::bounded(1);
+        eventloop.options.set_socket_connector(move |_, _| {
+            let peer_tx = peer_tx.clone();
+            async move {
+                let (socket, peer) = tokio::io::duplex(1024);
+                peer_tx.try_send(peer).unwrap();
+                Ok(socket)
+            }
+        });
+        let (event, peer) = tokio::join!(eventloop.poll(), async {
+            let mut peer = peer_rx.recv_async().await.unwrap();
+            assert_eq!(read_packet_bytes(&mut peer).await[0], 0x10);
+            peer.write_all(&[0x20, 0x03, 0x01, 0x00, 0x00])
+                .await
+                .unwrap();
+            peer
+        });
+        assert!(
+            matches!(event.unwrap(), Event::Incoming(Incoming::ConnAck(connack)) if connack.session_present)
+        );
+        peer
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_preserving_redirect_keeps_fresh_controls_behind_pending_replay() {
+        let throttle = Duration::from_millis(100);
+        let options = subscription_redirect_options(throttle);
+        let (client, mut eventloop) = crate::AsyncClient::builder(options).build();
+        mark_local_session(&mut eventloop);
+        eventloop
+            .state
+            .handle_outgoing_packet(Request::Subscribe(subscribe()))
+            .unwrap();
+        eventloop.clean();
+
+        let _notice = client.try_unsubscribe_tracked("hello/world").unwrap();
+        client
+            .try_manual_ack(crate::ManualAck::PubAck(PubAck::new(7, None)))
+            .unwrap();
+        let outcome = redirect_outcome(
+            RedirectReason::UseAnotherServer,
+            RedirectSource::Disconnect,
+            Some("backup.example"),
+        );
+        assert!(matches!(
+            eventloop
+                .complete_server_redirect(outcome, true)
+                .await
+                .unwrap(),
+            Event::Redirect(_)
+        ));
+        assert!(
+            eventloop
+                .active_redirect
+                .as_ref()
+                .unwrap()
+                .session_preserved
+        );
+
+        let mut broker = connect_to_resumed_redirect(&mut eventloop).await;
+
+        let started = time::Instant::now();
+        assert!(matches!(
+            time::timeout(throttle * 2, eventloop.select())
+                .await
+                .unwrap()
+                .unwrap(),
+            Event::Outgoing(Outgoing::Subscribe(_))
+        ));
+        assert_eq!(read_packet_bytes(&mut broker).await[0], 0x82);
+        assert!(started.elapsed() >= throttle);
+
+        assert!(matches!(
+            time::timeout(throttle / 2, eventloop.select())
+                .await
+                .expect("the fresh UNSUBSCRIBE should skip the replay delay")
+                .unwrap(),
+            Event::Outgoing(Outgoing::Unsubscribe(_))
+        ));
+        assert_eq!(read_packet_bytes(&mut broker).await[0], 0xa2);
+        assert!(eventloop.pending_is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn redirect_collected_subscribe_progresses_during_network_traffic() {
+        let throttle = Duration::from_millis(100);
+        let options = subscription_redirect_options(throttle);
+        let (client, mut eventloop) = crate::AsyncClient::builder(options).build();
+        mark_local_session(&mut eventloop);
+        let _notice = client
+            .try_subscribe_tracked("hello/world", QoS::AtMostOnce)
+            .unwrap();
+        let outcome = redirect_outcome(
+            RedirectReason::UseAnotherServer,
+            RedirectSource::Disconnect,
+            Some("backup.example"),
+        );
+        assert!(matches!(
+            eventloop
+                .complete_server_redirect(outcome, true)
+                .await
+                .unwrap(),
+            Event::Redirect(_)
+        ));
+        let mut broker = connect_to_resumed_redirect(&mut eventloop).await;
+        broker.write_all(&[0xd0, 0x00]).await.unwrap();
+        eventloop.next_poll_source = PollSource::Network;
+        let traffic = tokio::spawn(async move {
+            loop {
+                time::sleep(Duration::from_millis(10)).await;
+                broker.write_all(&[0xd0, 0x00]).await.unwrap();
+            }
+        });
+
+        let outgoing = time::timeout(throttle, async {
+            loop {
+                match eventloop.select().await.unwrap() {
+                    Event::Incoming(Incoming::PingResp) => {}
+                    Event::Outgoing(Outgoing::Subscribe(_)) => break,
+                    event => panic!("unexpected event: {event:?}"),
+                }
+            }
+        })
+        .await;
+        traffic.abort();
+        outgoing.expect("the redirect-collected SUBSCRIBE should skip the replay delay");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_throttles_buffered_subscriptions() {
+        let throttle = Duration::from_millis(100);
+        let mut options = MqttOptions::new("client", "localhost");
+        options.set_pending_throttle(throttle);
+        let (client, mut eventloop) = crate::AsyncClient::builder(options).build();
+        let _notice = client
+            .try_subscribe_tracked("hello/world", QoS::AtMostOnce)
+            .unwrap();
+        eventloop.clean();
+
+        let started = time::Instant::now();
+        let subscribe = EventLoop::next_pending_request(
+            &mut eventloop.pending,
+            &mut eventloop.pending_wait_started,
+            throttle,
+        )
+        .await
+        .unwrap();
+        assert!(!subscribe.replay && matches!(subscribe.request, Request::Subscribe(_)));
+        assert!(started.elapsed() >= throttle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn redirect_callback_controls_make_progress_with_throttled_replay() {
+        let traffic_interval = Duration::from_millis(10);
+        let throttle = Duration::from_millis(100);
+        for auth_only in [true, false] {
+            let mut options = MqttOptions::new("client", "primary.example");
+            options
+                .set_clean_start(false)
+                .set_session_expiry_interval(Some(60))
+                .set_session_store_scope("shared")
+                .set_authentication_method(Some("test".into()))
+                .set_pending_throttle(throttle);
+            let (client, mut eventloop) = crate::AsyncClient::builder(options).build();
+            let callback_client = client.clone();
+            eventloop
+                .options
+                .set_redirect_policy(crate::RedirectPolicy::new(
+                    std::num::NonZeroUsize::new(1).unwrap(),
+                    move |context| {
+                        if auth_only {
+                            callback_client.try_reauth_tracked(None).unwrap();
+                        } else {
+                            callback_client
+                                .try_unsubscribe_tracked("hello/world")
+                                .unwrap();
+                        }
+                        RedirectDecision::follow(
+                            RedirectTargetProfile::isolated(
+                                context.references[0].clone(),
+                                Transport::tcp(),
+                            )
+                            .unwrap()
+                            .client_id(RedirectClientId::Reuse)
+                            .session(RedirectSession::Reuse {
+                                store_scope: "shared".into(),
+                            })
+                            .reuse_authentication(Default::default()),
+                        )
+                    },
+                ));
+            mark_local_session(&mut eventloop);
+            if !auth_only {
+                eventloop
+                    .state
+                    .handle_outgoing_packet(Request::Subscribe(subscribe()))
+                    .unwrap();
+                eventloop.clean();
+            }
+            let outcome = redirect_outcome(
+                RedirectReason::UseAnotherServer,
+                RedirectSource::Disconnect,
+                Some("backup.example"),
+            );
+            assert!(matches!(
+                eventloop
+                    .complete_server_redirect(outcome, true)
+                    .await
+                    .unwrap(),
+                Event::Redirect(_)
+            ));
+            assert!(
+                eventloop
+                    .active_redirect
+                    .as_ref()
+                    .unwrap()
+                    .session_preserved
+            );
+            let (network, mut broker) = tokio::io::duplex(1024);
+            eventloop.network = Some(Network::new(network, Some(1024)));
+            let traffic = tokio::spawn(async move {
+                let mut interval = time::interval(traffic_interval);
+                loop {
+                    interval.tick().await;
+                    broker.write_all(&[0xd0, 0]).await.unwrap();
+                }
+            });
+            let started = Instant::now();
+            let mut reads = 0;
+            let admitted = time::timeout(Duration::from_millis(350), async {
+                let mut admitted = Vec::new();
+                while admitted.len() < if auth_only { 1 } else { 2 } {
+                    match eventloop.next_ready().await {
+                        PollReady::Network(Some(Ok(_))) => reads += 1,
+                        PollReady::Request(Ok(envelope)) => admitted.push(envelope),
+                        _ => panic!("unexpected poll outcome"),
+                    }
+                }
+                admitted
+            })
+            .await;
+            traffic.abort();
+            let admitted = admitted.expect("network reads should not restart the pending delay");
+            assert!(reads >= 5);
+            assert!(started.elapsed() >= throttle);
+            if auth_only {
+                assert!(matches!(admitted.as_slice(), [auth]
+                    if !auth.replay && auth.notice.is_some() && matches!(&auth.request, Request::Auth(_))));
+            } else {
+                assert!(matches!(admitted.as_slice(), [subscribe, unsubscribe]
+                    if subscribe.replay && matches!(&subscribe.request, Request::Subscribe(_))
+                        && !unsubscribe.replay && unsubscribe.notice.is_some()
+                        && matches!(&unsubscribe.request, Request::Unsubscribe(_))));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn redirected_auth_does_not_block_keepalive_with_a_later_control() {
+        let mut options = MqttOptions::new("client", "primary.example");
+        options
+            .set_clean_start(false)
+            .set_session_expiry_interval(Some(60))
+            .set_session_store_scope("shared")
+            .set_authentication_method(Some("test".into()))
+            .set_keep_alive(1)
+            .set_pending_throttle(Duration::from_secs(10));
+        let (client, mut eventloop) = crate::AsyncClient::builder(options).build();
+        let callback_client = client.clone();
+        eventloop
+            .options
+            .set_redirect_policy(crate::RedirectPolicy::new(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                move |context| {
+                    callback_client.try_reauth_tracked(None).unwrap();
+                    RedirectDecision::follow(
+                        RedirectTargetProfile::isolated(
+                            context.references[0].clone(),
+                            Transport::tcp(),
+                        )
+                        .unwrap()
+                        .client_id(RedirectClientId::Reuse)
+                        .session(RedirectSession::Reuse {
+                            store_scope: "shared".into(),
+                        })
+                        .reuse_authentication(Default::default()),
+                    )
+                },
+            ));
+        mark_local_session(&mut eventloop);
+        let outcome = redirect_outcome(
+            RedirectReason::UseAnotherServer,
+            RedirectSource::Disconnect,
+            Some("backup.example"),
+        );
+        assert!(matches!(
+            eventloop
+                .complete_server_redirect(outcome, true)
+                .await
+                .unwrap(),
+            Event::Redirect(_)
+        ));
+        assert!(
+            eventloop
+                .active_redirect
+                .as_ref()
+                .unwrap()
+                .session_preserved
+        );
+        assert_eq!(eventloop.pending.len(), 1);
+        assert!(matches!(eventloop.pending.front(), Some(envelope)
+            if !envelope.replay && envelope.notice.is_some() && matches!(envelope.request, Request::Auth(_))));
+        let _unsubscribe = client.try_unsubscribe_tracked("hello/world").unwrap();
+
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        eventloop.network = Some(Network::new(socket, Some(1024)));
+        eventloop.next_poll_source = PollSource::default();
+        eventloop.keepalive_timeout = Some(Box::pin(time::sleep(Duration::from_secs(1))));
+        let event = time::timeout(Duration::from_millis(1500), eventloop.select())
+            .await
+            .expect("keepalive should run while AUTH is throttled")
+            .unwrap();
+        assert!(matches!(event, Event::Outgoing(Outgoing::PingReq)));
+        let mut bytes = [0u8; 2];
+        peer.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes, [0xc0, 0x00]);
+        assert_eq!(eventloop.pending.len(), 2);
+        assert!(matches!(eventloop.pending.front(), Some(envelope)
+            if matches!(&envelope.request, Request::Auth(_))));
+        assert!(matches!(eventloop.pending.back(), Some(envelope)
+            if envelope.notice.is_some() && matches!(&envelope.request, Request::Unsubscribe(_))));
     }
 
     #[test]

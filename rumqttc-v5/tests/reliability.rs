@@ -1989,6 +1989,413 @@ async fn reconnection_with_out_of_order_pubacks_resends_oldest_unacked_publish_f
     broker.ack(first_replayed.pkid).await;
 }
 
+async fn accept_redirect_test_connection(
+    eventloop: &mut EventLoop,
+    peers: &flume::Receiver<tokio::io::DuplexStream>,
+    session_saved: bool,
+) -> TestBroker {
+    let (event, broker) = time::timeout(PHASE_TIMEOUT, async {
+        tokio::join!(eventloop.poll(), async {
+            let peer = peers.recv_async().await.unwrap();
+            TestBroker::from_socket(peer, ConnectBehavior::Accept { session_saved }).await
+        })
+    })
+    .await
+    .unwrap();
+    assert_matches!(event.unwrap(), Event::Incoming(Packet::ConnAck(ack))
+        if ack.session_present == session_saved);
+    broker
+}
+
+async fn receive_broker_redirect(
+    throttle: Duration,
+) -> (
+    AsyncClient,
+    EventLoop,
+    flume::Receiver<tokio::io::DuplexStream>,
+) {
+    let (peer_tx, peers) = flume::bounded(1);
+    let mut options = MqttOptions::new("redirect-controls", "origin.example");
+    options
+        .set_clean_start(false)
+        .set_session_expiry_interval(Some(PERSISTENT_SESSION_EXPIRY))
+        .set_session_store_scope("shared")
+        .set_pending_throttle(throttle)
+        .set_read_batch_size(2)
+        .set_socket_connector(move |_, _| {
+            let peer_tx = peer_tx.clone();
+            async move {
+                let (socket, peer) = tokio::io::duplex(1024);
+                peer_tx.try_send(peer).unwrap();
+                Ok(socket)
+            }
+        });
+    let (client, mut eventloop) = AsyncClient::builder(options).build();
+    let mut origin = accept_redirect_test_connection(&mut eventloop, &peers, false).await;
+    // Deliver a notification from the batch before the event loop resolves
+    // the redirect, so the caller can enqueue work in that interval.
+    origin
+        .send_packet(Packet::Publish(Publish::new(
+            "redirect/origin",
+            QoS::AtMostOnce,
+            "before redirect",
+            None,
+        )))
+        .await;
+    origin
+        .send_packet(Packet::Disconnect(Disconnect {
+            reason_code: DisconnectReasonCode::UseAnotherServer,
+            properties: Some(DisconnectProperties {
+                server_reference: Some("target.example".into()),
+                session_expiry_interval: None,
+                reason_string: None,
+                user_properties: Vec::new(),
+            }),
+        }))
+        .await;
+    assert_matches!(
+        eventloop.poll().await.unwrap(),
+        Event::Incoming(Packet::Publish(_))
+    );
+    (client, eventloop, peers)
+}
+
+#[tokio::test(start_paused = true)]
+async fn unfollowed_redirect_keeps_the_reconnect_throttle() {
+    let throttle = Duration::from_millis(100);
+    for policy in [
+        None,
+        Some(RedirectPolicy::new(
+            std::num::NonZeroUsize::new(1).unwrap(),
+            |_| RedirectDecision::Reject,
+        )),
+    ] {
+        let (client, mut eventloop, peers) = receive_broker_redirect(throttle).await;
+        if let Some(policy) = policy {
+            eventloop.options.set_redirect_policy(policy);
+        }
+        let _subscription = client
+            .try_subscribe_tracked("redirect/controls", QoS::AtMostOnce)
+            .unwrap();
+        let error = eventloop.poll().await.unwrap_err();
+        assert_matches!(
+            error,
+            ConnectionError::Redirect(error)
+                if matches!(error.failure, RedirectFailure::Disabled | RedirectFailure::Rejected)
+        );
+        assert_eq!(
+            eventloop.options.broker().tcp_address(),
+            Some(("origin.example", 1883))
+        );
+        let mut origin = accept_redirect_test_connection(&mut eventloop, &peers, true).await;
+
+        let started = time::Instant::now();
+        assert_matches!(
+            time::timeout(PHASE_TIMEOUT, eventloop.poll())
+                .await
+                .unwrap()
+                .unwrap(),
+            Event::Outgoing(Outgoing::Subscribe(_))
+        );
+        assert!(started.elapsed() >= throttle);
+        assert_matches!(origin.read_packet().await, Some(Packet::Subscribe(_)));
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+async fn shutdown_from_redirect_callback(
+    request_shutdown: impl Fn(&AsyncClient) -> DisconnectNotice + Send + Sync + 'static,
+) -> (Result<Event, ConnectionError>, DisconnectNoticeError) {
+    let (client, mut eventloop, peers) = receive_broker_redirect(Duration::from_millis(100)).await;
+    let _subscription = client
+        .try_subscribe_tracked("redirect/controls", QoS::AtMostOnce)
+        .unwrap();
+    let (notice_tx, notice_rx) = flume::bounded(1);
+    eventloop.options.set_redirect_policy(RedirectPolicy::new(
+        std::num::NonZeroUsize::new(1).unwrap(),
+        move |context| {
+            notice_tx.try_send(request_shutdown(&client)).unwrap();
+            RedirectDecision::follow(
+                RedirectTargetProfile::isolated(context.references[0].clone(), Transport::tcp())
+                    .unwrap()
+                    .client_id(RedirectClientId::Reuse)
+                    .session(RedirectSession::Reuse {
+                        store_scope: "shared".into(),
+                    }),
+            )
+        },
+    ));
+
+    let result = eventloop.poll().await;
+    let notice_error = notice_rx
+        .try_recv()
+        .unwrap()
+        .wait_async()
+        .await
+        .unwrap_err();
+    assert_matches!(eventloop.poll().await, Err(ConnectionError::RequestsDone));
+    assert_eq!(
+        eventloop.options.broker().tcp_address(),
+        Some(("origin.example", 1883))
+    );
+    assert!(
+        peers.is_empty(),
+        "the redirect target should never be contacted"
+    );
+    (result, notice_error)
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test(start_paused = true)]
+async fn ordered_disconnect_from_redirect_callback_prevents_following_redirect() {
+    let (result, notice_error) =
+        shutdown_from_redirect_callback(|client| client.try_disconnect_after_queued().unwrap())
+            .await;
+    assert_matches!(
+        result,
+        Err(ConnectionError::OrderedDisconnect(
+            DisconnectNoticeError::Redirected
+        ))
+    );
+    assert_matches!(notice_error, DisconnectNoticeError::Redirected);
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test(start_paused = true)]
+async fn ordered_disconnect_from_redirect_callback_honors_expired_deadlines() {
+    for timeout in [Duration::ZERO, Duration::from_millis(1)] {
+        let (result, notice_error) = shutdown_from_redirect_callback(move |client| {
+            let notice = client
+                .try_disconnect_after_queued_with_timeout(timeout)
+                .unwrap();
+            // The fence uses std::time::Instant even with Tokio time paused.
+            std::thread::sleep(timeout);
+            notice
+        })
+        .await;
+        assert_matches!(
+            result,
+            Err(ConnectionError::OrderedDisconnect(
+                DisconnectNoticeError::DisconnectTimeout
+            ))
+        );
+        assert_matches!(notice_error, DisconnectNoticeError::DisconnectTimeout);
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test(start_paused = true)]
+async fn ordered_disconnect_from_redirect_callback_yields_to_immediate_disconnect() {
+    let (result, notice_error) = shutdown_from_redirect_callback(|client| {
+        let notice = client.try_disconnect_after_queued().unwrap();
+        client.try_disconnect_now().unwrap();
+        notice
+    })
+    .await;
+    assert_matches!(result, Err(ConnectionError::RequestsDone));
+    assert_matches!(notice_error, DisconnectNoticeError::SupersededByImmediate);
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test(start_paused = true)]
+async fn ordered_disconnect_keeps_shutdown_errors_across_connect_redirects() {
+    use rumqttc::mqttbytes::v5::ConnAckProperties;
+
+    for (preserve_session, immediate) in [(true, false), (false, false), (false, true)] {
+        let (client, mut eventloop, peers) =
+            receive_broker_redirect(Duration::from_millis(100)).await;
+        let observation = ConnectionObservation::default();
+        eventloop.set_connection_observation(observation.clone());
+        let (notice_tx, notice_rx) = flume::bounded(1);
+        let (tracked_tx, tracked_rx) = flume::bounded(1);
+        eventloop.options.set_redirect_policy(RedirectPolicy::new(
+            std::num::NonZeroUsize::new(2).unwrap(),
+            move |context| {
+                if context.attempt == 2 {
+                    assert_eq!(context.outcome.source, RedirectSource::ConnAck);
+                    if immediate {
+                        let publish = client
+                            .try_publish_tracked(
+                                "redirect/publish",
+                                "on the target",
+                                PublishOptions::new(QoS::AtLeastOnce),
+                            )
+                            .unwrap();
+                        let subscribe = client
+                            .try_subscribe_tracked("redirect/controls", QoS::AtMostOnce)
+                            .unwrap();
+                        tracked_tx.try_send((publish, subscribe)).unwrap();
+                    }
+                    notice_tx
+                        .try_send(client.try_disconnect_after_queued().unwrap())
+                        .unwrap();
+                    if immediate {
+                        client.try_disconnect_now().unwrap();
+                    }
+                }
+                let profile = RedirectTargetProfile::isolated(
+                    context.references[0].clone(),
+                    Transport::tcp(),
+                )
+                .unwrap();
+                let profile = if preserve_session {
+                    profile
+                        .client_id(RedirectClientId::Reuse)
+                        .session(RedirectSession::Reuse {
+                            store_scope: "shared".into(),
+                        })
+                } else {
+                    profile
+                };
+                RedirectDecision::follow(profile)
+            },
+        ));
+        assert_matches!(eventloop.poll().await.unwrap(), Event::Redirect(_));
+        assert_eq!(
+            observation.snapshot().route,
+            ConnectionRoute::TemporaryTarget
+        );
+
+        let (result, ()) = time::timeout(PHASE_TIMEOUT, async {
+            tokio::join!(eventloop.poll(), async {
+                let peer = peers.recv_async().await.unwrap();
+                let mut target =
+                    TestBroker::from_socket(peer, ConnectBehavior::StallAfterConnect).await;
+                target
+                    .framed
+                    .connack(ConnAck {
+                        code: ConnectReturnCode::UseAnotherServer,
+                        session_present: false,
+                        properties: Some(ConnAckProperties {
+                            server_reference: Some("second-target.example".into()),
+                            session_expiry_interval: None,
+                            receive_max: None,
+                            max_qos: None,
+                            retain_available: None,
+                            max_packet_size: None,
+                            assigned_client_identifier: None,
+                            topic_alias_max: None,
+                            reason_string: None,
+                            user_properties: Vec::new(),
+                            wildcard_subscription_available: None,
+                            subscription_identifiers_available: None,
+                            shared_subscription_available: None,
+                            server_keep_alive: None,
+                            response_information: None,
+                            authentication_method: None,
+                            authentication_data: None,
+                        }),
+                    })
+                    .await
+                    .unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        let notice = notice_rx.try_recv().unwrap().wait_async().await;
+        if immediate {
+            assert_matches!(result, Err(ConnectionError::RequestsDone));
+            assert_matches!(notice, Err(DisconnectNoticeError::SupersededByImmediate));
+            let (publish, subscribe) = tracked_rx.try_recv().unwrap();
+            assert_matches!(
+                publish.wait_async().await,
+                Err(PublishNoticeError::ShutdownSupersededByImmediate)
+            );
+            assert_matches!(
+                subscribe.wait_async().await,
+                Err(SubscribeNoticeError::ShutdownSupersededByImmediate)
+            );
+        } else {
+            assert_matches!(
+                result,
+                Err(ConnectionError::OrderedDisconnect(
+                    DisconnectNoticeError::Redirected
+                ))
+            );
+            assert_matches!(notice, Err(DisconnectNoticeError::Redirected));
+        }
+        assert_matches!(eventloop.poll().await, Err(ConnectionError::RequestsDone));
+        assert_eq!(
+            eventloop.options.broker().tcp_address(),
+            Some(("origin.example", 1883))
+        );
+        assert_eq!(observation.snapshot().route, ConnectionRoute::Origin);
+        assert!(
+            peers.is_empty(),
+            "the second target should never be contacted"
+        );
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test(start_paused = true)]
+async fn ordered_disconnect_flushes_after_redirect_resolution_on_a_fresh_session() {
+    for follow in [true, false] {
+        let (client, mut eventloop, peers) =
+            receive_broker_redirect(Duration::from_millis(100)).await;
+        let (notice_tx, notice_rx) = flume::bounded(1);
+        let callback_client = client.clone();
+        eventloop.options.set_redirect_policy(RedirectPolicy::new(
+            std::num::NonZeroUsize::new(1).unwrap(),
+            move |context| {
+                notice_tx
+                    .try_send(
+                        callback_client
+                            .try_subscribe_tracked("redirect/controls", QoS::AtMostOnce)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                if !follow {
+                    return RedirectDecision::Reject;
+                }
+                RedirectDecision::follow(
+                    RedirectTargetProfile::isolated(
+                        context.references[0].clone(),
+                        Transport::tcp(),
+                    )
+                    .unwrap()
+                    .client_id(RedirectClientId::Reuse)
+                    .session(RedirectSession::Reuse {
+                        store_scope: "shared".into(),
+                    }),
+                )
+            },
+        ));
+        let result = eventloop.poll().await;
+        let broker = if follow {
+            assert_matches!(result.unwrap(), Event::Redirect(_));
+            "target.example"
+        } else {
+            assert_matches!(
+                result.unwrap_err(),
+                ConnectionError::Redirect(error) if matches!(error.failure, RedirectFailure::Rejected)
+            );
+            "origin.example"
+        };
+        assert_eq!(
+            eventloop.options.broker().tcp_address(),
+            Some((broker, 1883))
+        );
+        let subscription = notice_rx.try_recv().unwrap();
+        let disconnect = client.try_disconnect_after_queued().unwrap();
+        let mut broker = accept_redirect_test_connection(&mut eventloop, &peers, false).await;
+
+        assert_matches!(
+            time::timeout(PHASE_TIMEOUT, eventloop.poll())
+                .await
+                .unwrap()
+                .unwrap(),
+            Event::Outgoing(Outgoing::Disconnect)
+        );
+        assert_matches!(broker.read_packet().await, Some(Packet::Disconnect(_)));
+        disconnect.wait_async().await.unwrap();
+        assert_eq!(
+            subscription.wait_async().await.unwrap_err(),
+            SubscribeNoticeError::SessionReset
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn throttled_replay_preserves_pubrel_wire_order_across_reconnects() {
     async fn read_pubrel(broker: &mut TestBroker, publish_replayed: &mut bool) -> u16 {
