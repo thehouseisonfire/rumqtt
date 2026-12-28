@@ -8,7 +8,7 @@
 <div align="center">
   <a href="https://crates.io/crates/rumqttc-next">
     <img
-      src="https://img.shields.io/badge/dynamic/json.svg?url=https%3A%2F%2Fcrates.io%2Fapi%2Fv1%2Fcrates%2Frumqttc-next%3Finclude%3Ddefault_version%2Cdownloads&amp;query=%24.crate.max_stable_version&amp;label=crates.io&amp;prefix=v"
+      src="https://img.shields.io/badge/dynamic/json.svg?url=https%3A%2F%2Fcrates.io%2Fapi%2Fv1%2Fcrates%2Frumqttc-next%3Finclude%3Ddefault_version%2Cdownloads&amp;query=%24.crate.max_stable_version&amp;label=crates.io&amp;prefix=v&amp;color=orange"
       alt="Latest stable rumqttc-next version on crates.io"
     />
   </a>
