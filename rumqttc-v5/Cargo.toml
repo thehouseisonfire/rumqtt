@@ -41,7 +41,8 @@ websocket = ["dep:async-tungstenite", "dep:futures-io", "rumqttc-core/websocket"
 proxy = ["http-proxy", "socks-proxy"]
 http-proxy = ["rumqttc-core/http-proxy"]
 socks-proxy = ["rumqttc-core/socks-proxy"]
-auth-scram = ["dep:scram"]
+# Enables the synchronous and asynchronous SCRAM examples.
+auth-scram = []
 url = ["dep:url", "dep:percent-encoding"]
 stream = ["dep:futures-core"]
 tracing = ["dep:tracing"]
@@ -77,11 +78,10 @@ async-tungstenite = { version = "0.35.0", default-features = false, features = [
 percent-encoding = { version = "2", optional = true }
 url = { version = "2", default-features = false, optional = true }
 fixedbitset = "0.5.7"
-#auth
-scram = { package = "scram-rs", version = "0.25.0", default-features = false, features = ["std"], optional = true }
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
+scram = { package = "scram-rs", version = "0.25.0", default-features = false, features = ["std"] }
 postcard = { version = "1.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"

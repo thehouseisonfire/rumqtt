@@ -530,6 +530,8 @@
 
 ### Fixed
 
+- Rust MQTT 5 builds with `auth-scram` no longer pull in `scram-rs` as an
+  unused library dependency. The feature still enables both SCRAM examples.
 - Rust MQTT 3.1.1 and MQTT 5 clients now treat an omitted `client_id` in
   `MqttOptions::parse_url` and `TryFrom<url::Url>` as an empty ID. Applications
   can call `set_client_id` after parsing. MQTT 3.1.1 URLs with

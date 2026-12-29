@@ -318,7 +318,8 @@ path. This is a Cargo build feature, so feature unification applies.
 - Secure transport using TLS
 - Unix domain sockets on Unix targets
 - MQTT 5 properties, reason codes, session controls, and topic aliases
-- Optional SCRAM-based enhanced authentication support via `auth-scram`
+- Enable `auth-scram` to build the `async_auth_scram` and `sync_auth_scram`
+  examples, which implement enhanced authentication with `scram-rs`.
 
 In short, everything necessary to maintain a robust connection
 

@@ -31,7 +31,7 @@ This crate forwards the MQTT 5 client features from `rumqttc-v5-next`, including
 - `custom-tls`
 - `websocket`
 - `proxy`
-- `auth-scram`
+- `auth-scram` (enables the SCRAM examples in `rumqttc-v5-next`)
 - `url`
 - `stream`
 - `session-recovery` (opt-in managed-owner recovery coordination)

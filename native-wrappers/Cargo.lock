@@ -1821,7 +1821,6 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
- "scram-rs",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
