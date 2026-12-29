@@ -1856,7 +1856,7 @@ class Broker:
 
 
 def make_tls_fixture(
-    directory: str, *, server_ip: str | None = None
+    directory: str, *, ca_name: str = "rumqttc broker CA", server_ip: str | None = None
 ) -> tuple[ssl.SSLContext, ssl.SSLContext, str, str, str, str]:
     ca_key = os.path.join(directory, "ca.key")
     ca_cert = os.path.join(directory, "ca.pem")
@@ -1888,7 +1888,7 @@ def make_tls_fixture(
             "-days",
             "1",
             "-subj",
-            "/CN=rumqttc test CA",
+            f"/CN={ca_name}",
             "-keyout",
             ca_key,
             "-out",
@@ -2137,7 +2137,8 @@ def main() -> int:
         if args.tls_matrix:
             untrusted_directory = os.path.join(directory, "untrusted")
             os.mkdir(untrusted_directory)
-            untrusted_context, _, _, _, _, _ = make_tls_fixture(untrusted_directory)
+            # Combined trust loads both issuers. Distinct subjects avoid ambiguous chain building.
+            untrusted_context, _, _, _, _, _ = make_tls_fixture(untrusted_directory, ca_name="rumqttc alternate CA")
             untrusted_broker = Broker(untrusted_context)
         profile_brokers = []
         rotation_brokers = {}
@@ -2317,7 +2318,7 @@ def main() -> int:
 
             proxy_directory = os.path.join(directory, "proxy")
             os.mkdir(proxy_directory)
-            proxy_context, _, proxy_ca, _, _, _ = make_tls_fixture(proxy_directory)
+            proxy_context, _, proxy_ca, _, _, _ = make_tls_fixture(proxy_directory, ca_name="rumqttc proxy CA")
             ports = {broker.port, tls_broker.port, wss_broker.port, mtls_broker.port, mtls_wss_broker.port}
             tunnel_brokers = {
                 item.port: item for item in (broker, tls_broker, wss_broker, mtls_broker, mtls_wss_broker)

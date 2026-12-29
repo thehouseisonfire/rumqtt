@@ -663,18 +663,22 @@ renewal using the same key. Rustls first performs normal chain, validity and
 hostname validation, then checks the pins; handshake signatures remain verified.
 Pins cannot authorize an otherwise untrusted or expired certificate. Native TLS
 rejects pins before networking. Pinned profiles disable TLS resumption so each
-reconnect checks the presented certificate. Profiles without pins, callbacks or explicit restrictions preserve resumption
-defaults. Raw pins, certificates and identity material are omitted from wrapper
-diagnostics.
+reconnect checks the presented certificate. Profiles without pins, callbacks
+or explicit restrictions preserve resumption defaults. Wrapper diagnostics
+omit raw pins, certificates and identity material.
 
 Use `rumqttc_tls_profile_new_with_extensions()` with
 `RUMQTTC_TLS_PROFILE_EXTENSIONS_INIT` for advanced policies. The existing
 profile options and capability records retain their layouts. The extension
 selects SNI `DEFAULT`, `ENABLED` or `DISABLED` (both backends), resumption
 `DEFAULT` or `DISABLED` (Rustls), and an ordered Rustls cipher allowlist of up
-to 64 IANA `uint16_t` suite IDs. Zero suites preserves provider defaults;
-duplicate/unavailable suites and version sets with no usable suite fail before
-networking. Selection clones the provider privately. Disabling SNI preserves
+to 64 IANA `uint16_t` suite IDs. An empty list preserves provider defaults.
+Rustls accepts a list spanning TLS 1.2 and 1.3 when the provider supports every
+listed suite and at least one matches the version policy. Only suites compatible
+with the allowed versions can negotiate. Duplicate IDs, unavailable suites and
+lists with no compatible suite fail before networking.
+
+Selection clones the provider privately. Disabling SNI preserves
 hostname verification and does not override the TLS authority. Native TLS
 rejects cipher selection, resumption restriction and callback registrations.
 
@@ -795,8 +799,8 @@ before starting the client. For example:
 rumqttc-example-tls_profile mqtt.example.com 8883 ca.pem "$SPKI_SHA256_HEX"
 ```
 
-Custom verification callbacks, cipher selection and external signing are not
-part of this profile API.
+For native TLS with platform roots and default policies, the existing options
+setter is sufficient.
 
 ```c
 rumqttc_tls_options_t tls = RUMQTTC_TLS_OPTIONS_INIT;

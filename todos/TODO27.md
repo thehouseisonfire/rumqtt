@@ -1,5 +1,9 @@
 # C Wrapper Advanced TLS Configuration
 
+Complete and archived in place.
+The [TLS validation record](../native-wrappers/wrapper-core/PARITY.md#tls-profile-validation)
+identifies the tested revisions and platforms.
+
 ## First stage: owned, enforceable policy
 
 The first stage implements owned profiles, version policy, combined roots,
@@ -18,7 +22,8 @@ It does not promise injected Rust-object parity.
   chain, validity, hostname, and handshake-signature verification. Up to 32 pins
   provide alternative accepted identities for rotation; zero disables pinning.
 - [x] Pinned profiles disable TLS resumption so every reconnect revalidates the
-  presented certificate. Unpinned profiles retain backend defaults.
+  presented certificate. Profiles without pins, hooks or an explicit resumption
+  restriction retain backend defaults.
 - [x] Per-backend capability masks distinguish enforceable policy from build
   features and negotiated availability. Native TLS rejects pinning, Apple
   native TLS rejects TLS 1.3-only, and older/unknown OpenSSL implementations
@@ -42,9 +47,10 @@ Linux results do not imply macOS or Windows execution.
 - [x] Backend audit and capability reporting distinguish Rustls cipher selection,
   supplemental verification, external identities and resumption restrictions
   from portable SNI policy. Unsupported native policies fail before networking.
-- [x] Ordered, privately cloned Rustls cipher allowlists reject unavailable,
-  duplicate and version-incompatible suites; provider algorithm queries expose
-  the supported IANA cipher and external signature scheme IDs.
+- [x] Ordered Rustls cipher allowlists use a private provider clone. Validation
+  rejects duplicate or unavailable suites and lists with no overlap with the
+  version policy. Mixed lists can negotiate only suites allowed by that policy.
+  Provider queries expose supported IANA cipher and external signature scheme IDs.
 - [x] Verification adapters were proved before defining their C records. They
   supplement standard chain, validity, hostname, signature and pin enforcement.
   Typed failures preserve stage/reason/layer without host diagnostic text.
@@ -71,7 +77,7 @@ external signatures, verifier panics/vetoes, pins before supplemental policy,
 SNI/cipher negotiation, default/disabled reconnect resumption, deadlines and
 terminal SRV fallback. C registration tests prove failed-construction ownership
 and retained profiles. Feature, installed-package, generated-header/export,
-ABI containment and Rust 1.88 checks cover the additions. Platform execution
+ABI containment and Rust 1.89 checks cover the additions. Platform execution
 is recorded separately in `native-wrappers/wrapper-core/PARITY.md`.
 
 ## Deferred callbacks

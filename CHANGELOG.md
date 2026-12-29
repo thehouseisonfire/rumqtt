@@ -31,6 +31,9 @@
 
 - Rust v4/v5 TLS examples: Use Rustls's explicit crypto provider builder.
 - Native wrappers: Update the Windows bindings dependency to `windows-sys` 0.101.
+- C TLS profiles: Clarify how mixed TLS 1.2 and 1.3 cipher lists interact with
+  version restrictions. Give the combined-trust test distinct CA names and
+  report unexpected connection outcomes on the first attempt.
 - C packaging: Install `rumqttc.dll` with Cargo's Windows import library so
   shared consumers can load it. Release archives keep the versioned DLL and its
   matching import library.

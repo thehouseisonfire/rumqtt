@@ -93,6 +93,27 @@ static void destroy_redirect_profile(void *data) {
   free(context);
 }
 
+// Check the first outcome, even when automatic reconnect would retry the handshake.
+static rumqttc_event_t *expect_connection_event(rumqttc_client_t *client, rumqttc_event_kind_t expected) {
+  const uint64_t deadline = native_monotonic_ms() + NATIVE_DEADLINE_MS;
+  for (;;) {
+    rumqttc_event_t *event = NULL;
+    rumqttc_event_kind_t kind = 0;
+    uint64_t now = native_monotonic_ms();
+    REQUIRE(now < deadline);
+    CHECK(rumqttc_client_event_recv_timeout_ms(client, deadline - now, &event, NULL));
+    CHECK(rumqttc_event_kind(event, &kind));
+    native_check_event_accessors(event);
+    if (kind == expected) return event;
+    // Redirect decisions and outgoing packets can precede the connection outcome.
+    if (kind != RUMQTTC_EVENT_REDIRECT && kind != RUMQTTC_EVENT_OUTGOING) {
+      fprintf(stderr, "Expected connection event %u, received %u\n", expected, kind);
+      native_fail(__FILE__, __LINE__, "unexpected connection outcome", UINT32_MAX);
+    }
+    rumqttc_event_destroy(event);
+  }
+}
+
 static void run_case(uint32_t protocol, uint32_t backend, uint32_t version, uint32_t roots,
                      const char *ca_name, int pin_mode, int transport, const char *port_name,
                      int wrong_name, int succeeds) {
@@ -151,7 +172,8 @@ static void run_case(uint32_t protocol, uint32_t backend, uint32_t version, uint
   rumqttc_tls_profile_destroy(tls);
   CHECK(rumqttc_client_start(config, &client, NULL));
   rumqttc_config_destroy(config);
-  rumqttc_event_t *event = native_wait_event(client, succeeds ? RUMQTTC_EVENT_CONNECTED : RUMQTTC_EVENT_DISCONNECTED);
+  rumqttc_event_t *event = expect_connection_event(
+      client, succeeds ? RUMQTTC_EVENT_CONNECTED : RUMQTTC_EVENT_DISCONNECTED);
   if (!succeeds) {
     rumqttc_error_t *error = NULL;
     rumqttc_error_kind_t kind = 0;
@@ -213,6 +235,23 @@ static void check_invalid(uint32_t backend, const rumqttc_tls_backend_capabiliti
   rumqttc_tls_profile_destroy(NULL);
 }
 
+static void check_cipher_overlap(uint32_t version, uint16_t incompatible, uint16_t compatible) {
+  rumqttc_tls_profile_options_t options = RUMQTTC_TLS_PROFILE_OPTIONS_INIT;
+  rumqttc_tls_profile_extensions_t extensions = RUMQTTC_TLS_PROFILE_EXTENSIONS_INIT;
+  const uint16_t suites[] = {incompatible, compatible};
+  rumqttc_tls_profile_t *out = NULL;
+  options.version_policy = version;
+  extensions.cipher_suites = suites;
+  extensions.cipher_suite_count = 1;
+  REQUIRE(rumqttc_tls_profile_new_with_extensions(&options, &extensions, &out, NULL) != RUMQTTC_OK);
+  REQUIRE(out == NULL);
+
+  extensions.cipher_suite_count = 2;
+  CHECK(rumqttc_tls_profile_new_with_extensions(&options, &extensions, &out, NULL));
+  REQUIRE(out != NULL);
+  rumqttc_tls_profile_destroy(out);
+}
+
 static void check_pinned_reconnect(uint32_t protocol, int mode) {
   const char *name = mode == CERT_PIN ? "cert" : mode == SPKI_PIN ? "spki" : "key";
   char port_name[80], barrier[80];
@@ -233,12 +272,12 @@ static void check_pinned_reconnect(uint32_t protocol, int mode) {
   rumqttc_tls_profile_destroy(tls);
   CHECK(rumqttc_client_start(config, &client, NULL));
   rumqttc_config_destroy(config);
-  rumqttc_event_t *event = native_wait_event(client, RUMQTTC_EVENT_CONNECTED);
+  rumqttc_event_t *event = expect_connection_event(client, RUMQTTC_EVENT_CONNECTED);
   rumqttc_event_destroy(event);
   native_fixture_write(barrier, 1);
-  event = native_wait_event(client, RUMQTTC_EVENT_DISCONNECTED);
+  event = expect_connection_event(client, RUMQTTC_EVENT_DISCONNECTED);
   rumqttc_event_destroy(event);
-  event = native_wait_event(client, mode == SPKI_PIN ? RUMQTTC_EVENT_CONNECTED : RUMQTTC_EVENT_DISCONNECTED);
+  event = expect_connection_event(client, mode == SPKI_PIN ? RUMQTTC_EVENT_CONNECTED : RUMQTTC_EVENT_DISCONNECTED);
   if (mode != SPKI_PIN) {
     rumqttc_error_t *error = NULL;
     rumqttc_error_kind_t kind = 0;
@@ -278,13 +317,13 @@ static void check_transactional_setters_and_reuse(uint32_t backend) {
   for (size_t i = 0; i < 2; ++i) {
     rumqttc_client_t *client = NULL;
     CHECK(rumqttc_client_start(configs[i], &client, NULL));
-    rumqttc_event_t *event = native_wait_event(client, RUMQTTC_EVENT_CONNECTED);
+    rumqttc_event_t *event = expect_connection_event(client, RUMQTTC_EVENT_CONNECTED);
     rumqttc_event_destroy(event);
     native_close_destroy(client);
     CHECK(rumqttc_config_set_transport_tcp(configs[i], NULL));
     CHECK(rumqttc_config_set_broker(configs[i], native_string("127.0.0.1"), native_test_port(), NULL));
     CHECK(rumqttc_client_start(configs[i], &client, NULL));
-    event = native_wait_event(client, RUMQTTC_EVENT_CONNECTED);
+    event = expect_connection_event(client, RUMQTTC_EVENT_CONNECTED);
     rumqttc_event_destroy(event);
     native_close_destroy(client);
     rumqttc_config_destroy(configs[i]);
@@ -298,6 +337,11 @@ int main(void) {
     check_invalid(backend, &caps);
     if (caps.version_policy_mask == 0) continue;
     REQUIRE(caps.root_policy_mask == 7);
+    if (backend == RUMQTTC_TLS_BACKEND_RUSTLS && (caps.version_policy_mask & (1u << RUMQTTC_TLS_VERSION_12_ONLY))) {
+      // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 and TLS_AES_128_GCM_SHA256.
+      check_cipher_overlap(RUMQTTC_TLS_VERSION_12_ONLY, 0x1301, 0xc02f);
+      check_cipher_overlap(RUMQTTC_TLS_VERSION_13_ONLY, 0xc02f, 0x1301);
+    }
     check_transactional_setters_and_reuse(backend);
     for (uint32_t protocol = RUMQTTC_PROTOCOL_V4; protocol <= RUMQTTC_PROTOCOL_V5; ++protocol) {
       for (uint32_t version = 1; version <= 3; ++version) {

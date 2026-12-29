@@ -40,11 +40,22 @@ fn server(
 fn exercise(tls: TlsConfig, server: Arc<rustls::ServerConfig>, mqtt5: bool, succeeds: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut config = support::config(mqtt5, listener.local_addr().unwrap().port());
+    let allowed_suites = tls.cipher_suites.clone();
     config.common.transport = TransportConfig::Tls(tls);
     let broker = support::Broker::spawn(move || {
-        let mut stream = fixture::wrap(Box::new(support::accept(&listener)), server);
+        let mut stream = rustls::StreamOwned::new(
+            rustls::ServerConnection::new(server).unwrap(),
+            support::accept(&listener),
+        );
         if succeeds {
             assert_eq!(support::frame(&mut stream)[0], 0x10);
+            if !allowed_suites.is_empty() {
+                let suite = stream.conn.negotiated_cipher_suite().unwrap().suite();
+                assert!(
+                    allowed_suites.contains(&u16::from(suite)),
+                    "negotiated {suite:?}"
+                );
+            }
             stream
                 .write_all(if mqtt5 {
                     &[0x20, 3, 0, 0, 0]
@@ -62,23 +73,60 @@ fn exercise(tls: TlsConfig, server: Arc<rustls::ServerConfig>, mqtt5: bool, succ
     });
     let mut client = support::start(config).unwrap();
     let mut events = client.take_events().unwrap();
+    let outcome = support::until(&mut events, |event| {
+        matches!(
+            event,
+            WrapperEvent::Connected { .. } | WrapperEvent::Disconnected { .. }
+        )
+    });
     if succeeds {
-        support::until(&mut events, |event| {
-            matches!(event, WrapperEvent::Connected { .. })
-        });
+        assert!(
+            matches!(outcome, WrapperEvent::Connected { .. }),
+            "{outcome:?}"
+        );
         client.closer().close(support::DEADLINE).unwrap();
     } else {
-        let event = support::until(&mut events, |event| {
-            matches!(event, WrapperEvent::Disconnected { .. })
-        });
-        let WrapperEvent::Disconnected { error, .. } = event else {
-            unreachable!()
+        let WrapperEvent::Disconnected { error, .. } = outcome else {
+            panic!("unexpected connection outcome: {outcome:?}")
         };
         assert_eq!(error.kind(), ErrorKind::Tls);
         client.closer().close_now(support::DEADLINE).unwrap();
     }
     client.join(support::DEADLINE).unwrap();
     broker.join();
+}
+
+#[cfg(all(feature = "use-rustls-no-provider", feature = "tls12"))]
+#[test]
+fn mixed_cipher_allowlists_preserve_single_version_policies() {
+    use rustls::CipherSuite::{TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS13_AES_128_GCM_SHA256};
+
+    fixture::install_provider_for_providerless_client();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let tls12 = u16::from(TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+    let tls13 = u16::from(TLS13_AES_128_GCM_SHA256);
+    // Put the incompatible suite first. Each server offers only one protocol version.
+    for (version_policy, cipher_suites) in [
+        (TlsVersionPolicy::Tls12Only, vec![tls13, tls12]),
+        (TlsVersionPolicy::Tls13Only, vec![tls12, tls13]),
+    ] {
+        let tls = TlsConfig {
+            roots: TlsRootPolicy::Pem(cert.cert.pem().into()),
+            version_policy,
+            cipher_suites,
+            ..TlsConfig::default()
+        };
+        tls.validate().unwrap();
+        for (version, policy) in [
+            (&rustls::version::TLS12, TlsVersionPolicy::Tls12Only),
+            (&rustls::version::TLS13, TlsVersionPolicy::Tls13Only),
+        ] {
+            let server = server(cert.cert.der().clone(), &cert.signing_key, &[version]);
+            for mqtt5 in [false, true] {
+                exercise(tls.clone(), server.clone(), mqtt5, policy == version_policy);
+            }
+        }
+    }
 }
 
 #[test]

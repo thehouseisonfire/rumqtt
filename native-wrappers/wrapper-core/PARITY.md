@@ -532,8 +532,8 @@ duplicate completion rejection, plus final retained-owner destruction.
 | WC-12 sockets and capabilities | `native_network_options` verifies the broker-observed bind port and socket buffer/nodelay values before and after clearing overrides, using reference sockets to account for OS adjustments without accepting ignored options. POSIX descriptor inspection is verified on Linux; Windows process-snapshot socket inspection is implemented with execution pending. It also checks invalid device network failure, error redaction, observable Linux MPTCP (or kernel-unavailable TCP fallback), and unsupported device/MPTCP errors. Feature consumers check exact known capability bits and ignore an unknown future bit across all package profiles. |
 | Detached C manual-ACK tokens (TODO48) | Transfer extraction preserves readable events while removing their local token; retained handles share single-use authority without owning publication data, clients, callbacks or runtimes. C `ack_token` tests use controlled transport/flush barriers across v4/v5 and dedicated/shared execution for storage release before ACK, invalid inputs/options, backpressure retries, alias/extraction/close races, reconnect invalidation, no implicit ACK on release and teardown with retained tokens. `native_ack_tokens` checks QoS 1/2 ACK contents and concurrent retained aliases; `error_out_contract` covers every new optional error output. Deferred-admission cancellation remains TODO41 work. Linux execution is recorded in TODO48; macOS/Windows execution remains in the existing CI matrix. |
 | Custom transport connectors (TODO25) | `native_custom_transport` supplies only bytes while native MQTT performs CONNECT and tracked QoS1/PUBACK for both protocols; short/deferred transfers, reconnect, graceful/immediate close, retained late completion, connect timeout, failed construction and final owner release are asserted. `native_custom_transport_matrix` routes TCP/TLS/WS/WSS and HTTP/HTTPS/SOCKS5 through a transparent C byte tunnel with enabled TLS backends and trust rejection. Rust memory composition and callback budget/abandonment/stale-stream tests cover the same managed lifecycle without sockets. |
-| WC-13 TLS | `native_tls_matrix` verifies PEM and PKCS12 mutual TLS, ALPN, wrong roots/hostname, malformed credentials, failed-start cleanup, owned configuration, transport replacement, disabled backends, TLS/WSS and trusted/untrusted isolated Linux platform roots for both protocols and each enabled backend. macOS keychain/admin trust and Windows current-user Root fixtures include partial-install/child-failure cleanup, ownership checks, persistent cleanup manifests and unconditional CI recovery; Python cleanup regressions pass on Linux, while actual OS-store execution is pending. The seven package profiles cover Rustls-only, native-only and mixed backends with/without proxies. |
-| Owned TLS profiles (TODO27) | Immutable C profile inputs, additive TLS/WSS/proxy/redirect setters, combined trust, enforced version policies and Rustls certificate/SPKI pins. `native_tls_profiles` checks native C ownership, reuse, failed setters, replacement, version exclusions, independent proxy roots, isolated redirects and ticket-enabled certificate/key rotation. `native_tls_matrix` also checks profile-owned PEM/PKCS#12 identities with mutual TLS/WSS. `tls_profiles` checks wrong names/chains, expiry, invalid handshake signatures, backup pins and ticket-enabled certificate/key rotation; pinned profiles disable resumption. Rustls TLS 1.2-only is opt-in (`tls12`); native TLS limits are exposed by per-backend capability masks. `tls_advanced` proves ordered cipher/SNI policy on the wire, default/disabled resumption, supplemental verification, external signature proof, optional-client-auth failure guarding and absolute callback deadlines. `native_tls_advanced` uses native OpenSSL EVP RSA-PSS/ECDSA hosts across v4/v5 TLS/WSS, independent HTTPS proxies, isolated redirects, reconnect authentication, nonblocking reentrant admission and cancellation while a synchronous callback is active. Registrations survive released handles and destroy exactly once; malformed registration and retained-profile ownership have Rust C-ABI tests. Native TLS supports SNI but rejects cipher/resumption restrictions and hooks. Deferred Rustls hooks use cancellable handshake workers and retained C tokens; arbitrary injected backend objects remain outside the profile contract. Linux Rust/native C execution passed; macOS/Windows execution is pending in the existing platform matrix. |
+| WC-13 TLS | `native_tls_matrix` verifies PEM and PKCS12 mutual TLS, ALPN, wrong roots/hostname, malformed credentials, failed-start cleanup, owned configuration, transport replacement, disabled backends, TLS/WSS and trusted/untrusted isolated Linux platform roots for both protocols and each enabled backend. On disposable runners, macOS uses `System.keychain` and administrator trust settings. Windows requires an elevated process to install the test CA in `Cert:\LocalMachine\Root`. Both fixtures check ownership and persist manifests for the unconditional CI cleanup step, including after partial installation or child failure. See [TLS profile validation](#tls-profile-validation) for platform runs. The seven package profiles cover Rustls-only, native-only and mixed backends with/without proxies. |
+| Owned TLS profiles (TODO27) | Immutable C profile inputs, additive TLS/WSS/proxy/redirect setters, combined trust, enforced version policies and Rustls certificate/SPKI pins. `native_tls_profiles` checks native C ownership, reuse, failed setters, replacement, version exclusions, independent proxy roots, isolated redirects and ticket-enabled certificate/key rotation. `native_tls_matrix` also checks profile-owned PEM/PKCS#12 identities with mutual TLS/WSS. `tls_profiles` checks wrong names/chains, expiry, invalid handshake signatures, backup pins and ticket-enabled certificate/key rotation; pinned profiles disable resumption. Rustls TLS 1.2-only is opt-in (`tls12`); native TLS limits are exposed by per-backend capability masks. `tls_advanced` proves ordered cipher/SNI policy on the wire, default/disabled resumption, supplemental verification, external signature proof, optional-client-auth failure guarding and absolute callback deadlines. `native_tls_advanced` uses native OpenSSL EVP RSA-PSS/ECDSA hosts across v4/v5 TLS/WSS, independent HTTPS proxies, isolated redirects, reconnect authentication, nonblocking reentrant admission and cancellation while a synchronous callback is active. Registrations survive released handles and destroy exactly once; malformed registration and retained-profile ownership have Rust C-ABI tests. Native TLS supports SNI but rejects cipher/resumption restrictions and hooks. Deferred Rustls hooks use cancellable handshake workers and retained C tokens; arbitrary injected backend objects remain outside the profile contract. See [TLS profile validation](#tls-profile-validation) for Linux, macOS and Windows results. |
 | External TLS (TODO49) | Parked experiment: [Decision/evidence](benches/tls-connector.md); no public C ABI. |
 
 Coverage above describes assertions in the fixtures. Execution evidence is
@@ -544,7 +544,7 @@ tracked separately; implementation or CI wiring alone does not verify a host.
 | Native fixtures and runnable C examples | 46/46 passed | Pending CI execution | Pending CI execution |
 | Seven package profiles; installed static/shared CMake and pkg-config consumers; native transport/disabled-feature cases | 7/7 profiles passed; 49 consumer and 161 native checks, zero skips | Pending CI execution | Pending CI execution |
 | Mosquitto graceful suppression and abrupt-exit Will delivery, both protocols | All four cases passed; required in CI/profiles | Provisioning configured; required execution pending | Provisioning configured; required execution pending |
-| Platform trust, both protocols and enabled backends | Trusted acceptance/untrusted rejection passed for Rustls and native TLS, both protocols | Disposable keychain/trust fixture; execution pending | Disposable current-user Root fixture; execution pending |
+| Platform trust, both protocols and enabled backends | Trusted acceptance/untrusted rejection passed for Rustls and native TLS, both protocols | [Keychain passed](#tls-profile-validation) | [`Cert:\LocalMachine\Root` passed (elevated)](#tls-profile-validation) |
 | C AddressSanitizer/UndefinedBehaviorSanitizer | 46/46 passed (C harness; Rust library uninstrumented) | Configured; execution pending | MSVC AddressSanitizer configured; execution pending; UBSan unsupported |
 | Ownership/cancellation/event-lifetime leak checks | 11/11 selected Valgrind tests passed | `leaks` configured; execution pending | ASan configured; execution pending; no Valgrind/`leaks` support |
 | Current header and exports | Both passed | Mandatory CI checks; execution pending | Mandatory PowerShell checks; execution pending |
@@ -571,15 +571,44 @@ compiled, and are required in CI; this implementation session cannot execute
 them because its sandbox rejects local socket creation. macOS/Windows execution
 is pending CI. The historical fixture counts above predate these additions.
 
+### TLS profile validation
+
+[TODO27](../../todos/TODO27.md) covers owned profiles, advanced policy and deferred callbacks.
+The [macOS](https://github.com/thehouseisonfire/rumqtt/actions/runs/50562638250/job/156016442994)
+and [Windows](https://github.com/thehouseisonfire/rumqtt/actions/runs/50562638250/job/156016442874)
+build and test jobs passed at `e75697e`. Both ran the Rust TLS suites, platform
+trust and version-policy checks, and the native profile, advanced and deferred
+fixtures in supported feature configurations. The overall workflow was cancelled.
+
+At `8fac357`, [wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/52435624920)
+passed the Rust 1.89 and external signing jobs. Lint failures stopped both
+platform builds before TLS tests ran. The following fixture changes have
+Linux x86_64 coverage only.
+
+- The broker, alternate and proxy CAs have distinct subjects so OpenSSL can
+  distinguish the two issuers in the combined trust store. With OpenSSL 4.1.1,
+  all 11 selected native tests and examples passed. Reusing the old CA names
+  reproduced the disconnect and the fixture failed on that first outcome.
+- `native_tls_profiles` checks that adding a compatible suite turns a rejected
+  list into a valid profile. With both AWS-LC and Ring,
+  `mixed_cipher_allowlists_preserve_single_version_policies` checks MQTT 3.1.1
+  and 5 against TLS 1.2-only and 1.3-only servers. The test checks the negotiated
+  suite on success and verifies rejection of the excluded protocol before MQTT CONNECT.
+- With default features plus `tls12,use-native-tls,proxy`, the wrapper-core and
+  C suites passed 538 tests. Of the two ignored tests, the Mosquitto test
+  passed separately and the manual diagnostics benchmark was left out.
+  Rust 1.89 passed the workspace check across all targets.
+- The `tls_profiles` test target built and passed across 22 feature configurations.
+  Configurations without TLS run zero cases. The private `tls-connector-proof`
+  fixture required OpenSSL 3.5.10 here because OpenSSL 4 deprecates
+  `SSL_set1_host` and the fixture treats warnings as errors.
+
 ### Advanced TLS execution evidence
 
-The completed TODO27 extensions have current Linux x86_64 execution evidence.
-Local socket fixtures ran successfully in this session, including the custom
-transport fixtures that could not run in the earlier session described above.
-These results supplement the historical validation table; they do not imply
-new sanitizer, leak-tool, macOS or Windows execution.
+The following tables record the original Linux runs at the then-current
+Rust 1.88 minimum. The workspace now requires Rust 1.89.
 
-| Validation | Current Linux result |
+| Validation | Original Linux result |
 | --- | --- |
 | Native C fixtures and runnable examples, including advanced TLS | 57/57 passed with Rustls and native TLS enabled |
 | Rustls Ring advanced adapters | 8/8 passed, including every advertised external signature scheme |
@@ -597,16 +626,14 @@ The advanced adapters also passed with the AWS-LC provider. The external
 identity algorithm fixture checks each provider's advertised RSA-PSS,
 RSA-PKCS#1, ECDSA and Ed25519 subset using actual handshakes. Native consumers
 prove shared-profile failure isolation and owner retention while synchronous
-callbacks are active. The required OpenSSL consumer job is wired into CI;
-remote CI and macOS/Windows execution remain pending.
+callbacks are active. The required OpenSSL consumer job runs on Linux.
 
 ### Deferred TLS execution evidence
 
-Deferred verification, selection and signing have current Linux x86_64
-execution evidence. These results supplement the preceding historical tables;
-sanitizer and leak-tool execution was not repeated for these additions.
+The original Linux x86_64 run covered deferred verification, selection and
+signing. Sanitizer and leak-tool execution was not repeated for these additions.
 
-| Validation | Current Linux result |
+| Validation | Original Linux result |
 | --- | --- |
 | Native C fixtures and runnable examples | 60/60 passed with Rustls, native TLS, TLS 1.2 and proxies enabled; no skips |
 | Advanced Rust TLS fixtures | 15/15 passed with AWS-LC and with Ring without WebSocket support |
@@ -626,8 +653,7 @@ tokens, shared profiles, reconnects, independent proxy/redirect policies and
 custom byte streams. A mixed-profile regression checks that synchronous and
 deferred TLS callbacks share the driver thread. Standard pins and external
 signature proof remain authoritative. Dedicated CI consumers require the
-host-side EVP signer and exercise TLS-only feature gating. macOS/Windows and
-remote CI execution remain pending.
+host-side EVP signer and exercise TLS-only feature gating.
 
 ### Deferred TLS cancellation regression
 
@@ -645,8 +671,7 @@ test and strict Clippy matrices passed all 33 configurations. Workspace
 all-target Clippy and Rust 1.88 checks passed. The four TLS-only native advanced
 fixtures and signer examples passed with Ring and WebSocket disabled; the
 production shared library links neither libssl nor libcrypto.
-Earlier sanitizer/leak-tool and
-macOS/Windows results do not validate this regression fix; remote CI is pending.
+The original regression run did not repeat sanitizer or leak checks.
 
 ### Graceful-close timeout cancellation regression
 
@@ -662,14 +687,14 @@ both MQTT versions, HTTPS proxies and MQTT 5 redirects (15 failing-destructor
 scenarios). Six normal-destructor scenarios still finish immediate shutdown on
 graceful timeout. Subprocess checks verify that destruction panics remain private.
 
-Current Linux validation: the complete native-wrapper workspace passed 298 tests
+The original Linux run of the native-wrapper workspace passed 298 tests
 with the existing Mosquitto will test ignored. Advanced TLS passed 24 tests with
 AWS-LC, TLS 1.2, native TLS and proxies enabled, and 22 tests with Ring and
 WebSocket disabled. The native C advanced/deferred TLS and close-options fixtures
 passed all three tests. The wrapper-core/C each-feature test matrix passed all
 33 configurations. Strict Clippy and Rust 1.88 checks passed across the whole
 workspace and all targets with TLS 1.2, native TLS and proxies enabled. Formatting
-and diff checks passed. macOS/Windows and remote CI execution remain pending.
+and diff checks passed.
 
 ## Application redirect authorities (TODO31)
 
