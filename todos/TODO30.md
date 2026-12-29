@@ -175,7 +175,12 @@ and redact source text.
 `c/tests/native/native_ordered_shutdown.c` covers concurrent C producers, QoS
 milestones, copied v5 properties, repeated/conflicting closes, retained
 completions, typed rejection, truncated diagnostics and disabled output/admission
-contracts. The enabled native C suite passed all 60 tests on Linux. Default
+contracts. For both protocols, a broker barrier holds CONNACK while a full queue
+rejects raw and tracked fences. A later publish and a fresh fence both complete.
+A second case withholds PUBACK and checks that a retained fence reports the same
+supersession reason and operation ID after client abandonment.
+
+The enabled native C suite passed all 60 tests on Linux. Default
 consumers, header/export/C++/pkg-config checks and installed minimal, ordered,
 Rustls-ordered and core-only-unified profiles passed. Standard release profiles
 remain disabled. Cross-platform CI runs the new Rust and C cases; macOS/Windows

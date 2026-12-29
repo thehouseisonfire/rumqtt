@@ -1358,6 +1358,9 @@ class Broker:
                 connection = Connection(stream, protocol, client_id)
                 self.client_ids.add(client_id)
             else:
+                if client_id in {b"native-ordered-full-v4", b"native-ordered-full-v5"}:
+                    # Keep the one-slot request queue full until C has tried both fence APIs.
+                    self.barrier(client_id.decode("ascii"))
                 if protocol == 4:
                     stream.sendall(b"\x20\x02\x00\x00")
                 elif client_id.startswith(b"python-capability-"):
