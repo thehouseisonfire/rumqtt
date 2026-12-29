@@ -180,6 +180,47 @@ fn assert_accepted(eventloop: &EventLoop, event: Event) {
 }
 
 #[tokio::test]
+async fn checkpoint_restore_invalidates_previously_queued_manual_acks() {
+    let store = ControlledStore::seeded();
+    {
+        let mut checkpoint = store.checkpoint.lock().unwrap();
+        let session = checkpoint.as_mut().unwrap();
+        session.ack_mode = PersistedAckMode::Manual;
+        session.replay.clear();
+    }
+    let (mut options, rx) = options(Some(store));
+    options
+        .set_clean_session(false)
+        .set_ack_mode(AckMode::Manual);
+    let task = broker(rx, vec![true]);
+    let (client, mut eventloop) = AsyncClient::builder(options).capacity(2).build();
+    let mut publish = Publish::new("before", QoS::AtLeastOnce, "old");
+    publish.pkid = 7;
+    eventloop
+        .state
+        .handle_incoming_packet(Packet::Publish(publish))
+        .unwrap();
+    let Some(Event::Incoming(Packet::Publish(delivery))) = eventloop.state.events.pop_front()
+    else {
+        panic!("expected local delivery");
+    };
+    let ack = client.prepare_delivery_ack(&delivery).unwrap();
+    client.try_ack_delivery(&ack).unwrap();
+
+    assert!(
+        matches!(poll(&mut eventloop).await.unwrap(), Event::Incoming(Packet::ConnAck(c)) if c.session_present)
+    );
+    // The next control should reach the wire without sending the obsolete PUBACK.
+    client.try_subscribe("after", QoS::AtMostOnce).unwrap();
+    assert!(matches!(
+        poll(&mut eventloop).await.unwrap(),
+        Event::Outgoing(Outgoing::Subscribe(_))
+    ));
+    drop(eventloop);
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn default_policy_still_rejects_invalid_clean_session_connack() {
     let (mut options, rx) = options(None);
     options.set_protocol_compatibility(ProtocolCompatibility::default());

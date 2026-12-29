@@ -105,6 +105,33 @@ Incoming publish acknowledgements are automatic by default. With
 QoS 2 publish. The library validates submitted manual acknowledgements, but it
 cannot ensure that the application eventually submits one.
 
+A manual QoS 1 or 2 receive gets a process-local delivery ID before the
+event enters the public queue. The state keeps the ID alongside the pending
+exchange. An outstanding retransmission keeps that ID. After completion, even
+an identical PUBLISH with the same packet ID gets a new one. Cloning or
+editing the packet preserves the ID. Encoding, decoding, equality and durable
+checkpoints depend only on the MQTT fields.
+
+Client handles capture the delivery ID before waiting for channel capacity.
+Raw ACKs bind to a receipt in the adopted table at submission. An unbound
+ACK stays invalid even when a later snapshot contains the same packet ID.
+The driver checks the submission against the active table and
+the queue generation before changing protocol state. Disconnect invalidates
+queued decisions. Pending QoS 2 delivery IDs survive a resumed session so the
+application can resubmit its decision. A fresh session or a checkpoint
+restore clears them. The driver keeps oversized receipt tables for 30 seconds
+after the last completion so recurring bursts can reuse the allocation.
+Session reset releases that storage immediately. Client handles and queued
+ACKs hold weak references to the registry so they do not retain its receipt
+table after the driver exits.
+
+A public state clone owns a snapshot. Direct mutation detaches the installed
+table so a removed state cannot change the live client's receipts. When the
+driver adopts a snapshot it keeps matching live IDs and accepts previously
+unpublished receives once across all copies. Completing a manual ACK directly
+through `MqttState` before adoption consumes that same right, so installing an
+older snapshot cannot restore the completed handle.
+
 > **MQTT warning:** an application using manual acknowledgements must complete
 > every required PUBACK or PUBREC. Otherwise, the exchange remains incomplete
 > and can exhaust broker or client flow-control resources.

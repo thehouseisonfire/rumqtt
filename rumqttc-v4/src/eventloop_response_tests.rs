@@ -41,6 +41,177 @@ fn assert_write_timeout(error: ConnectionError) {
     }
 }
 
+#[test]
+fn retained_client_and_queued_ack_release_receipts_when_driver_drops() {
+    let mut options = MqttOptions::new("manual-ack-drop", "localhost");
+    options.set_ack_mode(crate::AckMode::Manual);
+    let (client, mut eventloop) = AsyncClient::builder(options).capacity(1).build();
+    for pkid in 1..=1024 {
+        let _ = eventloop.state.ack_tracking.receive(pkid, false, false);
+    }
+    let registry = Arc::downgrade(&eventloop.ack_submissions);
+    let ack = eventloop.ack_submissions.register(7, None);
+    assert!(!ack.is_stale());
+    drop(eventloop);
+    assert!(registry.upgrade().is_none());
+    assert!(ack.is_stale());
+    drop(client);
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_duplicate_ack_cannot_acknowledge_a_reused_id() {
+    for capacity in [0, 1] {
+        let mut options = MqttOptions::new("manual-ack-reuse", "localhost");
+        options
+            .set_read_batch_size(1)
+            .set_ack_mode(crate::AckMode::Manual);
+        let (client, mut eventloop) = AsyncClient::builder(options).capacity(capacity).build();
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        eventloop.network = Some(Network::new(socket, 1024, 1024));
+
+        peer.write_all(QOS1_PUBLISH).await.unwrap();
+        let Event::Incoming(Packet::Publish(original)) = eventloop.poll().await.unwrap() else {
+            panic!("expected the original delivery");
+        };
+        let (admission, event) = time::timeout(Duration::from_millis(50), async {
+            tokio::join!(client.ack(&original), eventloop.poll())
+        })
+        .await
+        .unwrap();
+        admission.unwrap();
+        assert_eq!(event.unwrap(), Event::Outgoing(Outgoing::PubAck(7)));
+        assert_eq!(peer.read_u32().await.unwrap(), 0x4002_0007);
+
+        if capacity == 1 {
+            client.try_ack(&original).unwrap();
+        }
+        let mut blocked = std::pin::pin!(client.ack(&original));
+        assert!(blocked.as_mut().now_or_never().is_none());
+        peer.write_all(&[0x32, 6, 0, 1, b'a', 0, 7, b'b'])
+            .await
+            .unwrap();
+        eventloop.next_poll_source = PollSource::Network;
+        let Event::Incoming(Packet::Publish(fresh)) = eventloop.poll().await.unwrap() else {
+            panic!("expected the new delivery");
+        };
+        assert_eq!(fresh.pkid, original.pkid);
+        assert_eq!(fresh.payload.as_ref(), b"b");
+
+        let (admission, result) = time::timeout(Duration::from_millis(50), async {
+            tokio::join!(
+                blocked,
+                time::timeout(Duration::from_millis(10), eventloop.poll())
+            )
+        })
+        .await
+        .unwrap();
+        admission.unwrap();
+        assert!(result.is_err(), "capacity {capacity}: {result:?}");
+
+        let (admission, event) = time::timeout(Duration::from_millis(50), async {
+            tokio::join!(client.ack(&fresh), eventloop.poll())
+        })
+        .await
+        .unwrap();
+        admission.unwrap();
+        assert_eq!(event.unwrap(), Event::Outgoing(Outgoing::PubAck(7)));
+        assert_eq!(peer.read_u32().await.unwrap(), 0x4002_0007);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn batched_publish_retransmission_preserves_queued_manual_ack() {
+    for (header, ack, wire_ack) in [
+        (0x32, Outgoing::PubAck(7), 0x4002_0007),
+        (0x34, Outgoing::PubRec(7), 0x5002_0007),
+    ] {
+        let mut options = MqttOptions::new("manual-ack-retransmission", "localhost");
+        options
+            .set_read_batch_size(2)
+            .set_ack_mode(crate::AckMode::Manual);
+        let (client, mut eventloop) = AsyncClient::builder(options).capacity(1).build();
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        eventloop.network = Some(Network::new(socket, 1024, 1024));
+
+        let mut publishes = [QOS1_PUBLISH, QOS1_PUBLISH].concat();
+        publishes[0] = header;
+        publishes[QOS1_PUBLISH.len()] = header | 0x08;
+        peer.write_all(&publishes).await.unwrap();
+
+        let Event::Incoming(Packet::Publish(original)) = eventloop.poll().await.unwrap() else {
+            panic!("expected the original delivery");
+        };
+        assert!(!original.dup);
+        client.try_ack(&original).unwrap();
+        assert!(matches!(
+            eventloop.poll().await.unwrap(),
+            Event::Incoming(Packet::Publish(retry)) if retry.dup && retry.pkid == original.pkid
+        ));
+
+        let event = time::timeout(Duration::from_millis(50), eventloop.poll())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, Event::Outgoing(ack));
+        assert_eq!(peer.read_u32().await.unwrap(), wire_ack);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_retry_ack_does_not_acknowledge_a_fresh_delivery_in_the_same_batch() {
+    let mut options = MqttOptions::new("manual-ack-batch-reuse", "localhost");
+    options
+        .set_read_batch_size(2)
+        .set_ack_mode(crate::AckMode::Manual);
+    let (client, mut eventloop) = AsyncClient::builder(options).capacity(1).build();
+    let (socket, mut peer) = tokio::io::duplex(1024);
+    eventloop.network = Some(Network::new(socket, 1024, 1024));
+
+    peer.write_all(QOS1_PUBLISH).await.unwrap();
+    let Event::Incoming(Packet::Publish(original)) = eventloop.poll().await.unwrap() else {
+        panic!("expected the original delivery");
+    };
+    client.try_ack(&original).unwrap();
+    assert_eq!(
+        eventloop.poll().await.unwrap(),
+        Event::Outgoing(Outgoing::PubAck(original.pkid))
+    );
+
+    let mut retry = QOS1_PUBLISH.to_vec();
+    retry[0] |= 0x08;
+    peer.write_all(&retry).await.unwrap();
+    assert_eq!(peer.read_u32().await.unwrap(), 0x4002_0007);
+    peer.write_all(&[0x32, 6, 0, 1, b'a', 0, 7, b'b'])
+        .await
+        .unwrap();
+
+    let Event::Incoming(Packet::Publish(retry)) = eventloop.poll().await.unwrap() else {
+        panic!("expected the late retry");
+    };
+    assert!(retry.dup);
+    assert!(matches!(
+        eventloop.state.events.front(),
+        Some(Event::Incoming(Packet::Publish(fresh))) if fresh.pkid == retry.pkid
+    ));
+    client.try_ack(&retry).unwrap();
+    let Event::Incoming(Packet::Publish(fresh)) = eventloop.poll().await.unwrap() else {
+        panic!("expected the fresh delivery");
+    };
+    assert_eq!(fresh.payload.as_ref(), b"b");
+    let result = time::timeout(Duration::from_millis(50), eventloop.poll()).await;
+    assert!(
+        result.is_err(),
+        "unexpected response to the late retry: {result:?}"
+    );
+
+    client.try_ack(&fresh).unwrap();
+    assert_eq!(
+        eventloop.poll().await.unwrap(),
+        Event::Outgoing(Outgoing::PubAck(fresh.pkid))
+    );
+    assert_eq!(peer.read_u32().await.unwrap(), 0x4002_0007);
+}
+
 #[tokio::test(start_paused = true)]
 async fn response_write_timeout_closes_transport_and_drains_events() {
     // A buffered frame makes feed() block; no buffered frames makes flush() block.

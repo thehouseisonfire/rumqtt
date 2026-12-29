@@ -2,6 +2,12 @@
 
 ### Changed
 
+- **Breaking change for Rust packet literals.** MQTT 3.1.1 and MQTT 5
+  `Publish` gain a local `delivery_id`. Add `delivery_id: None` to struct
+  literals or use `Publish::new`. The field adds eight bytes to each
+  `Publish` on x86-64, including queued outgoing requests. Packet equality,
+  MQTT encoding and persisted session formats are unchanged.
+
 - Require Rust 1.89 or later for the client, codec, and native wrapper crates.
 
 - **Breaking change for Rust TLS clients.** Rustls is the only built-in TLS
@@ -536,11 +542,30 @@
   `MqttOptions::parse_url` and `TryFrom<url::Url>` as an empty ID. Applications
   can call `set_client_id` after parsing. MQTT 3.1.1 URLs with
   `clean_session=false` still require a nonempty ID.
+- Rust MQTT 5 preserves the original session across redirects that resume it
+  before an isolated target fails. A temporary target that starts fresh can
+  no longer transfer its pending work to the origin through rollback or a
+  shared checkpoint.
 - Rust MQTT 3.1.1 and MQTT 5 clients preserve PUBLISH send order and keep PUBRELs
   in PUBREC receipt order across partial reconnect replay and session checkpoints.
   On resume, older PUBRELs go out before a QoS 2 PUBLISH can trigger a newer one.
   Discarding queued PUBRELs clears their replay markers in linear time while
   keeping their packet IDs reserved for the session.
+- Rust MQTT 3.1.1 and MQTT 5 use compact delivery identities to reject stale
+  manual ACKs after packet ID reuse. `prepare_delivery_ack` creates an opaque
+  ACK handle that can outlive the received PUBLISH. ACK tracking follows the
+  event loop across public state replacement. Applications can resubmit ACKs
+  for outstanding QoS 2 deliveries when the session resumes. Pending ACKs
+  retain no topic bytes. Raw manual ACKs require a matching delivery in the
+  adopted state at submission. Use a delivery-bound ACK before polling a
+  replacement state or a direct receive. Topic and payload edits preserve
+  the receipt. Older snapshots cannot reactivate a manual ACK completed
+  through `MqttState` before the event loop adopts the delivery.
+  Retained clients release receipt storage when the driver exits.
+  Loading a checkpoint invalidates earlier local handles. Oversized receipt
+  tables release storage on session reset or after 30 seconds empty.
+  After an isolated redirect rolls back, MQTT 5 preserves pending QoS 2
+  handles if the origin or an approved redirect target resumes that session.
 - Rust MQTT 5 keeps subscription requests collected during a session-preserving
   redirect behind the existing replay backlog. Fresh subscription requests skip
   the replay delay once the target confirms session resumption and they reach

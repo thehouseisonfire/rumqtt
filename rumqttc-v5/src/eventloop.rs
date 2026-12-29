@@ -21,6 +21,7 @@ use crate::{
     srv::{MAX_SRV_TARGETS, ResolvedSrvTarget, SrvAnswerError, prepare_srv_targets},
 };
 use futures_util::FutureExt;
+use rumqttc_core::ack_submissions::{AckDelivery, AckSubmissions, PendingManualQos2};
 
 #[cfg(not(feature = "ordered-shutdown"))]
 use flume::{Receiver, Sender, bounded, unbounded};
@@ -43,7 +44,7 @@ mod ordered_disconnect;
 
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -159,6 +160,27 @@ impl RequestEnvelope {
 
     pub(crate) const fn plain(request: Request) -> Self {
         Self::from_parts_with_replay(request, None, false)
+    }
+
+    pub(crate) fn submitted(
+        request: Request,
+        acknowledgements: &Weak<AckSubmissions>,
+        delivery: Option<AckDelivery>,
+    ) -> Self {
+        let mut envelope = Self::plain(request);
+        let pkid = match &envelope.request {
+            Request::PubAck(ack) => ack.pkid,
+            Request::PubRec(rec) => rec.pkid,
+            _ => return envelope,
+        };
+        envelope.notice = acknowledgements.upgrade().map(|registry| {
+            TrackedNoticeTx::AckSubmission(Box::new(registry.register(pkid, delivery)))
+        });
+        envelope
+    }
+
+    fn is_stale_ack(&self) -> bool {
+        matches!(&self.notice, Some(TrackedNoticeTx::AckSubmission(ack)) if ack.is_stale())
     }
 
     pub(crate) const fn plain_replay(request: Request) -> Self {
@@ -478,6 +500,14 @@ impl SessionReconciliation {
         matches!(self.disposition, SessionDisposition::Fresh)
     }
 
+    const fn resumed_local_session(self) -> bool {
+        !self.is_fresh()
+            && !matches!(
+                self.diagnostic,
+                Some(ConnAckDiagnostic::BrokerOnlySessionResume)
+            )
+    }
+
     const fn diagnostics(self, raw_session_present: bool) -> ConnAckSessionDiagnostics {
         ConnAckSessionDiagnostics {
             raw_session_present,
@@ -547,6 +577,8 @@ struct ActiveRedirect {
     previous_options: MqttOptions,
     previous_origin: bool,
     origin_session: Option<RedirectOriginSession>,
+    // True while the live state still belongs to the origin. A redirect
+    // during CONNECT has no successful CONNACK to reconcile yet.
     session_preserved: bool,
     established: bool,
     srv: Option<SrvRedirectState>,
@@ -573,6 +605,20 @@ struct RedirectOriginSession {
     session_store_key: Option<crate::SessionStoreKey>,
     effective_session_expiry_interval: Option<u32>,
     broker_only_session_resume: bool,
+    pending_qos2: Option<PendingManualQos2>,
+}
+
+struct PendingRedirectOriginQos2 {
+    broker: Broker,
+    transport: &'static str,
+    deliveries: PendingManualQos2,
+}
+
+impl PendingRedirectOriginQos2 {
+    fn matches(&self, options: &MqttOptions) -> bool {
+        self.broker == *options.broker()
+            && self.transport == options.transport().redirect_identity()
+    }
 }
 
 enum PendingServerRedirect {
@@ -664,6 +710,7 @@ pub struct EventLoop {
 
     disconnect_complete: bool,
     active_redirect: Option<ActiveRedirect>,
+    pending_redirect_origin_qos2: Option<Box<PendingRedirectOriginQos2>>,
     pending_server_redirect: Option<PendingServerRedirect>,
     /// Connection error retained until queued broker and authentication events are delivered.
     pending_connection_error: Option<Box<ConnectionError>>,
@@ -679,6 +726,7 @@ pub struct EventLoop {
     pending_wait_started: Option<Instant>,
     /// Normal requests in the channel ahead of the control at the back of pending.
     deferred_control_requests: usize,
+    pub(crate) ack_submissions: Arc<AckSubmissions>,
 }
 
 #[derive(Default)]
@@ -856,6 +904,12 @@ impl EventLoop {
             },
             diagnostic: broker_only.then_some(ConnAckDiagnostic::BrokerOnlySessionResume),
         };
+        // A reuse profile permits resumption. Only a matching CONNACK keeps
+        // the origin's session alive. Record the break before awaiting any
+        // checkpoint cleanup, and never undo it on a later hop.
+        if let Some(active) = &mut self.active_redirect {
+            active.session_preserved &= reconciliation.resumed_local_session();
+        }
         if reconciliation.is_fresh() {
             self.reset_session_state_without_store_invalidation();
         }
@@ -1052,6 +1106,8 @@ impl EventLoop {
             authentication_method,
             authenticator,
         );
+        let ack_submissions = Arc::new(AckSubmissions::default());
+        state.ack_tracking.attach(&ack_submissions);
         state.set_async_authenticator(options.async_authenticator());
 
         Self {
@@ -1106,6 +1162,7 @@ impl EventLoop {
 
             disconnect_complete: false,
             active_redirect: None,
+            pending_redirect_origin_qos2: None,
             pending_server_redirect: None,
             pending_connection_error: None,
             pending_redirect_shutdown: false,
@@ -1118,6 +1175,7 @@ impl EventLoop {
             telemetry: crate::instrumentation::ConnectionTelemetry::default(),
             pending_wait_started: None,
             deferred_control_requests: 0,
+            ack_submissions,
         }
     }
 
@@ -1163,6 +1221,7 @@ impl EventLoop {
     /// This is an instantaneous drain, not a producer lock: callers are responsible for
     /// synchronizing acknowledgement producers across the surrounding generation transition.
     pub fn discard_pending_manual_acknowledgements(&mut self) {
+        self.ack_submissions.discard_submissions();
         self.finish_deferred_control_snapshot();
         if self
             .pending
@@ -1264,7 +1323,15 @@ impl EventLoop {
         pending
     }
 
+    fn attach_ack_tracking(&mut self) {
+        if !self.state.ack_tracking.attach(&self.ack_submissions) {
+            self.pending_redirect_origin_qos2 = None;
+        }
+    }
+
     fn clean_with_notice_reason(&mut self, reason: NoticeFailureReason) {
+        self.attach_ack_tracking();
+        self.ack_submissions.connection_lost();
         self.pending_wait_started = None;
         #[cfg(feature = "session-recovery")]
         self.recovery.disconnected(
@@ -1637,6 +1704,7 @@ impl EventLoop {
 
     fn fail_tracked_notice(notice: TrackedNoticeTx, reason: NoticeFailureReason) {
         match notice {
+            TrackedNoticeTx::AckSubmission(_) => {}
             TrackedNoticeTx::Publish(notice) => {
                 notice.error(reason.publish_error());
             }
@@ -1670,6 +1738,7 @@ impl EventLoop {
     }
 
     fn drop_unprocessed_requests(&mut self) {
+        self.pending_redirect_origin_qos2 = None;
         self.reconnect_topic_aliases = None;
         #[cfg(feature = "ordered-shutdown")]
         self.requests_rx.gate().terminate();
@@ -1707,6 +1776,8 @@ impl EventLoop {
     }
 
     fn reset_session_state_for_redirect(&mut self) {
+        self.state.ack_tracking.attach(&self.ack_submissions);
+        self.pending_redirect_origin_qos2 = None;
         self.reconnect_topic_aliases = None;
         self.connack_session = None;
         self.drain_pending_as_failed(NoticeFailureReason::Redirected);
@@ -1721,6 +1792,8 @@ impl EventLoop {
     }
 
     fn reset_session_state_internal(&mut self, store_reset: SessionStoreResetAction) {
+        self.state.ack_tracking.attach(&self.ack_submissions);
+        self.pending_redirect_origin_qos2 = None;
         self.reconnect_topic_aliases = None;
         // Fresh controls staged during a redirect are outside the publish fence.
         #[cfg(feature = "ordered-shutdown")]
@@ -1872,6 +1945,7 @@ impl EventLoop {
         #[cfg(feature = "tracing")]
         let previous_pending = self.pending.len();
         self.restore_publish_replay(&session)?;
+        self.pending_redirect_origin_qos2 = None;
         #[cfg(feature = "tracing")]
         let replay_count = self.pending.len() - previous_pending;
         self.session_client_id = Some(client_id);
@@ -1906,6 +1980,22 @@ impl EventLoop {
         let Some(store) = self.options.session_store() else {
             return SessionSave(None);
         };
+
+        // A fresh temporary target cleared the shared checkpoint at CONNACK.
+        // Don't repopulate it with work the origin must never replay. A
+        // committed Server Moved target no longer has an active redirect.
+        if let Some(active) = &self.active_redirect
+            && !active.session_preserved
+            && active.previous_options.client_id == self.options.client_id
+            && active.previous_options.session_store_scope() == self.options.session_store_scope()
+            && active
+                .previous_options
+                .session_store
+                .as_ref()
+                .is_some_and(|origin| Arc::ptr_eq(origin, &store))
+        {
+            return SessionSave(None);
+        }
 
         let session = self.state.persisted_session(
             &self.options,
@@ -2198,8 +2288,27 @@ impl EventLoop {
         normalized_broker_key(self.options.broker(), &transport)
     }
 
+    fn matches_parked_origin(&self, origin: &PendingRedirectOriginQos2) -> bool {
+        // A policy-approved chain can transfer the origin session to a different
+        // endpoint. A caller changing public options alone cannot do so.
+        origin.matches(&self.options)
+            || self.active_redirect.as_ref().is_some_and(|active| {
+                active.session_preserved
+                    && origin.matches(&active.previous_options)
+                    && self
+                        .current_redirect_endpoint_key()
+                        .is_some_and(|endpoint| self.redirect_visited.last() == Some(&endpoint))
+            })
+    }
+
     fn redirect_origin_session(&self) -> Option<RedirectOriginSession> {
-        if self.options.clean_start()
+        // Only a chain of session-reusing hops still owns the origin's live
+        // state. After isolation, keep the original snapshot even if empty.
+        if self
+            .active_redirect
+            .as_ref()
+            .is_some_and(|active| !active.session_preserved)
+            || self.options.clean_start()
             || self.effective_session_expiry_interval.unwrap_or(0) == 0
             || !self.has_local_session_state()
         {
@@ -2216,6 +2325,18 @@ impl EventLoop {
             session_store_key: self.session_store_key.clone(),
             effective_session_expiry_interval: self.effective_session_expiry_interval,
             broker_only_session_resume: self.broker_only_session_resume,
+            pending_qos2: self
+                .pending_redirect_origin_qos2
+                .as_ref()
+                .filter(|origin| self.matches_parked_origin(origin))
+                .map(|origin| origin.deliveries.clone())
+                .or_else(|| {
+                    self.state.ack_tracking.pending_qos2(|pkid| {
+                        let pkid = usize::from(pkid);
+                        self.state.incoming_pub.contains(pkid)
+                            && !self.state.incoming_pubrec.contains(pkid)
+                    })
+                }),
         })
     }
 
@@ -2249,6 +2370,13 @@ impl EventLoop {
             self.broker_only_session_resume = origin.broker_only_session_resume;
             self.session_store.loaded = true;
             self.session_store.clear_pending = false;
+            self.pending_redirect_origin_qos2 = origin.pending_qos2.map(|deliveries| {
+                Box::new(PendingRedirectOriginQos2 {
+                    broker: self.options.broker().clone(),
+                    transport: self.options.transport().redirect_identity(),
+                    deliveries,
+                })
+            });
         } else if active.session_preserved {
             self.session_store.loaded = true;
         } else {
@@ -2267,6 +2395,25 @@ impl EventLoop {
             self.options.session_store_scope().to_owned(),
         );
         Ok(())
+    }
+
+    fn restore_resumed_origin_qos2(&mut self) {
+        if let Some(origin) = self.pending_redirect_origin_qos2.take()
+            && !self.broker_only_session_resume
+            && self.matches_parked_origin(&origin)
+        {
+            let state = &mut self.state;
+            state
+                .ack_tracking
+                .restore_pending_qos2(origin.deliveries, |pkid| {
+                    let pkid = usize::from(pkid);
+                    if state.incoming_puback.contains(pkid) || state.incoming_pub.contains(pkid) {
+                        return false;
+                    }
+                    state.incoming_pub.insert(pkid);
+                    true
+                });
+        }
     }
 
     fn apply_redirect_profile(&mut self, profile: &RedirectTargetProfile) -> bool {
@@ -2378,6 +2525,7 @@ impl EventLoop {
     }
 
     fn rollback_redirect(&mut self) -> Result<(), SessionRestoreError> {
+        self.ack_submissions.connection_lost();
         self.last_redirect_diagnostics = Some(self.diagnostics().redirect);
         self.finish_redirect_controls(false);
         self.restore_redirect_origin()?;
@@ -2498,7 +2646,7 @@ impl EventLoop {
         }
         let (previous_options, previous_origin_session, previous_session_preserved) =
             self.active_redirect.take().map_or_else(
-                || (self.options.clone(), current_origin_session, true),
+                || (self.options.clone(), None, true),
                 |active| {
                     (
                         active.previous_options,
@@ -2527,7 +2675,7 @@ impl EventLoop {
             origin_session: if session_preserved {
                 None
             } else {
-                previous_origin_session
+                previous_origin_session.or(current_origin_session)
             },
             session_preserved,
             established: false,
@@ -2850,6 +2998,7 @@ impl EventLoop {
             self.session_store_key = Some(self.options.session_store_key());
         }
         if !reconciliation.is_fresh() {
+            self.restore_resumed_origin_qos2();
             self.prioritize_replay_pubrel();
         }
         self.network = Some(network);
@@ -2861,9 +3010,7 @@ impl EventLoop {
         let session_diagnostics = reconciliation.diagnostics(connack.session_present);
         self.connack_session = Some(session_diagnostics);
 
-        self.record_established_redirect(
-            !reconciliation.is_fresh() && !self.broker_only_session_resume,
-        );
+        self.record_established_redirect(reconciliation.resumed_local_session());
 
         if self.keepalive_timeout.is_none() && !self.effective_keep_alive.is_zero() {
             self.keepalive_timeout = Some(Box::pin(time::sleep(self.effective_keep_alive)));
@@ -3479,11 +3626,13 @@ impl EventLoop {
                 .expect("connected network")
                 .read_frame()
         );
+        let mut reclaim = std::pin::pin!(self.state.ack_tracking.reclaim_idle().fuse());
         let next_source = &mut self.next_poll_source;
         poll_fn(|cx| {
             if immediate_enabled && let Poll::Ready(result) = immediate.as_mut().poll(cx) {
                 return Poll::Ready(result.map_or(PollReady::Closed, PollReady::Immediate));
             }
+            let _ = reclaim.as_mut().poll(cx);
             let mut source = *next_source;
             for _ in 0..3 {
                 let ready = match source {
@@ -3911,6 +4060,9 @@ impl EventLoop {
         qos0_notices: &mut Vec<PublishNoticeTx>,
         checkpoint_action: &mut SessionCheckpointAction,
     ) -> Result<BatchControl, ConnectionError> {
+        if envelope.is_stale_ack() {
+            return Ok(BatchControl::Continue);
+        }
         if !matches!(envelope.request, Request::Auth(_)) || !self.state.uses_async_authentication()
         {
             return self
@@ -4685,7 +4837,7 @@ fn reject_broker_only_session_request(request: &Request, notice: Option<TrackedN
         Some(TrackedNoticeTx::Auth(notice)) => {
             drop(notice);
         }
-        None => {}
+        Some(TrackedNoticeTx::AckSubmission(_)) | None => {}
     }
 }
 
@@ -6145,8 +6297,8 @@ mod tests {
         assert!(!eventloop.state.await_pingresp());
     }
 
-    // These sizes are the pre-budget x86-64 layouts. Even an untracked request carries the
-    // inline notice storage, so growing it would penalize feature-off clients.
+    // Keep feature-off notice storage at the pre-budget size. Each envelope
+    // also carries the one inline delivery ID in its largest request (PUBLISH).
     #[cfg(all(
         target_arch = "x86_64",
         target_os = "linux",
@@ -6157,12 +6309,18 @@ mod tests {
         #[cfg(not(feature = "ordered-shutdown"))]
         {
             assert_eq!(std::mem::size_of::<Option<PublishNoticeTx>>(), 16);
-            assert_eq!(std::mem::size_of::<RequestEnvelope>(), 240);
+            assert_eq!(
+                std::mem::size_of::<RequestEnvelope>(),
+                240 + std::mem::size_of::<AckDelivery>()
+            );
         }
         #[cfg(feature = "ordered-shutdown")]
         {
             assert_eq!(std::mem::size_of::<Option<PublishNoticeTx>>(), 32);
-            assert_eq!(std::mem::size_of::<RequestEnvelope>(), 296);
+            assert_eq!(
+                std::mem::size_of::<RequestEnvelope>(),
+                296 + std::mem::size_of::<AckDelivery>()
+            );
         }
     }
 
@@ -16430,6 +16588,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fresh_redirect_target_can_checkpoint_after_a_move_or_in_its_own_scope() {
+        for (reason, scope) in [
+            (RedirectReason::ServerMoved, "origin"),
+            (RedirectReason::UseAnotherServer, "target"),
+        ] {
+            let store = CapturingSessionStore::new();
+            let mut options = MqttOptions::new("client", "primary.example");
+            options
+                .set_clean_start(false)
+                .set_session_expiry_interval(Some(60))
+                .set_session_store_scope("origin")
+                .set_session_store(store.clone())
+                .set_redirect_policy(crate::RedirectPolicy::new(
+                    std::num::NonZeroUsize::new(1).unwrap(),
+                    move |context| {
+                        RedirectDecision::follow(
+                            RedirectTargetProfile::isolated(
+                                context.references[0].clone(),
+                                Transport::tcp(),
+                            )
+                            .unwrap()
+                            .client_id(RedirectClientId::Reuse)
+                            .session(RedirectSession::Reuse {
+                                store_scope: scope.into(),
+                            }),
+                        )
+                    },
+                ));
+            let mut eventloop = EventLoop::new(options, 1);
+            mark_local_session(&mut eventloop);
+            eventloop
+                .handle_redirect_outcome(redirect_outcome(
+                    reason,
+                    RedirectSource::Disconnect,
+                    Some("target.example"),
+                ))
+                .unwrap();
+            let reconciliation = eventloop
+                .reconcile_connack_session_and_persisted_state(false)
+                .await
+                .unwrap();
+            eventloop.record_established_redirect(reconciliation.resumed_local_session());
+            eventloop.save_persisted_session().await.unwrap();
+            assert!(store.current().is_some());
+        }
+    }
+
+    #[test]
+    fn rollback_keeps_the_origin_session_when_a_reuse_chain_turns_isolated() {
+        let policy =
+            crate::RedirectPolicy::new(std::num::NonZeroUsize::new(3).unwrap(), |context| {
+                let reference = &context.references[0];
+                let mut profile =
+                    RedirectTargetProfile::isolated(reference.clone(), Transport::tcp()).unwrap();
+                if reference.raw() == "shared.example" {
+                    profile = profile.client_id(RedirectClientId::Reuse).session(
+                        RedirectSession::Reuse {
+                            store_scope: "shared".into(),
+                        },
+                    );
+                }
+                RedirectDecision::follow(profile)
+            });
+        let mut options = MqttOptions::new("client", "primary.example");
+        options
+            .set_clean_start(false)
+            .set_session_expiry_interval(Some(60))
+            .set_session_store_scope("shared")
+            .set_redirect_policy(policy);
+        let mut eventloop = EventLoop::new(options, 1);
+        mark_local_session(&mut eventloop);
+        let mut publish = Publish::new("origin/replay", QoS::AtLeastOnce, "origin", None);
+        publish.pkid = 7;
+        eventloop
+            .pending
+            .push_back(RequestEnvelope::plain_replay(Request::Publish(publish)));
+
+        for target in ["shared.example", "isolated.example", "another.example"] {
+            eventloop
+                .handle_redirect_outcome(redirect_outcome(
+                    RedirectReason::UseAnotherServer,
+                    RedirectSource::ConnAck,
+                    Some(target),
+                ))
+                .unwrap();
+        }
+        eventloop.rollback_redirect().unwrap();
+        assert_eq!(
+            eventloop.options.broker().tcp_address(),
+            Some(("primary.example", 1883))
+        );
+        eventloop.reconcile_connack_session(true).unwrap();
+        assert!(
+            matches!(&eventloop.pending.front().unwrap().request, Request::Publish(p) if p.pkid == 7)
+        );
+    }
+
+    #[tokio::test]
     async fn failed_temporary_isolated_redirect_restores_the_in_memory_origin_session() {
         let policy =
             crate::RedirectPolicy::new(std::num::NonZeroUsize::new(1).unwrap(), |context| {
@@ -16791,6 +17047,7 @@ impl EventLoop {
     ///
     /// Returns connection, protocol, or request-processing errors encountered while polling.
     pub async fn poll(&mut self) -> Result<Event, ConnectionError> {
+        self.attach_ack_tracking();
         self.poll_inner().await
     }
 }

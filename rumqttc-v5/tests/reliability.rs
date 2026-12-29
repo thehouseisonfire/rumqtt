@@ -1695,6 +1695,53 @@ async fn broker_only_session_resume_compatibility_mode_accepts_session_present()
 }
 
 #[tokio::test]
+async fn checkpoint_restore_invalidates_previously_queued_manual_acks() {
+    let (listener, port) = reserve_listener().await;
+    let mut session = persisted_qos1_session("dummy");
+    session.ack_mode = PersistedAckMode::Manual;
+    session.replay.clear();
+    let mut options = MqttOptions::new("dummy", ("127.0.0.1", port));
+    options
+        .set_clean_start(false)
+        .set_session_expiry_interval(Some(PERSISTENT_SESSION_EXPIRY))
+        .set_ack_mode(AckMode::Manual)
+        .set_session_store(MemorySessionStore::new(Some(session)));
+    let broker = task::spawn(TestBroker::from_listener(
+        listener,
+        ConnectBehavior::Accept {
+            session_saved: true,
+        },
+    ));
+    let (client, mut eventloop) = AsyncClient::builder(options).capacity(2).build();
+    let mut publish = Publish::new("before", QoS::AtLeastOnce, "old", None);
+    publish.pkid = 7;
+    eventloop
+        .state
+        .handle_incoming_packet(Packet::Publish(publish))
+        .unwrap();
+    let Some(Event::Incoming(Packet::Publish(delivery))) = eventloop.state.events.pop_front()
+    else {
+        panic!("expected local delivery");
+    };
+    let ack = client.prepare_delivery_ack(&delivery).unwrap();
+    client.try_ack_delivery(&ack).unwrap();
+
+    assert!(
+        matches!(time::timeout(TEST_TIMEOUT, eventloop.poll()).await.unwrap().unwrap(), Event::Incoming(Packet::ConnAck(c)) if c.session_present)
+    );
+    let _broker = broker.await.unwrap();
+    // The next control should reach the wire without sending the obsolete PUBACK.
+    client.try_subscribe("after", QoS::AtMostOnce).unwrap();
+    assert!(matches!(
+        time::timeout(TEST_TIMEOUT, eventloop.poll())
+            .await
+            .unwrap()
+            .unwrap(),
+        Event::Outgoing(Outgoing::Subscribe(_))
+    ));
+}
+
+#[tokio::test]
 async fn restored_version_two_checkpoint_replays_qos1_with_a_high_packet_identifier() {
     let (listener, port) = reserve_listener().await;
     let pkid = u16::MAX;
@@ -2058,6 +2105,99 @@ async fn receive_broker_redirect(
         Event::Incoming(Packet::Publish(_))
     );
     (client, eventloop, peers)
+}
+
+#[tokio::test(start_paused = true)]
+async fn temporary_target_replay_requires_confirmed_session_continuity() {
+    for resumed in [false, true] {
+        for chained in [false, true] {
+            let (client, mut eventloop, peers) = receive_broker_redirect(Duration::ZERO).await;
+            let store = MemorySessionStore::new(None);
+            eventloop
+                .options
+                .set_session_store(store.clone())
+                .set_redirect_policy(RedirectPolicy::new(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                    |context| {
+                        let reference = &context.references[0];
+                        let mut profile =
+                            RedirectTargetProfile::isolated(reference.clone(), Transport::tcp())
+                                .unwrap();
+                        if reference.raw() == "target.example" {
+                            profile = profile.client_id(RedirectClientId::Reuse).session(
+                                RedirectSession::Reuse {
+                                    store_scope: "shared".into(),
+                                },
+                            );
+                        }
+                        RedirectDecision::follow(profile)
+                    },
+                ));
+            assert_matches!(eventloop.poll().await.unwrap(), Event::Redirect(_));
+            let mut target = accept_redirect_test_connection(&mut eventloop, &peers, resumed).await;
+            client
+                .try_publish("target", "pending", PublishOptions::at_least_once())
+                .unwrap();
+            assert_matches!(
+                eventloop.poll().await.unwrap(),
+                Event::Outgoing(Outgoing::Publish(_))
+            );
+            let publish = target.read_publish().await.unwrap();
+            assert_eq!(
+                store.current().is_some_and(|s| !s.replay.is_empty()),
+                resumed
+            );
+            if chained {
+                target
+                    .send_packet(Packet::Disconnect(Disconnect {
+                        reason_code: DisconnectReasonCode::UseAnotherServer,
+                        properties: Some(DisconnectProperties {
+                            server_reference: Some("isolated.example".into()),
+                            session_expiry_interval: None,
+                            reason_string: None,
+                            user_properties: Vec::new(),
+                        }),
+                    }))
+                    .await;
+                assert_matches!(eventloop.poll().await.unwrap(), Event::Redirect(_));
+                let (error, ()) = tokio::join!(eventloop.poll(), async {
+                    drop(peers.recv_async().await.unwrap());
+                });
+                assert_matches!(error, Err(ConnectionError::Redirect(_)));
+            } else {
+                drop(target);
+                assert!(eventloop.poll().await.is_err());
+            }
+            assert_eq!(
+                eventloop.options.broker().tcp_address(),
+                Some(("origin.example", 1883))
+            );
+            assert_eq!(eventloop.pending_len(), usize::from(resumed));
+            if resumed {
+                let mut origin =
+                    accept_redirect_test_connection(&mut eventloop, &peers, true).await;
+                assert_matches!(
+                    eventloop.poll().await.unwrap(),
+                    Event::Outgoing(Outgoing::Publish(_))
+                );
+                let replay = origin.read_publish().await.unwrap();
+                assert!(replay.dup);
+                assert_eq!(replay.pkid, publish.pkid);
+            } else {
+                assert!(store.current().is_none());
+                let (result, _origin) = tokio::join!(eventloop.poll(), async {
+                    TestBroker::from_socket(
+                        peers.recv_async().await.unwrap(),
+                        ConnectBehavior::Accept {
+                            session_saved: true,
+                        },
+                    )
+                    .await
+                });
+                assert_matches!(result, Err(ConnectionError::SessionStateMismatch { .. }));
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

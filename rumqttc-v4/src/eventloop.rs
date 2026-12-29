@@ -9,6 +9,7 @@ use crate::{
     framed::{IncomingFrame, Network, ReadBatch, ReadBatchError, ReadBatchOutcome},
 };
 use futures_util::FutureExt;
+use rumqttc_core::ack_submissions::{AckDelivery, AckSubmissions};
 
 use crate::framed::AsyncReadWrite;
 use crate::mqttbytes::v4::{ConnAck, Connect, ConnectReturnCode, Publish, Subscribe, Unsubscribe};
@@ -37,7 +38,7 @@ mod ordered_disconnect;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -144,6 +145,27 @@ impl RequestEnvelope {
 
     pub(crate) const fn plain(request: Request) -> Self {
         Self::from_parts_with_replay(request, None, false)
+    }
+
+    pub(crate) fn submitted(
+        request: Request,
+        acknowledgements: &Weak<AckSubmissions>,
+        delivery: Option<AckDelivery>,
+    ) -> Self {
+        let mut envelope = Self::plain(request);
+        let pkid = match &envelope.request {
+            Request::PubAck(ack) => ack.pkid,
+            Request::PubRec(rec) => rec.pkid,
+            _ => return envelope,
+        };
+        envelope.notice = acknowledgements.upgrade().map(|registry| {
+            TrackedNoticeTx::AckSubmission(Box::new(registry.register(pkid, delivery)))
+        });
+        envelope
+    }
+
+    fn is_stale_ack(&self) -> bool {
+        matches!(&self.notice, Some(TrackedNoticeTx::AckSubmission(ack)) if ack.is_stale())
     }
 
     pub(crate) const fn plain_replay(request: Request) -> Self {
@@ -558,6 +580,7 @@ pub struct EventLoop {
     pending_wait_started: Option<Instant>,
     /// Normal requests in the channel ahead of the control at the back of pending.
     deferred_control_requests: usize,
+    pub(crate) ack_submissions: Arc<AckSubmissions>,
 }
 
 /// Keep a response deadline attached only while its batch future is alive.
@@ -751,6 +774,9 @@ impl EventLoop {
         let pending = VecDeque::new();
         let max_inflight = mqtt_options.inflight;
         let ack_mode = mqtt_options.ack_mode;
+        let ack_submissions = Arc::new(AckSubmissions::default());
+        let mut state = MqttState::new_internal(max_inflight, ack_mode);
+        state.ack_tracking.attach(&ack_submissions);
 
         Self {
             #[cfg(feature = "session-recovery")]
@@ -762,7 +788,7 @@ impl EventLoop {
             recovery_clean_finished: false,
             mqtt_options,
             connection_observation: None,
-            state: MqttState::new_internal(max_inflight, ack_mode),
+            state,
             requests_rx,
             control_requests_rx,
             immediate_disconnect_rx,
@@ -805,6 +831,7 @@ impl EventLoop {
             telemetry: crate::instrumentation::ConnectionTelemetry::default(),
             pending_wait_started: None,
             deferred_control_requests: 0,
+            ack_submissions,
         }
     }
 
@@ -817,6 +844,8 @@ impl EventLoop {
     /// > Use [`pending_len`](Self::pending_len) or [`pending_is_empty`](Self::pending_is_empty)
     /// > for observation-only checks.
     pub fn clean(&mut self) {
+        self.state.ack_tracking.attach(&self.ack_submissions);
+        self.ack_submissions.connection_lost();
         self.finish_deferred_control_snapshot();
         self.pending_wait_started = None;
         #[cfg(feature = "session-recovery")]
@@ -936,6 +965,7 @@ impl EventLoop {
     /// This is an instantaneous drain, not a producer lock: callers are responsible for
     /// synchronizing acknowledgement producers across the surrounding generation transition.
     pub fn discard_pending_manual_acknowledgements(&mut self) {
+        self.ack_submissions.discard_submissions();
         self.finish_deferred_control_snapshot();
         if self
             .pending
@@ -1104,6 +1134,7 @@ impl EventLoop {
 
     fn fail_tracked_notice(notice: TrackedNoticeTx, reason: NoticeFailureReason) {
         match notice {
+            TrackedNoticeTx::AckSubmission(_) => {}
             TrackedNoticeTx::Publish(notice) => {
                 notice.error(reason.publish_error());
             }
@@ -1153,6 +1184,7 @@ impl EventLoop {
     }
 
     fn reset_session_state_internal(&mut self, store_reset: SessionStoreResetAction) {
+        self.state.ack_tracking.attach(&self.ack_submissions);
         #[cfg(feature = "ordered-shutdown")]
         if self.requests_rx.gate().has_fence()
             && (!self.pending.is_empty()
@@ -1826,11 +1858,13 @@ impl EventLoop {
                 .expect("connected network")
                 .read_frame()
         );
+        let mut reclaim = std::pin::pin!(self.state.ack_tracking.reclaim_idle().fuse());
         let next_source = &mut self.next_poll_source;
         poll_fn(|cx| {
             if immediate_enabled && let Poll::Ready(result) = immediate.as_mut().poll(cx) {
                 return Poll::Ready(result.map_or(PollReady::Closed, PollReady::Immediate));
             }
+            let _ = reclaim.as_mut().poll(cx);
             let mut source = *next_source;
             for _ in 0..3 {
                 let ready = match source {
@@ -2229,6 +2263,9 @@ impl EventLoop {
         should_flush: &mut bool,
         qos0_notices: &mut Vec<PublishNoticeTx>,
     ) -> Result<BatchControl, ConnectionError> {
+        if envelope.is_stale_ack() {
+            return Ok(BatchControl::Continue);
+        }
         #[cfg(not(feature = "ordered-shutdown"))]
         let RequestEnvelope {
             request,
@@ -7339,6 +7376,7 @@ impl EventLoop {
     ///
     /// Returns connection, protocol, or request-processing errors encountered while polling.
     pub async fn poll(&mut self) -> Result<Event, ConnectionError> {
+        self.state.ack_tracking.attach(&self.ack_submissions);
         self.poll_inner().await
     }
 }

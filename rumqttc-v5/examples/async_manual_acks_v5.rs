@@ -64,16 +64,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let Packet::Publish(publish) = packet else {
                 continue;
             };
-            // this time we will ack incoming publishes using prepared ACK packets.
-            // Its important not to block notifier as this can cause deadlock.
+            let Some(mut ack) = client.prepare_delivery_ack(&publish) else {
+                continue;
+            };
+            let add_properties = (publish.pkid & 1) != 0;
+            // Keep polling while the acknowledgement waits for channel capacity.
             let c = client.clone();
             tokio::spawn(async move {
-                let Some(mut ack) = c.prepare_ack(&publish) else {
-                    return;
-                };
-
-                if (publish.pkid & 1) != 0 {
-                    match &mut ack {
+                if add_properties {
+                    match ack.packet_mut() {
                         ManualAck::PubAck(puback) => {
                             puback.reason = PubAckReason::NoMatchingSubscribers;
                             puback.properties = Some(PubAckProperties {
@@ -91,7 +90,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
 
-                c.manual_ack(ack).await.unwrap();
+                c.ack_delivery(ack).await.unwrap();
             });
         }
     }

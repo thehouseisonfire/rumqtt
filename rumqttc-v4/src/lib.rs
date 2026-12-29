@@ -86,7 +86,7 @@ mod proxy;
 
 pub use client::{
     AsyncClient, AsyncClientBuilder, Client, ClientBuildError, ClientBuilder, ClientError,
-    Connection, IntoPublishPayload, InvalidTopic, InvalidTopicFilter, Iter, ManualAck,
+    Connection, DeliveryAck, IntoPublishPayload, InvalidTopic, InvalidTopicFilter, Iter, ManualAck,
     PublishOptions, PublishTopic, RecvError, RecvTimeoutError, SubscribeFilterInput, TopicFilter,
     TryRecvError, ValidatedTopic, ValidatedTopicFilter,
 };

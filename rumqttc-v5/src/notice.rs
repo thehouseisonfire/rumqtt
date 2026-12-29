@@ -824,6 +824,8 @@ impl AuthNoticeTx {
 
 #[derive(Debug)]
 pub enum TrackedNoticeTx {
+    // ACK requests use the envelope's notice slot for their submission guard.
+    AckSubmission(Box<rumqttc_core::ack_submissions::AckSubmission>),
     Publish(PublishNoticeTx),
     Subscribe(SubscribeNoticeTx),
     Unsubscribe(UnsubscribeNoticeTx),

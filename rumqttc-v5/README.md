@@ -623,6 +623,19 @@ the broker's original redirect outcome and does not commit the new endpoint.
 If graceful or immediate client shutdown is already queued, shutdown takes
 precedence and no redirect policy or target transition is applied.
 
+A redirect profile can allow session reuse. Each successful CONNACK must also
+confirm resumption of the local session for its pending work to follow the
+client back to the origin. A redirect during CONNECT leaves that decision to
+the next target.
+
+When a temporary target starts a fresh session under the origin's client ID
+and store scope, the client clears the shared checkpoint and keeps the
+target's work in memory only. Use a separate store scope for a temporary
+target that needs its own durable checkpoint. If the origin later reports
+Session Present without matching local state, the default strict policy
+returns `SessionStateMismatch`. A successful `Server Moved` commits the
+target as the new endpoint and permits normal checkpointing.
+
 ## Protocol compatibility and session observations
 
 `ProtocolCompatibility` owns the deliberate `BrokerSessionResumePolicy`

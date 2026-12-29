@@ -437,6 +437,14 @@ options.set_socket_connector(|host, network_options| async move {
 If your connector already performs TLS or proxy work, configure `MqttOptions` so
 those layers are not applied twice.
 
+## Constructing PUBLISH packets
+
+The v4 and v5 `Publish` structs include a local `delivery_id`. Constructors
+set it to `None`. Add `delivery_id: None` to explicit packet literals and use
+`..` in patterns that only inspect the MQTT fields. The codec ignores this
+field when writing and leaves it empty when reading. The client sets it
+when delivering a manual-ACK message.
+
 ## Manual acknowledgement
 
 Manual acknowledgement is configured through `AckMode`.
@@ -458,9 +466,12 @@ assert_eq!(options.ack_mode(), AckMode::Manual);
 ```
 
 In manual mode, applications must acknowledge every incoming QoS 1 or QoS 2
-publish. The simple path is `client.ack(&publish)`. Use `prepare_ack(...)` plus
-`manual_ack(...)` when the ACK must be deferred or customized. MQTT 5 ACK
-packets can carry reason codes and properties before `manual_ack(...)`.
+publish. The simple path is `client.ack(&publish)`. Use `prepare_delivery_ack`
+and `ack_delivery` for deferred work. MQTT 5 applications can customize reason
+codes and properties through `DeliveryAck::packet_mut`. The raw `prepare_ack`
+and `manual_ack` APIs require a matching delivery in the event loop's adopted
+state at submission time.
+See the [manual ACK recipe](docs/recipes/manual-acks.md) for handle lifetimes.
 
 ## Topic aliases in MQTT 5
 

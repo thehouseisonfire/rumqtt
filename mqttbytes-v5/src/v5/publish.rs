@@ -8,7 +8,7 @@ use alloc::{string::String, vec::Vec};
 use bytes::{Buf, Bytes};
 
 /// Publish packet
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, Eq, Default)]
 pub struct Publish {
     pub dup: bool,
     pub qos: QoS,
@@ -17,6 +17,22 @@ pub struct Publish {
     pub pkid: u16,
     pub payload: Bytes,
     pub properties: Option<PublishProperties>,
+    /// Local identity assigned by a manual-ACK receiver. Leave this as `None`
+    /// when building a packet. Encoding and packet equality ignore it.
+    pub delivery_id: Option<core::num::NonZeroU64>,
+}
+
+// Compare the MQTT packet independently of the receiving client's metadata.
+impl PartialEq for Publish {
+    fn eq(&self, other: &Self) -> bool {
+        self.dup == other.dup
+            && self.qos == other.qos
+            && self.retain == other.retain
+            && self.pkid == other.pkid
+            && self.topic == other.topic
+            && self.payload == other.payload
+            && self.properties == other.properties
+    }
 }
 
 impl Publish {
@@ -92,6 +108,7 @@ impl Publish {
             retain,
             qos,
             pkid,
+            delivery_id: None,
             topic,
             payload: bytes,
             properties,
@@ -362,6 +379,24 @@ mod test {
     use alloc::vec;
     use bytes::{Bytes, BytesMut};
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn delivery_identity_is_local_to_the_receiver() {
+        let mut packet = Publish::new("a", QoS::AtLeastOnce, vec![42], None);
+        packet.pkid = 7;
+        let mut original = BytesMut::new();
+        packet.write(&mut original).unwrap();
+        let mut delivered = packet.clone();
+        delivered.delivery_id = core::num::NonZeroU64::new(42);
+        assert_eq!(delivered, packet);
+        assert_eq!(delivered.size(), packet.size());
+        let mut wire = BytesMut::new();
+        delivered.write(&mut wire).unwrap();
+        assert_eq!(wire, original);
+        let header = crate::parse_fixed_header(wire.iter()).unwrap();
+        let decoded = Publish::read(header, wire.freeze()).unwrap();
+        assert_eq!(decoded.delivery_id, None);
+    }
 
     #[test]
     fn length_calculation() {

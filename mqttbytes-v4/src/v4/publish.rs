@@ -6,7 +6,7 @@ use alloc::{string::String, vec::Vec};
 use bytes::{Buf, Bytes};
 
 /// Publish packet
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct Publish {
     pub dup: bool,
     pub qos: QoS,
@@ -14,6 +14,21 @@ pub struct Publish {
     pub topic: Bytes,
     pub pkid: u16,
     pub payload: Bytes,
+    /// Local identity assigned by a manual-ACK receiver. Leave this as `None`
+    /// when building a packet. Encoding and packet equality ignore it.
+    pub delivery_id: Option<core::num::NonZeroU64>,
+}
+
+// Compare the MQTT packet independently of the receiving client's metadata.
+impl PartialEq for Publish {
+    fn eq(&self, other: &Self) -> bool {
+        self.dup == other.dup
+            && self.qos == other.qos
+            && self.retain == other.retain
+            && self.pkid == other.pkid
+            && self.topic == other.topic
+            && self.payload == other.payload
+    }
 }
 
 impl Publish {
@@ -24,6 +39,7 @@ impl Publish {
             qos,
             retain: false,
             pkid: 0,
+            delivery_id: None,
             topic: Bytes::from(topic.into_bytes()),
             payload: Bytes::from(payload.into()),
         }
@@ -36,6 +52,7 @@ impl Publish {
             qos,
             retain: false,
             pkid: 0,
+            delivery_id: None,
             topic: Bytes::from(topic.into_bytes()),
             payload,
         }
@@ -85,6 +102,7 @@ impl Publish {
             retain,
             qos,
             pkid,
+            delivery_id: None,
             topic,
             payload: bytes,
         };
@@ -180,6 +198,24 @@ mod test {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn delivery_identity_is_local_to_the_receiver() {
+        let mut packet = Publish::new("a", QoS::AtLeastOnce, vec![42]);
+        packet.pkid = 7;
+        let mut original = BytesMut::new();
+        packet.write(&mut original).unwrap();
+        let mut delivered = packet.clone();
+        delivered.delivery_id = core::num::NonZeroU64::new(42);
+        assert_eq!(delivered, packet);
+        assert_eq!(delivered.size(), packet.size());
+        let mut wire = BytesMut::new();
+        delivered.write(&mut wire).unwrap();
+        assert_eq!(wire, original);
+        let header = crate::parse_fixed_header(wire.iter()).unwrap();
+        let decoded = Publish::read(header, wire.freeze()).unwrap();
+        assert_eq!(decoded.delivery_id, None);
+    }
+
+    #[test]
     fn qos1_publish_parsing_works() {
         let stream = &[
             0b0011_0010,
@@ -215,6 +251,7 @@ mod test {
                 retain: false,
                 topic: Bytes::from_static(b"a/b"),
                 pkid: 10,
+                delivery_id: None,
                 payload: Bytes::from(&payload[..]),
             }
         );
@@ -251,6 +288,7 @@ mod test {
                 retain: false,
                 topic: Bytes::from_static(b"a/b"),
                 pkid: 0,
+                delivery_id: None,
                 payload: Bytes::from(&[0x01, 0x02][..]),
             }
         );
@@ -283,6 +321,7 @@ mod test {
                 retain: true,
                 topic: Bytes::from_static(b"a/b"),
                 pkid: 0,
+                delivery_id: None,
                 payload: Bytes::from(&[0x01, 0x02][..]),
             }
         );
@@ -313,6 +352,7 @@ mod test {
                 retain: true,
                 topic: Bytes::from_static(b"a/b"),
                 pkid: 0,
+                delivery_id: None,
                 payload: Bytes::new(),
             }
         );
@@ -326,6 +366,7 @@ mod test {
             retain: false,
             topic: Bytes::from_static(b"a/b"),
             pkid: 10,
+            delivery_id: None,
             payload: Bytes::from(vec![0xF1, 0xF2, 0xF3, 0xF4]),
         };
 
@@ -360,6 +401,7 @@ mod test {
             retain: false,
             topic: Bytes::from_static(b"a/b"),
             pkid: 0,
+            delivery_id: None,
             payload: Bytes::from(vec![0xE1, 0xE2, 0xE3, 0xE4]),
         };
 
@@ -392,6 +434,7 @@ mod test {
             retain: true,
             topic: Bytes::from_static(b"a/b"),
             pkid: 0,
+            delivery_id: None,
             payload: Bytes::new(),
         };
 
@@ -409,6 +452,7 @@ mod test {
             retain: false,
             topic: Bytes::from_static(b"a/b"),
             pkid: 10,
+            delivery_id: None,
             payload: Bytes::from(vec![0xE1, 0xE2]),
         };
 
@@ -449,6 +493,7 @@ mod test {
             retain: false,
             topic: Bytes::from_static(b""),
             pkid: 0,
+            delivery_id: None,
             payload: Bytes::from(vec![0xE1, 0xE2]),
         };
 
@@ -507,6 +552,7 @@ mod test {
             retain: false,
             topic: Bytes::from_static(b"a/b"),
             pkid: 0,
+            delivery_id: None,
             payload: Bytes::from(vec![0xE1, 0xE2]),
         };
 
@@ -546,6 +592,7 @@ mod test {
             retain: false,
             topic: Bytes::from_static(&[0xED, 0xA0, 0x80]), // U+D800
             pkid: 0,
+            delivery_id: None,
             payload: Bytes::from(vec![0xE1, 0xE2]),
         };
 
@@ -581,6 +628,7 @@ mod test {
             retain: false,
             topic: Bytes::from_static(&[0xC0, 0x80]), // overlong U+0000
             pkid: 0,
+            delivery_id: None,
             payload: Bytes::from(vec![0xE1]),
         };
 
@@ -616,6 +664,7 @@ mod test {
             retain: false,
             topic: Bytes::from_static(b"a\0b"),
             pkid: 0,
+            delivery_id: None,
             payload: Bytes::from(vec![0xE1]),
         };
 

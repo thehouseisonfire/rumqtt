@@ -29,6 +29,7 @@ use crate::{
 
 use bytes::Bytes;
 use flume::{SendError, Sender, TrySendError};
+use rumqttc_core::ack_submissions::AckDelivery;
 use rumqttc_core::sync_driver::SyncDriver;
 use tokio::runtime::{self, Runtime};
 
@@ -481,21 +482,23 @@ fn map_plain_try_send_error(error: TrySendError<Request>) -> ClientError {
     }
 }
 
+#[cfg(not(feature = "ordered-shutdown"))]
+type ControlSender = Sender<RequestEnvelope>;
+#[cfg(feature = "ordered-shutdown")]
+type ControlSender = rumqttc_core::admission::Sender<RequestEnvelope>;
+
 #[derive(Clone, Debug)]
 enum RequestSender {
     Plain(Sender<Request>),
     WithNotice {
+        ack_submissions: std::sync::Weak<rumqttc_core::ack_submissions::AckSubmissions>,
         #[cfg(not(feature = "ordered-shutdown"))]
         requests: Sender<RequestEnvelope>,
 
         #[cfg(feature = "ordered-shutdown")]
         requests: rumqttc_core::admission::Sender<RequestEnvelope>,
 
-        #[cfg(not(feature = "ordered-shutdown"))]
-        control_requests: Sender<RequestEnvelope>,
-
-        #[cfg(feature = "ordered-shutdown")]
-        control_requests: rumqttc_core::admission::Sender<RequestEnvelope>,
+        control_requests: ControlSender,
 
         #[cfg(not(feature = "ordered-shutdown"))]
         immediate_disconnect: Sender<RequestEnvelope>,
@@ -587,11 +590,40 @@ const fn is_publish_request(request: &Request) -> bool {
     }
 }
 
-/// Prepared acknowledgement packet for manual acknowledgement mode.
+/// Raw acknowledgement packet for manual acknowledgement mode.
+///
+/// Submitting a raw ACK binds its packet identifier to the event loop's
+/// currently adopted state. After replacing [`EventLoop::state`] or injecting
+/// a PUBLISH directly, poll the event loop before submitting a raw ACK.
+/// Use [`DeliveryAck`] to queue an ACK before adoption.
+///
+/// Successful submission confirms queueing. The event loop may discard a
+/// stale ACK before sending it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManualAck {
     PubAck(PubAck),
     PubRec(PubRec),
+}
+
+/// An acknowledgement prepared for a particular received PUBLISH.
+#[derive(Clone, Debug)]
+pub struct DeliveryAck {
+    packet: ManualAck,
+    delivery: AckDelivery,
+}
+
+impl DeliveryAck {
+    /// Accesses the acknowledgement packet.
+    #[must_use]
+    pub const fn packet(&self) -> &ManualAck {
+        &self.packet
+    }
+
+    /// Edits the acknowledgement packet, for example its MQTT 5 reason code.
+    /// Keep the packet identifier and acknowledgement kind from the delivery.
+    pub const fn packet_mut(&mut self) -> &mut ManualAck {
+        &mut self.packet
+    }
 }
 
 impl ManualAck {
@@ -730,6 +762,7 @@ fn build_async_client(
         );
     let client = AsyncClient {
         request_tx: RequestSender::WithNotice {
+            ack_submissions: std::sync::Arc::downgrade(&eventloop.ack_submissions),
             requests: request_tx,
             control_requests: control_request_tx,
             immediate_disconnect: immediate_disconnect_tx,
@@ -1007,6 +1040,7 @@ impl AsyncClient {
             RequestSender::WithNotice {
                 requests,
                 control_requests,
+                ack_submissions,
                 ..
             } => {
                 let tx = if is_publish_request(&request) {
@@ -1014,7 +1048,7 @@ impl AsyncClient {
                 } else {
                     control_requests
                 };
-                tx.send_async(RequestEnvelope::plain(request))
+                tx.send_async(RequestEnvelope::submitted(request, ack_submissions, None))
                     .await
                     .map_err(map_send_envelope_error)
             }
@@ -1151,6 +1185,7 @@ impl AsyncClient {
             RequestSender::WithNotice {
                 requests,
                 control_requests,
+                ack_submissions,
                 ..
             } => {
                 let tx = if is_publish_request(&request) {
@@ -1158,7 +1193,7 @@ impl AsyncClient {
                 } else {
                     control_requests
                 };
-                tx.try_send(RequestEnvelope::plain(request))
+                tx.try_send(RequestEnvelope::submitted(request, ack_submissions, None))
                     .map_err(map_try_send_envelope_error)
             }
         }
@@ -1170,6 +1205,7 @@ impl AsyncClient {
             RequestSender::WithNotice {
                 requests,
                 control_requests,
+                ack_submissions,
                 ..
             } => {
                 let tx = if is_publish_request(&request) {
@@ -1177,7 +1213,7 @@ impl AsyncClient {
                 } else {
                     control_requests
                 };
-                tx.send(RequestEnvelope::plain(request))
+                tx.send(RequestEnvelope::submitted(request, ack_submissions, None))
                     .map_err(map_send_envelope_error)
             }
         }
@@ -1613,6 +1649,9 @@ impl AsyncClient {
 
     /// Prepares a MQTT PubAck/PubRec packet for manual acknowledgement.
     ///
+    /// The returned packet selects the current delivery when submitted.
+    /// Use [`Self::prepare_delivery_ack`] to retain a specific delivery.
+    ///
     /// Returns `None` for `QoS0` publishes, which do not require acknowledgement.
     ///
     /// This is typically used together with
@@ -1649,6 +1688,66 @@ impl AsyncClient {
     /// ```
     pub const fn prepare_ack(&self, publish: &Publish) -> Option<ManualAck> {
         prepare_ack(publish)
+    }
+
+    fn delivery_request(
+        &self,
+        ack: DeliveryAck,
+    ) -> Result<(&ControlSender, RequestEnvelope), ClientError> {
+        let RequestSender::WithNotice {
+            control_requests,
+            ack_submissions,
+            ..
+        } = &self.request_tx
+        else {
+            return Err(ClientError::TrackingUnavailable);
+        };
+        let envelope = RequestEnvelope::submitted(
+            ack.packet.into_request(),
+            ack_submissions,
+            Some(ack.delivery),
+        );
+        Ok((control_requests, envelope))
+    }
+
+    /// Binds an ACK to the original received PUBLISH, or a clone of that PUBLISH.
+    ///
+    /// Topic and payload edits preserve the delivery identity. You can drop
+    /// the PUBLISH and submit the handle independently. Returns `None` when the
+    /// packet has no tracked delivery or does not need acknowledgement.
+    #[must_use]
+    pub fn prepare_delivery_ack(&self, publish: &Publish) -> Option<DeliveryAck> {
+        if matches!(self.request_tx, RequestSender::Plain(_)) {
+            return None;
+        }
+        let packet = self.prepare_ack(publish)?;
+        let delivery = publish.delivery_id?;
+        Some(DeliveryAck { packet, delivery })
+    }
+
+    /// Queues an ACK for the delivery captured by [`Self::prepare_delivery_ack`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request cannot be queued or delivery tracking
+    /// is unavailable for this client.
+    pub async fn ack_delivery(&self, ack: DeliveryAck) -> Result<(), ClientError> {
+        let (tx, request) = self.delivery_request(ack)?;
+        tx.send_async(request)
+            .await
+            .map_err(map_send_envelope_error)
+    }
+
+    /// Attempts to queue a delivery-bound ACK immediately.
+    /// You can retry with the same handle if the request channel is full.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request cannot be queued or delivery tracking
+    /// is unavailable for this client.
+    pub fn try_ack_delivery(&self, ack: &DeliveryAck) -> Result<(), ClientError> {
+        let (tx, request) = self.delivery_request(ack.clone())?;
+        tx.try_send(request).map_err(map_try_send_envelope_error)
     }
 
     /// Queues a prepared MQTT PubAck/PubRec through this client.
@@ -1690,6 +1789,9 @@ impl AsyncClient {
     /// Returns an error if the derived acknowledgement cannot be queued on the
     /// client's request channel.
     pub async fn ack(&self, publish: &Publish) -> Result<(), ClientError> {
+        if let Some(ack) = self.prepare_delivery_ack(publish) {
+            return self.ack_delivery(ack).await;
+        }
         if let Some(ack) = self.prepare_ack(publish) {
             self.manual_ack(ack).await?;
         }
@@ -1704,6 +1806,9 @@ impl AsyncClient {
     /// Returns an error if the derived acknowledgement cannot be queued
     /// immediately through this client.
     pub fn try_ack(&self, publish: &Publish) -> Result<(), ClientError> {
+        if let Some(ack) = self.prepare_delivery_ack(publish) {
+            return self.try_ack_delivery(&ack);
+        }
         if let Some(ack) = self.prepare_ack(publish) {
             self.try_manual_ack(ack)?;
         }
@@ -3105,6 +3210,36 @@ impl Client {
         self.client.prepare_ack(publish)
     }
 
+    /// Binds an ACK to the original received PUBLISH.
+    ///
+    /// See [`AsyncClient::prepare_delivery_ack`] for the delivery lifetime.
+    #[must_use]
+    pub fn prepare_delivery_ack(&self, publish: &Publish) -> Option<DeliveryAck> {
+        self.client.prepare_delivery_ack(publish)
+    }
+
+    /// Queues a delivery-bound ACK, waiting for channel admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request cannot be queued or delivery tracking
+    /// is unavailable for this client.
+    pub fn ack_delivery(&self, ack: DeliveryAck) -> Result<(), ClientError> {
+        let (tx, request) = self.client.delivery_request(ack)?;
+        tx.send(request).map_err(map_send_envelope_error)
+    }
+
+    /// Attempts to queue a delivery-bound ACK immediately.
+    /// You can retry with the same handle if the request channel is full.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request cannot be queued or delivery tracking
+    /// is unavailable for this client.
+    pub fn try_ack_delivery(&self, ack: &DeliveryAck) -> Result<(), ClientError> {
+        self.client.try_ack_delivery(ack)
+    }
+
     /// Queues a prepared MQTT PubAck/PubRec through this client.
     ///
     /// # Errors
@@ -3137,6 +3272,9 @@ impl Client {
     /// Returns an error if the derived acknowledgement cannot be queued on the
     /// client's request channel.
     pub fn ack(&self, publish: &Publish) -> Result<(), ClientError> {
+        if let Some(ack) = self.prepare_delivery_ack(publish) {
+            return self.ack_delivery(ack);
+        }
         if let Some(ack) = self.prepare_ack(publish) {
             self.manual_ack(ack)?;
         }
@@ -3151,10 +3289,7 @@ impl Client {
     /// Returns an error if the derived acknowledgement cannot be queued
     /// immediately through this client.
     pub fn try_ack(&self, publish: &Publish) -> Result<(), ClientError> {
-        if let Some(ack) = self.prepare_ack(publish) {
-            self.try_manual_ack(ack)?;
-        }
-        Ok(())
+        self.client.try_ack(publish)
     }
 
     /// Queues an MQTT AUTH packet through this client.
@@ -5844,6 +5979,7 @@ mod test {
 
         let client = AsyncClient {
             request_tx: RequestSender::WithNotice {
+                ack_submissions: std::sync::Weak::new(),
                 requests,
                 control_requests,
                 immediate_disconnect,
@@ -5937,6 +6073,7 @@ mod test {
 
         let client = AsyncClient {
             request_tx: RequestSender::WithNotice {
+                ack_submissions: std::sync::Weak::new(),
                 requests,
                 control_requests,
                 immediate_disconnect,
@@ -5978,6 +6115,7 @@ mod test {
 
         let client = AsyncClient {
             request_tx: RequestSender::WithNotice {
+                ack_submissions: std::sync::Weak::new(),
                 requests,
                 control_requests,
                 immediate_disconnect,

@@ -22,6 +22,8 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::rustls::ClientConfig;
 
 #[doc(hidden)]
+pub mod ack_submissions;
+#[doc(hidden)]
 #[cfg(feature = "ordered-shutdown")]
 pub mod admission;
 mod connection_observation;

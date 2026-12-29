@@ -26,6 +26,7 @@ use super::{Event, Incoming, Outgoing, Request};
 
 use bytes::Bytes;
 use fixedbitset::FixedBitSet;
+use rumqttc_core::ack_submissions::AckTracking;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::{io, time::Instant};
@@ -620,6 +621,7 @@ pub struct MqttState {
     pub(crate) auth_client_id: String,
     /// Authentication lifecycle state.
     auth: AuthLifecycle,
+    pub(crate) ack_tracking: AckTracking,
 }
 
 /// Builder for low-level MQTT 5 protocol state.
@@ -874,6 +876,7 @@ impl MqttState {
             async_authenticator: None,
             auth_client_id: String::new(),
             auth: AuthLifecycle::new(authentication_method),
+            ack_tracking: AckTracking::default(),
         }
     }
 
@@ -1281,6 +1284,7 @@ impl MqttState {
     /// recovered, the publish is omitted because replaying it on a new
     /// connection would be protocol-invalid.
     pub fn clean(&mut self) -> Vec<Request> {
+        self.ack_tracking.connection_lost();
         let mut replay_topic_aliases = self.replay_topic_aliases();
         let mut pending = Vec::with_capacity(self.clean_pending_capacity());
 
@@ -1444,6 +1448,7 @@ impl MqttState {
     }
 
     pub(crate) fn reset_session_state_with_reason(&mut self, reason: NoticeFailureReason) {
+        self.ack_tracking.reset_session();
         self.fail_pending_notices(reason);
 
         let events = std::mem::take(&mut self.events);
@@ -1469,6 +1474,7 @@ impl MqttState {
         reset.auth_client_id = std::mem::take(&mut self.auth_client_id);
         reset.async_authenticator = async_authenticator;
         reset.events = events;
+        reset.ack_tracking = std::mem::take(&mut self.ack_tracking);
         reset.auth = auth;
         *self = reset;
     }
@@ -1564,6 +1570,11 @@ impl MqttState {
         &mut self,
         request: Request,
     ) -> Result<Option<Packet>, StateError> {
+        if self.ack_tracking.has_deliveries()
+            && matches!(request, Request::PubAck(_) | Request::PubRec(_))
+        {
+            self.ack_tracking.make_local();
+        }
         let (packet, flush_notice) = self.handle_outgoing_packet_with_notice(request, None)?;
         if let Some(tx) = flush_notice {
             tx.success(PublishResult::Qos0Flushed);
@@ -1669,12 +1680,7 @@ impl MqttState {
             Request::Publish(publish) => {
                 let publish_notice = match notice {
                     Some(TrackedNoticeTx::Publish(notice)) => Some(notice),
-                    Some(
-                        TrackedNoticeTx::Subscribe(_)
-                        | TrackedNoticeTx::Unsubscribe(_)
-                        | TrackedNoticeTx::Auth(_),
-                    )
-                    | None => None,
+                    _ => None,
                 };
                 if replay {
                     self.replay_outgoing_publish_with_notice(publish, publish_notice)?
@@ -1685,24 +1691,14 @@ impl MqttState {
             Request::PubRel(pubrel) => {
                 let publish_notice = match notice {
                     Some(TrackedNoticeTx::Publish(notice)) => Some(notice),
-                    Some(
-                        TrackedNoticeTx::Subscribe(_)
-                        | TrackedNoticeTx::Unsubscribe(_)
-                        | TrackedNoticeTx::Auth(_),
-                    )
-                    | None => None,
+                    _ => None,
                 };
                 self.outgoing_pubrel_with_notice(pubrel, publish_notice)?
             }
             Request::Subscribe(subscribe) => {
                 let request_notice = match notice {
                     Some(TrackedNoticeTx::Subscribe(notice)) => Some(notice),
-                    Some(
-                        TrackedNoticeTx::Publish(_)
-                        | TrackedNoticeTx::Unsubscribe(_)
-                        | TrackedNoticeTx::Auth(_),
-                    )
-                    | None => None,
+                    _ => None,
                 };
                 let packet = if replay {
                     self.replay_outgoing_subscribe(subscribe, request_notice)?
@@ -1714,12 +1710,7 @@ impl MqttState {
             Request::Unsubscribe(unsubscribe) => {
                 let request_notice = match notice {
                     Some(TrackedNoticeTx::Unsubscribe(notice)) => Some(notice),
-                    Some(
-                        TrackedNoticeTx::Publish(_)
-                        | TrackedNoticeTx::Subscribe(_)
-                        | TrackedNoticeTx::Auth(_),
-                    )
-                    | None => None,
+                    _ => None,
                 };
                 let packet = if replay {
                     self.replay_outgoing_unsubscribe(unsubscribe, request_notice)?
@@ -1750,12 +1741,7 @@ impl MqttState {
             Request::Auth(auth) => {
                 let auth_notice = match notice {
                     Some(TrackedNoticeTx::Auth(notice)) => Some(notice),
-                    Some(
-                        TrackedNoticeTx::Publish(_)
-                        | TrackedNoticeTx::Subscribe(_)
-                        | TrackedNoticeTx::Unsubscribe(_),
-                    )
-                    | None => None,
+                    _ => None,
                 };
                 (Some(self.outgoing_auth(auth, auth_notice)?), None)
             }
@@ -1781,6 +1767,11 @@ impl MqttState {
         &mut self,
         packet: Incoming,
     ) -> Result<Option<Packet>, StateError> {
+        if (self.ack_mode == AckMode::Manual || self.ack_tracking.has_deliveries())
+            && matches!(&packet, Incoming::Publish(publish) if publish.qos != QoS::AtMostOnce)
+        {
+            self.ack_tracking.make_local();
+        }
         Ok(self
             .handle_incoming_packet_with_effects(packet)?
             .complete_notices())
@@ -1795,6 +1786,8 @@ impl MqttState {
         }
         let events_len_before = self.events.len();
         let is_duplicate_incoming_qos2_publish = self.is_duplicate_incoming_qos2_publish(&packet);
+        let ack_retry = self.ack_mode == AckMode::Manual
+            && matches!(&packet, Incoming::Publish(publish) if self.is_manual_ack_retry(publish));
         let effects = match &mut packet {
             Incoming::PingResp => Ok(IncomingPacketEffects::outgoing(
                 self.handle_incoming_pingresp(),
@@ -1858,6 +1851,7 @@ impl MqttState {
         match effects {
             Ok(effects) => {
                 if !skip_incoming_event {
+                    self.track_manual_ack_delivery(&mut packet, ack_retry);
                     self.events
                         .insert(events_len_before, Event::Incoming(packet));
                 }
@@ -1871,6 +1865,35 @@ impl MqttState {
                 }
                 Err(err)
             }
+        }
+    }
+
+    fn is_manual_ack_retry(&self, publish: &Publish) -> bool {
+        if !publish.dup {
+            return false;
+        }
+        let pkid = usize::from(publish.pkid);
+        match publish.qos {
+            QoS::AtMostOnce => false,
+            QoS::AtLeastOnce => self.incoming_puback.contains(pkid),
+            QoS::ExactlyOnce => self.incoming_pub.contains(pkid),
+        }
+    }
+
+    fn track_manual_ack_delivery(&mut self, packet: &mut Incoming, retry: bool) {
+        if let Incoming::Publish(publish) = packet {
+            // Direct callers may pass a previously delivered packet back into
+            // the state machine. Only this receive can assign its identity.
+            publish.delivery_id =
+                if self.ack_mode == AckMode::Manual && publish.qos != QoS::AtMostOnce {
+                    Some(self.ack_tracking.receive(
+                        publish.pkid,
+                        retry,
+                        publish.qos == QoS::ExactlyOnce,
+                    ))
+                } else {
+                    None
+                };
         }
     }
 
@@ -2796,6 +2819,7 @@ impl MqttState {
         }
 
         self.incoming_puback.set(usize::from(puback.pkid), false);
+        self.ack_tracking.complete(puback.pkid);
         self.release_incoming_publish_quota(puback.pkid);
         let pkid = puback.pkid;
         let event = Event::Outgoing(Outgoing::PubAck(pkid));
@@ -2837,6 +2861,7 @@ impl MqttState {
             return Err(StateError::Unsolicited(pubrec.pkid));
         }
 
+        self.ack_tracking.complete(pubrec.pkid);
         if (pubrec.reason as u8) >= 0x80 {
             self.incoming_pub.set(usize::from(pubrec.pkid), false);
             self.incoming_pubrec.set(usize::from(pubrec.pkid), false);
@@ -3949,6 +3974,7 @@ fn request_from_persisted_request(
         PersistedRequest::Publish(publish) => {
             validate_pkid(publish.pkid)?;
             Ok(Request::Publish(Publish {
+                delivery_id: None,
                 // Normalize to the conservative recovery representation, not
                 // the live first-send packet. See docs/design.md.
                 dup: true,
@@ -4118,6 +4144,7 @@ impl Clone for MqttState {
             async_authenticator: self.async_authenticator.clone(),
             auth_client_id: self.auth_client_id.clone(),
             auth: self.auth.clone(),
+            ack_tracking: self.ack_tracking.clone(),
         }
     }
 }

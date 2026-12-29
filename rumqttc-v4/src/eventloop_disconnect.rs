@@ -51,6 +51,7 @@ impl EventLoop {
     ///
     /// Panics if the admission gate reports a fence without its required sequence.
     pub async fn poll(&mut self) -> Result<Event, ConnectionError> {
+        self.state.ack_tracking.attach(&self.ack_submissions);
         if self.disconnect_complete {
             if self.terminal_error.is_some() {
                 return self.pop_terminal_event_or_error();
@@ -268,6 +269,7 @@ impl EventLoop {
         after_fence: bool,
     ) {
         match notice {
+            TrackedNoticeTx::AckSubmission(_) => {}
             TrackedNoticeTx::Publish(notice) => notice.error(if immediate {
                 crate::PublishNoticeError::ShutdownSupersededByImmediate
             } else if after_fence {
