@@ -125,12 +125,28 @@ Session reset releases that storage immediately. Client handles and queued
 ACKs hold weak references to the registry so they do not retain its receipt
 table after the driver exits.
 
-A public state clone owns a snapshot. Direct mutation detaches the installed
-table so a removed state cannot change the live client's receipts. When the
-driver adopts a snapshot it keeps matching live IDs and accepts previously
-unpublished receives once across all copies. Completing a manual ACK directly
-through `MqttState` before adoption consumes that same right, so installing an
-older snapshot cannot restore the completed handle.
+A public state clone owns a snapshot. Direct receives and cleanup stay local
+until the driver adopts the state. A direct receive can be adopted once across
+all copies. Its shared marker records a weak reference to the adopting driver,
+or closes permanently if completion comes first.
+
+An automatic response affects only the state processing the PUBLISH. An
+explicit PUBACK or PUBREC retires that delivery across snapshots. The
+installed state removes the receipt directly. A detached copy can retire a
+live receipt only when both its packet ID and its delivery ID match.
+On a direct retry, a detached copy checks whether the original receipt is
+still pending locally, on the driver, or in a parked origin session. If
+another copy has completed it, the retry gets a new delivery ID.
+During state replacement the driver marks the old table inactive while
+holding its receipt lock. A concurrent completion either removes the receipt
+before adoption or follows the registry to the replacement table.
+
+During an isolated MQTT 5 redirect, the redirect chain owns the origin's
+pending QoS 2 receipts. The registry holds a weak reference so an explicit
+PUBREC can retire a parked receipt without affecting the target session.
+Rollback restores only the remaining receipts after confirmed resumption.
+Retiring a handle does not transfer protocol state. A successful PUBREC
+advances only the state that produced it to the stage awaiting PUBREL.
 
 > **MQTT warning:** an application using manual acknowledgements must complete
 > every required PUBACK or PUBREC. Otherwise, the exchange remains incomplete

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -36,9 +36,9 @@ fn next_delivery() -> AckDelivery {
 struct Delivery {
     id: AckDelivery,
     qos2: bool,
-    // Only direct receives outside the event loop need this. Their clones
-    // share the right to introduce a receipt into an active session once.
-    unpublished: Option<Arc<AtomicBool>>,
+    // Direct receives share one adoption decision across snapshots. The first
+    // adoption records the owner. Earlier completion seals it with an empty Weak.
+    adoption: Option<Arc<OnceLock<Weak<AckSubmissions>>>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,8 +75,15 @@ impl Clone for Table {
     }
 }
 
-/// Manual receives belonging to this MQTT state. Public state mutations
-/// detach from the event loop until it next observes the installed state.
+/// Whether an acknowledgement is an explicit decision or a protocol response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckSource {
+    Request,
+    IncomingPublish,
+}
+
+/// Manual receives belonging to this MQTT state. Direct receives detach until
+/// adoption. Explicit completion retires the same receipt across snapshots.
 #[derive(Debug, Default)]
 pub struct AckTracking {
     table: Arc<Table>,
@@ -96,9 +103,11 @@ impl Clone for AckTracking {
     }
 }
 
-/// Pending manual receives parked during an isolated MQTT 5 redirect.
+type ParkedReceipts = Mutex<HashMap<u16, AckDelivery>>;
+
+/// Redirect hops share the remaining receipts for the same parked origin.
 #[derive(Clone, Debug)]
-pub struct PendingManualQos2(Vec<(u16, AckDelivery)>);
+pub struct PendingManualQos2(Arc<ParkedReceipts>);
 
 impl AckTracking {
     /// Installs the state's table, returning whether this is the same connection.
@@ -129,19 +138,19 @@ impl AckTracking {
         // A detached receive may introduce a new delivery exactly once.
         pending.entries.retain(|pkid, delivery| {
             let current = old.entries.get(pkid).map(|entry| entry.id);
+            let adoption = delivery.adoption.take();
             current == Some(delivery.id)
                 || ((!same_owner || (same_connection && current.is_none_or(|id| delivery.id > id)))
-                    && delivery
-                        .unpublished
-                        .take()
-                        .is_some_and(|once| !once.swap(true, Ordering::Relaxed)))
+                    && adoption.is_some_and(|slot| slot.set(Arc::downgrade(owner)).is_ok()))
         });
         pending.release_if_empty();
         self.reclaim_at = None;
         pending.connection = old.connection;
         self.has_deliveries = !pending.entries.is_empty();
-        drop(old);
+        // complete() checks this flag under the same lock. Once the receipts
+        // have been copied, a late completion must follow the registry.
         active.table.active.store(false, Ordering::Relaxed);
+        drop(old);
         self.table.active.store(true, Ordering::Relaxed);
         active.table = Arc::clone(&self.table);
         same_connection
@@ -154,49 +163,73 @@ impl AckTracking {
     #[must_use]
     pub fn receive(&mut self, pkid: u16, retry: bool, qos2: bool) -> AckDelivery {
         let mut pending = self.table.pending.lock().unwrap();
+        let active = self.table.active.load(Ordering::Relaxed);
         if retry
             && let Some(delivery) = pending.entries.get(&pkid)
             && delivery.qos2 == qos2
         {
-            return delivery.id;
+            let id = delivery.id;
+            if active {
+                return id;
+            }
+
+            // A snapshot may still contain a receipt retired by another copy.
+            // An unclaimed direct receive is still pending locally.
+            let owner = match &delivery.adoption {
+                Some(slot) => slot.get(),
+                None => self.owner.as_ref(),
+            };
+            let Some(owner) = owner else { return id };
+            let owner = owner.upgrade();
+            // Registry operations acquire the registry lock before the table.
+            drop(pending);
+            if owner.is_some_and(|owner| owner.is_outstanding(pkid, id)) {
+                return id;
+            }
+            pending = self.table.pending.lock().unwrap();
         }
         let id = next_delivery();
-        let unpublished =
-            (!self.table.active.load(Ordering::Relaxed)).then(|| Arc::new(AtomicBool::new(false)));
-        pending.entries.insert(
-            pkid,
-            Delivery {
-                id,
-                qos2,
-                unpublished,
-            },
-        );
+        let adoption = (!active).then(|| Arc::new(OnceLock::new()));
+        pending
+            .entries
+            .insert(pkid, Delivery { id, qos2, adoption });
         drop(pending);
         self.reclaim_at = None;
         self.has_deliveries = true;
         id
     }
 
-    pub fn complete(&mut self, pkid: u16) {
-        if self.has_deliveries {
-            let mut pending = self.table.pending.lock().unwrap();
-            if let Some(once) = pending
-                .entries
-                .remove(&pkid)
-                .and_then(|entry| entry.unpublished)
-            {
-                // Completion before adoption also consumes the right shared by snapshots.
-                once.store(true, Ordering::Relaxed);
-            }
-            self.has_deliveries = !pending.entries.is_empty();
+    pub fn complete(&mut self, pkid: u16, source: AckSource) {
+        if !self.has_deliveries {
+            return;
+        }
+
+        let mut pending = self.table.pending.lock().unwrap();
+        let completed = pending.entries.remove(&pkid);
+        self.has_deliveries = !pending.entries.is_empty();
+        if self.table.active.load(Ordering::Relaxed) {
             if !self.has_deliveries && pending.entries.capacity() > WARM_CAPACITY_LIMIT {
-                if self.table.active.load(Ordering::Relaxed) {
-                    self.reclaim_at = Some(Instant::now() + IDLE_GRACE);
-                } else {
-                    // A standalone state has no driver to poll an idle timer.
-                    pending.release_if_empty();
-                }
+                self.reclaim_at = Some(Instant::now() + IDLE_GRACE);
             }
+            return;
+        }
+
+        // Detached tables have no idle timer. Drop the table lock before
+        // retiring a receipt, since registry operations lock the registry first.
+        pending.release_if_empty();
+        drop(pending);
+        // An automatic reply generated by a detached receive belongs only to
+        // that copy, even when it used the live delivery's packet ID.
+        if source == AckSource::IncomingPublish {
+            return;
+        }
+        let Some(delivery) = completed else { return };
+        let owner = match &delivery.adoption {
+            Some(slot) => slot.get_or_init(Weak::new).upgrade(),
+            None => self.owner.as_ref().and_then(Weak::upgrade),
+        };
+        if let Some(owner) = owner {
+            owner.retire(pkid, delivery.id);
         }
     }
 
@@ -238,8 +271,12 @@ impl AckTracking {
 
     #[must_use]
     pub fn pending_qos2(&self, awaiting_pubrec: impl Fn(u16) -> bool) -> Option<PendingManualQos2> {
+        // Serialize capture with retirement so a detached completion cannot
+        // fall between copying the IDs and registering the parked origin.
+        let owner = self.owner.as_ref()?.upgrade()?;
+        let mut active = owner.0.lock().unwrap();
         let pending = self.table.pending.lock().unwrap();
-        let ids: Vec<_> = pending
+        let ids: HashMap<_, _> = pending
             .entries
             .iter()
             .filter_map(|(&pkid, entry)| {
@@ -247,7 +284,13 @@ impl AckTracking {
             })
             .collect();
         drop(pending);
-        (!ids.is_empty()).then_some(PendingManualQos2(ids))
+        if ids.is_empty() {
+            return None;
+        }
+        let parked = Arc::new(Mutex::new(ids));
+        active.parked = Arc::downgrade(&parked);
+        drop(active);
+        Some(PendingManualQos2(parked))
     }
 
     pub fn restore_pending_qos2(
@@ -256,14 +299,18 @@ impl AckTracking {
         mut restore_receive: impl FnMut(u16) -> bool,
     ) {
         let mut pending = self.table.pending.lock().unwrap();
-        for (pkid, id) in saved.0 {
+        // Lock the live table before the parked receipts, as in retire().
+        // Consume the saved set once, including any copies held by earlier hops.
+        let remaining = std::mem::take(&mut *saved.0.lock().unwrap());
+        drop(saved);
+        for (pkid, id) in remaining {
             if let std::collections::hash_map::Entry::Vacant(entry) = pending.entries.entry(pkid)
                 && restore_receive(pkid)
             {
                 entry.insert(Delivery {
                     id,
                     qos2: true,
-                    unpublished: None,
+                    adoption: None,
                 });
             }
         }
@@ -278,6 +325,8 @@ impl AckTracking {
 #[derive(Default, Debug)]
 struct Active {
     table: Arc<Table>,
+    // Only the redirect owns this storage. Dropping it discards the receipts.
+    parked: Weak<ParkedReceipts>,
     epoch: u64,
 }
 
@@ -301,6 +350,45 @@ impl AckSubmissions {
             pkid,
             expected,
         }
+    }
+
+    fn is_outstanding(&self, pkid: u16, id: AckDelivery) -> bool {
+        let active = self.0.lock().unwrap();
+        // Keep the live table locked while checking for a parked receipt so
+        // rollback cannot move it between the two lookups.
+        let pending = active.table.pending.lock().unwrap();
+        let found = pending
+            .entries
+            .get(&pkid)
+            .is_some_and(|entry| entry.id == id)
+            || active
+                .parked
+                .upgrade()
+                .is_some_and(|parked| parked.lock().unwrap().get(&pkid) == Some(&id));
+        drop(pending);
+        drop(active);
+        found
+    }
+
+    fn retire(&self, pkid: u16, id: AckDelivery) {
+        let active = self.0.lock().unwrap();
+        let mut pending = active.table.pending.lock().unwrap();
+        // A detached copy can outlive packet ID reuse on the live connection.
+        if let std::collections::hash_map::Entry::Occupied(entry) = pending.entries.entry(pkid)
+            && entry.get().id == id
+        {
+            entry.remove();
+            pending.release_if_empty();
+        }
+        if let Some(parked) = active.parked.upgrade() {
+            let mut receipts = parked.lock().unwrap();
+            if receipts.get(&pkid) == Some(&id) {
+                receipts.remove(&pkid);
+            }
+        }
+        // Keep restoration from moving a receipt between the two checks.
+        drop(pending);
+        drop(active);
     }
 
     pub fn discard_submissions(&self) {
@@ -371,7 +459,7 @@ mod tests {
             }
             assert!(tracking.reclaim_at.is_none());
             for id in 1..=1024 {
-                tracking.complete(id);
+                tracking.complete(id, AckSource::Request);
             }
             assert!(
                 tokio::time::timeout(IDLE_GRACE / 2, tracking.reclaim_idle())
@@ -394,7 +482,7 @@ mod tests {
             let _ = tracking.receive(id, false, false);
         }
         for id in 1..=1024 {
-            tracking.complete(id);
+            tracking.complete(id, AckSource::Request);
         }
         assert_eq!(capacity(&tracking), 0);
     }
@@ -440,6 +528,31 @@ mod tests {
         assert!(registry.register(7, Some(handle)).is_stale());
         assert!(raw.is_stale());
         assert!(!registry.register(7, Some(fresh)).is_stale());
+    }
+
+    #[test]
+    fn standalone_retry_observes_completion_before_or_after_adoption() {
+        for adopted in [false, true] {
+            let registry = Arc::new(AckSubmissions::default());
+            let mut original = AckTracking::default();
+            let old = original.receive(7, false, false);
+            let mut copy = original.clone();
+            if adopted {
+                original.attach(&registry);
+            }
+            assert_eq!(copy.receive(7, true, false), old);
+            let stale = registry.register(7, Some(old));
+            original.complete(7, AckSource::Request);
+
+            let fresh = copy.receive(7, true, false);
+            assert_ne!(fresh, old);
+            assert_eq!(copy.receive(7, true, false), fresh);
+            let current = registry.register(7, Some(fresh));
+            copy.attach(&registry);
+            assert!(stale.is_stale());
+            assert!(registry.register(7, Some(old)).is_stale());
+            assert!(!current.is_stale());
+        }
     }
 
     #[test]
@@ -496,9 +609,34 @@ mod tests {
         let handle = tracking.receive(7, false, false);
         let mut snapshot = tracking.clone();
 
-        tracking.complete(7);
+        tracking.complete(7, AckSource::Request);
         snapshot.attach(&registry);
         assert!(registry.register(7, Some(handle)).is_stale());
+    }
+
+    #[test]
+    fn completion_racing_with_snapshot_adoption_retires_the_queued_ack() {
+        let registry = Arc::new(AckSubmissions::default());
+        let mut original = AckTracking::default();
+        original.attach(&registry);
+        let completed = original.receive(7, false, false);
+        let pending = original.receive(8, false, true);
+        let queued = registry.register(7, Some(completed));
+        let mut replacement = original.clone();
+
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                original.complete(7, AckSource::Request);
+            });
+            start.wait();
+            replacement.attach(&registry);
+        });
+
+        assert!(queued.is_stale());
+        assert!(registry.register(7, None).is_stale());
+        assert!(!registry.register(8, Some(pending)).is_stale());
     }
 
     #[test]
@@ -509,11 +647,97 @@ mod tests {
         let pending = tracking.receive(8, false, true);
         let mut snapshot = tracking.clone();
 
-        tracking.complete(7);
+        tracking.complete(7, AckSource::Request);
         snapshot.attach(&registry);
 
         assert!(registry.register(7, Some(completed)).is_stale());
         assert!(!registry.register(8, Some(pending)).is_stale());
+    }
+
+    #[test]
+    fn detached_completion_retires_only_the_matching_live_receipt() {
+        let registry = Arc::new(AckSubmissions::default());
+        let mut tracking = AckTracking::default();
+        tracking.attach(&registry);
+        let first = tracking.receive(7, false, false);
+        let other = tracking.receive(8, false, true);
+        let queued = registry.register(7, None);
+        let mut snapshot = tracking.clone();
+        let mut stale = snapshot.clone();
+
+        // An intervening direct receive has already detached the state.
+        tracking.make_local();
+        let _ = tracking.receive(9, false, false);
+        tracking.complete(7, AckSource::Request);
+        snapshot.attach(&registry);
+        assert!(queued.is_stale());
+        assert!(registry.register(7, Some(first)).is_stale());
+        assert!(!registry.register(8, Some(other)).is_stale());
+
+        let next = snapshot.receive(7, false, false);
+        stale.complete(7, AckSource::Request);
+        assert!(!registry.register(7, Some(next)).is_stale());
+    }
+
+    #[test]
+    fn standalone_snapshot_can_complete_a_receipt_adopted_by_another_copy() {
+        let registry = Arc::new(AckSubmissions::default());
+        let mut standalone = AckTracking::default();
+        let id = standalone.receive(7, false, true);
+        let mut installed = standalone.clone();
+        installed.attach(&registry);
+        let ack = registry.register(7, Some(id));
+        assert!(!ack.is_stale());
+
+        standalone.complete(7, AckSource::Request);
+        assert!(ack.is_stale());
+    }
+
+    #[test]
+    fn automatic_reply_on_a_clone_preserves_the_original_receipt() {
+        let registry = Arc::new(AckSubmissions::default());
+        let mut original = AckTracking::default();
+        let id = original.receive(7, false, false);
+        let mut copy = original.clone();
+        copy.complete(7, AckSource::IncomingPublish);
+        assert!(!copy.has_deliveries());
+
+        original.attach(&registry);
+        assert!(!registry.register(7, Some(id)).is_stale());
+        original.complete(7, AckSource::IncomingPublish);
+        assert!(registry.register(7, Some(id)).is_stale());
+    }
+
+    #[test]
+    fn parked_receipts_share_retirements_without_affecting_the_target() {
+        let registry = Arc::new(AckSubmissions::default());
+        let mut state = AckTracking::default();
+        state.attach(&registry);
+        let completed = state.receive(7, false, true);
+        let pending = state.receive(8, false, true);
+        let mut snapshot = state.clone();
+        let mut retry = state.clone();
+        let parked = state.pending_qos2(|_| true).unwrap();
+        let next_hop = parked.clone();
+
+        state.reset_session();
+        let target = state.receive(7, false, true);
+        assert_eq!(retry.receive(7, true, true), completed);
+        snapshot.complete(7, AckSource::Request);
+        assert_ne!(retry.receive(7, true, true), completed);
+        snapshot.complete(8, AckSource::IncomingPublish);
+        assert!(!registry.register(7, Some(target)).is_stale());
+
+        state.reset_session();
+        state.restore_pending_qos2(next_hop, |pkid| {
+            assert_eq!(pkid, 8);
+            true
+        });
+        assert!(registry.register(7, Some(completed)).is_stale());
+        assert!(!registry.register(8, Some(pending)).is_stale());
+        state.reset_session();
+        state.restore_pending_qos2(parked, |_| panic!("restored a receipt twice"));
+        assert!(!state.has_deliveries());
     }
 
     #[test]
@@ -554,7 +778,7 @@ mod tests {
         assert!(raw.is_stale());
         assert!(!fresh_ack.is_stale());
 
-        replacement.complete(7);
+        replacement.complete(7, AckSource::Request);
         snapshot.attach(&registry);
         assert!(fresh_ack.is_stale());
     }

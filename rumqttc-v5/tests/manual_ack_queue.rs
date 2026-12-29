@@ -414,6 +414,77 @@ async fn fresh_temporary_target_cannot_acknowledge_a_delivery_at_the_origin() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn rollback_skips_pubrec_completed_while_the_origin_is_parked() {
+    for after_rollback in [false, true] {
+        let (first, mut origin) = tokio::io::duplex(1024);
+        let (second, mut resumed) = tokio::io::duplex(1024);
+        let (client, mut eventloop) = redirect_client([first, second]);
+        handshake(&mut eventloop, &mut origin, false).await;
+        let mut publish = [0x34, 7, 0, 1, b'a', 0, 7, 0, b'o'];
+        origin.write_all(&publish).await.unwrap();
+        let Event::Incoming(Packet::Publish(delivery)) = eventloop.poll().await.unwrap() else {
+            panic!("expected the origin delivery");
+        };
+        let mut snapshot = eventloop.state.clone();
+        let ack = client.prepare_delivery_ack(&delivery).unwrap();
+
+        origin
+            .write_all(&[0xe0, 6, 0x9c, 4, 0x1c, 0, 1, b'b'])
+            .await
+            .unwrap();
+        assert!(matches!(
+            eventloop.poll().await.unwrap(),
+            Event::Redirect(_)
+        ));
+        if after_rollback {
+            expect_isolated_target_failure(&mut eventloop).await;
+        }
+        let request = rumqttc::Request::PubRec(rumqttc::PubRec::new(7, None));
+        assert!(matches!(
+            snapshot.handle_outgoing_packet(request).unwrap(),
+            Some(Packet::PubRec(_))
+        ));
+        if !after_rollback {
+            expect_isolated_target_failure(&mut eventloop).await;
+        }
+        handshake(&mut eventloop, &mut resumed, true).await;
+
+        client.try_ack_delivery(&ack).unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), eventloop.poll())
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_millis(50), resumed.read_u8())
+                .await
+                .is_err()
+        );
+
+        // Only the snapshot that produced PUBREC advanced to the PUBREL stage.
+        let pubrel = Packet::PubRel(rumqttc::PubRel::new(7, None));
+        assert_eq!(
+            snapshot.handle_incoming_packet(pubrel).unwrap(),
+            Some(Packet::PubComp(rumqttc::PubComp::new(7, None)))
+        );
+
+        // The event loop can still process a redelivery with its own handle.
+        publish[0] |= 0x08;
+        resumed.write_all(&publish).await.unwrap();
+        let Event::Incoming(Packet::Publish(retry)) = eventloop.poll().await.unwrap() else {
+            panic!("expected redelivery");
+        };
+        assert_ne!(retry.delivery_id, delivery.delivery_id);
+        client.try_ack(&retry).unwrap();
+        assert_eq!(
+            eventloop.poll().await.unwrap(),
+            Event::Outgoing(Outgoing::PubRec(7))
+        );
+        assert_eq!(resumed.read_u32().await.unwrap(), 0x5002_0007);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn isolated_redirect_rollback_restores_qos2_ack_only_if_origin_session_resumes() {
     // Reconnect directly, through a shared target, or through a shared
     // target that redirects again to an unavailable isolated broker.
@@ -493,6 +564,15 @@ async fn isolated_redirect_rollback_restores_qos2_ack_only_if_origin_session_res
                 Event::Outgoing(Outgoing::PubRec(7))
             );
             assert_eq!(resumed_origin.read_u32().await.unwrap(), 0x5002_0007);
+
+            // The client's ACK advanced the live handshake, so PUBCOMP must
+            // indicate success even when the session resumed via another hop.
+            resumed_origin.write_all(&[0x62, 2, 0, 7]).await.unwrap();
+            assert!(matches!(
+                eventloop.poll().await.unwrap(),
+                Event::Incoming(Packet::PubRel(rel)) if rel.pkid == 7
+            ));
+            assert_eq!(resumed_origin.read_u32().await.unwrap(), 0x7002_0007);
         }
     }
 }
@@ -566,38 +646,151 @@ async fn cloned_direct_delivery_cannot_send_a_second_ack() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn snapshot_cannot_revive_an_ack_completed_before_adoption() {
-    use rumqttc::{PubAck, PubRec, QoS, Request};
-
-    for (qos, request) in [
-        (QoS::AtLeastOnce, Request::PubAck(PubAck::new(7, None))),
-        (QoS::ExactlyOnce, Request::PubRec(PubRec::new(7, None))),
+async fn automatic_reply_on_a_clone_keeps_the_live_manual_ack_valid() {
+    for (header, outgoing, wire) in [
+        (0x32, Outgoing::PubAck(7), 0x4002_0007),
+        (0x34, Outgoing::PubRec(7), 0x5002_0007),
     ] {
         let (client, mut eventloop, mut peer) = connected(1).await;
-        let mut publish = rumqttc::Publish::new("a", qos, "direct", None);
-        publish.pkid = 7;
-        let delivery = install_independent_state_with_publish(&mut eventloop, publish);
-        let ack = client.prepare_delivery_ack(&delivery).unwrap();
-        let snapshot = eventloop.state.clone();
-
-        let packet = eventloop.state.handle_outgoing_packet(request).unwrap();
+        let mut bytes = ORIGINAL.to_vec();
+        bytes[0] = header;
+        peer.write_all(&bytes).await.unwrap();
+        let Event::Incoming(Packet::Publish(delivery)) = eventloop.poll().await.unwrap() else {
+            panic!("expected a manual delivery");
+        };
+        let mut detached = eventloop.state.clone();
+        detached.ack_mode = AckMode::Automatic;
+        let mut retry = delivery.clone();
+        retry.dup = true;
+        let response = detached
+            .handle_incoming_packet(Packet::Publish(retry))
+            .unwrap();
         assert!(matches!(
-            packet,
+            response,
             Some(Packet::PubAck(_) | Packet::PubRec(_))
         ));
 
-        eventloop.state = snapshot;
-        client.try_ack_delivery(&ack).unwrap();
-        let result = timeout(Duration::from_millis(50), eventloop.poll()).await;
-        assert!(
-            result.is_err(),
-            "snapshot reactivated {qos:?} ACK: {result:?}"
-        );
-        assert!(
-            timeout(Duration::from_millis(50), peer.read_u8())
+        client.try_ack(&delivery).unwrap();
+        assert_eq!(
+            timeout(Duration::from_millis(50), eventloop.poll())
                 .await
-                .is_err()
+                .unwrap()
+                .unwrap(),
+            Event::Outgoing(outgoing)
         );
+        assert_eq!(peer.read_u32().await.unwrap(), wire);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_retry_before_snapshot_adoption_reuses_only_outstanding_deliveries() {
+    use rumqttc::{PubAck, PubRec, Request};
+
+    for completed in [false, true] {
+        for (header, request, outgoing, wire) in [
+            (
+                0x32,
+                Request::PubAck(PubAck::new(7, None)),
+                Outgoing::PubAck(7),
+                0x4002_0007,
+            ),
+            (
+                0x34,
+                Request::PubRec(PubRec::new(7, None)),
+                Outgoing::PubRec(7),
+                0x5002_0007,
+            ),
+        ] {
+            let (client, mut eventloop, mut peer) = connected(1).await;
+            let mut bytes = ORIGINAL.to_vec();
+            bytes[0] = header;
+            peer.write_all(&bytes).await.unwrap();
+            let Event::Incoming(Packet::Publish(mut publish)) = eventloop.poll().await.unwrap()
+            else {
+                panic!("expected a manual delivery");
+            };
+            let original = publish.delivery_id.unwrap();
+            let snapshot = eventloop.state.clone();
+            let mut removed = std::mem::replace(&mut eventloop.state, snapshot);
+            if completed {
+                assert!(removed.handle_outgoing_packet(request).unwrap().is_some());
+            }
+
+            publish.dup = true;
+            eventloop
+                .state
+                .handle_incoming_packet(Packet::Publish(publish))
+                .unwrap();
+            let Some(Event::Incoming(Packet::Publish(retry))) = eventloop.state.events.pop_front()
+            else {
+                panic!("expected a direct redelivery");
+            };
+            if completed {
+                assert_ne!(retry.delivery_id.unwrap(), original);
+            } else {
+                assert_eq!(retry.delivery_id.unwrap(), original);
+            }
+            client.try_ack(&retry).unwrap();
+            assert_eq!(
+                timeout(Duration::from_millis(50), eventloop.poll())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                Event::Outgoing(outgoing)
+            );
+            assert_eq!(peer.read_u32().await.unwrap(), wire);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_cannot_revive_an_ack_completed_through_the_state_api() {
+    use rumqttc::{PubAck, PubRec, QoS, Request};
+
+    for adopted in [false, true] {
+        for (qos, request) in [
+            (QoS::AtLeastOnce, Request::PubAck(PubAck::new(7, None))),
+            (QoS::ExactlyOnce, Request::PubRec(PubRec::new(7, None))),
+        ] {
+            let (client, mut eventloop, mut peer) = connected(1).await;
+            let delivery = if adopted {
+                let mut bytes = ORIGINAL.to_vec();
+                if qos == QoS::ExactlyOnce {
+                    bytes[0] = 0x34;
+                }
+                peer.write_all(&bytes).await.unwrap();
+                let Event::Incoming(Packet::Publish(delivery)) = eventloop.poll().await.unwrap()
+                else {
+                    panic!("expected the received publish");
+                };
+                delivery
+            } else {
+                let mut publish = rumqttc::Publish::new("a", qos, "direct", None);
+                publish.pkid = 7;
+                install_independent_state_with_publish(&mut eventloop, publish)
+            };
+            let ack = client.prepare_delivery_ack(&delivery).unwrap();
+            let snapshot = eventloop.state.clone();
+
+            let packet = eventloop.state.handle_outgoing_packet(request).unwrap();
+            assert!(matches!(
+                packet,
+                Some(Packet::PubAck(_) | Packet::PubRec(_))
+            ));
+
+            eventloop.state = snapshot;
+            client.try_ack_delivery(&ack).unwrap();
+            let result = timeout(Duration::from_millis(50), eventloop.poll()).await;
+            assert!(
+                result.is_err(),
+                "snapshot reactivated {qos:?} ACK (adopted={adopted}): {result:?}"
+            );
+            assert!(
+                timeout(Duration::from_millis(50), peer.read_u8())
+                    .await
+                    .is_err()
+            );
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use crate::mqttbytes::v4::{
 use crate::mqttbytes::{self, PacketType, QoS};
 use bytes::Bytes;
 use fixedbitset::FixedBitSet;
-use rumqttc_core::ack_submissions::AckTracking;
+use rumqttc_core::ack_submissions::{AckSource, AckTracking};
 use std::collections::{BTreeMap, VecDeque};
 use std::{io, time::Instant};
 
@@ -865,8 +865,13 @@ impl MqttState {
         self.ack_tracking = ack_tracking;
     }
 
-    /// Consolidates handling of all outgoing mqtt packet logic. Returns a packet which should
-    /// be put on to the network by the eventloop
+    /// Processes an outgoing request and returns the packet for the caller to send.
+    ///
+    /// An explicit PUBACK or PUBREC retires the matching delivery handle across
+    /// snapshots. Only this state advances the handshake. After sending a
+    /// successful PUBREC, process PUBREL on this same state. For a connection
+    /// managed by an event loop, use [`crate::AsyncClient::ack_delivery`] or
+    /// [`crate::Client::ack_delivery`] instead of processing the ACK on a clone.
     ///
     /// # Errors
     ///
@@ -876,11 +881,6 @@ impl MqttState {
         &mut self,
         request: Request,
     ) -> Result<Option<Packet>, StateError> {
-        if self.ack_tracking.has_deliveries()
-            && matches!(request, Request::PubAck(_) | Request::PubRec(_))
-        {
-            self.ack_tracking.make_local();
-        }
         let (packet, flush_notice) = self.handle_outgoing_packet_with_notice(request, None)?;
         if let Some(tx) = flush_notice {
             tx.success(PublishResult::Qos0Flushed);
@@ -977,8 +977,14 @@ impl MqttState {
             }
 
             Request::DisconnectNow(_) => (Some(self.outgoing_disconnect()), None),
-            Request::PubAck(puback) => (Some(self.outgoing_puback(puback)?), None),
-            Request::PubRec(pubrec) => (Some(self.outgoing_pubrec(pubrec)?), None),
+            Request::PubAck(puback) => (
+                Some(self.outgoing_puback(puback, AckSource::Request)?),
+                None,
+            ),
+            Request::PubRec(pubrec) => (
+                Some(self.outgoing_pubrec(pubrec, AckSource::Request)?),
+                None,
+            ),
             Request::PubComp(_) | Request::PingResp | Request::SubAck(_) | Request::UnsubAck(_) => {
                 unsupported_outgoing_request(request)?
             }
@@ -1181,7 +1187,7 @@ impl MqttState {
                 if self.ack_mode == AckMode::Automatic {
                     let puback = PubAck::new(pkid);
                     return Ok(IncomingPacketEffects::outgoing(Some(
-                        self.outgoing_puback(puback)?,
+                        self.outgoing_puback(puback, AckSource::IncomingPublish)?,
                     )));
                 }
                 Ok(IncomingPacketEffects::outgoing(None))
@@ -1195,7 +1201,7 @@ impl MqttState {
                 {
                     let pubrec = PubRec::new(pkid);
                     return Ok(IncomingPacketEffects::outgoing(Some(
-                        self.outgoing_pubrec_for_incoming_publish(pubrec)?,
+                        self.outgoing_pubrec(pubrec, AckSource::IncomingPublish)?,
                     )));
                 }
                 Ok(IncomingPacketEffects::outgoing(None))
@@ -1468,42 +1474,27 @@ impl MqttState {
         Ok((Some(Packet::PubRel(pubrel)), None))
     }
 
-    fn outgoing_puback(&mut self, puback: PubAck) -> Result<Packet, StateError> {
+    fn outgoing_puback(&mut self, puback: PubAck, source: AckSource) -> Result<Packet, StateError> {
         if !self.incoming_puback.contains(usize::from(puback.pkid)) {
             error!("Unsolicited puback request: {:?}", puback.pkid);
             return Err(StateError::Unsolicited(puback.pkid));
         }
 
         self.incoming_puback.set(usize::from(puback.pkid), false);
-        self.ack_tracking.complete(puback.pkid);
+        self.ack_tracking.complete(puback.pkid, source);
         let event = Event::Outgoing(Outgoing::PubAck(puback.pkid));
         self.events.push_back(event);
 
         Ok(Packet::PubAck(puback))
     }
 
-    fn outgoing_pubrec(&mut self, pubrec: PubRec) -> Result<Packet, StateError> {
-        self.outgoing_pubrec_internal(pubrec, false)
-    }
-
-    fn outgoing_pubrec_for_incoming_publish(
-        &mut self,
-        pubrec: PubRec,
-    ) -> Result<Packet, StateError> {
-        self.outgoing_pubrec_internal(pubrec, true)
-    }
-
-    fn outgoing_pubrec_internal(
-        &mut self,
-        pubrec: PubRec,
-        allow_duplicate: bool,
-    ) -> Result<Packet, StateError> {
+    fn outgoing_pubrec(&mut self, pubrec: PubRec, source: AckSource) -> Result<Packet, StateError> {
         if !self.incoming_pub.contains(usize::from(pubrec.pkid)) {
             error!("Unsolicited pubrec request: {:?}", pubrec.pkid);
             return Err(StateError::Unsolicited(pubrec.pkid));
         }
         if self.incoming_pubrec.contains(usize::from(pubrec.pkid)) {
-            if allow_duplicate {
+            if source == AckSource::IncomingPublish {
                 let event = Event::Outgoing(Outgoing::PubRec(pubrec.pkid));
                 self.events.push_back(event);
                 return Ok(Packet::PubRec(pubrec));
@@ -1513,7 +1504,7 @@ impl MqttState {
             return Err(StateError::Unsolicited(pubrec.pkid));
         }
 
-        self.ack_tracking.complete(pubrec.pkid);
+        self.ack_tracking.complete(pubrec.pkid, source);
         self.incoming_pubrec.insert(usize::from(pubrec.pkid));
         let event = Event::Outgoing(Outgoing::PubRec(pubrec.pkid));
         self.events.push_back(event);

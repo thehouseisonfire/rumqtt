@@ -59,9 +59,25 @@ pending QoS 2 delivery handles. If a temporary target starts a fresh session,
 its handles stay with that session. They cannot acknowledge a delivery at
 the origin, even if the broker uses the same packet identifier.
 
-When you replace `EventLoop::state` with a clone, the installed copy determines
-which deliveries can still be acknowledged. Cleaning that copy drops its
-pending QoS 1 deliveries.
+## Who drives the QoS 2 handshake
+
+If an `EventLoop` manages the connection, submit your `DeliveryAck` through
+`ack_delivery` or `try_ack_delivery`. After a redirect rolls back, wait for
+session resumption and redelivery before resubmitting. The event loop sends
+PUBREC and handles the broker's PUBREL.
+
+If you drive MQTT packets yourself, send the packet returned by
+`MqttState::handle_outgoing_packet` and pass subsequent packets to that same
+state. Only the state that produced a successful PUBREC expects PUBREL.
+Sending a clone's PUBREC on the event loop's connection can leave the event
+loop unable to recognize the broker's PUBREL.
+
+An explicit PUBACK or PUBREC retires its delivery handle across copies,
+including an origin session saved during an MQTT 5 redirect. This prevents
+duplicate acknowledgements. It does not transfer the handshake to another
+copy. Automatic replies and cleanup on a clone affect only that clone.
+If another copy has already completed the ACK and you receive a retry
+through `MqttState::handle_incoming_packet`, use the new PUBLISH's handle.
 
 If you receive a manual-ACK PUBLISH through a standalone `MqttState` and
 then install that state in the event loop, you can queue its ACK before the

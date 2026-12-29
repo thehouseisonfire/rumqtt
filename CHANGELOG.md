@@ -559,8 +559,12 @@
   retain no topic bytes. Raw manual ACKs require a matching delivery in the
   adopted state at submission. Use a delivery-bound ACK before polling a
   replacement state or a direct receive. Topic and payload edits preserve
-  the receipt. Older snapshots cannot reactivate a manual ACK completed
-  through `MqttState` before the event loop adopts the delivery.
+  the receipt. Explicitly completing a PUBACK or PUBREC through `MqttState`
+  retires the delivery handle even during concurrent state replacement or
+  MQTT 5 redirect rollback. A direct redelivery on another copy gets a
+  fresh handle after completion. Only the state that processes a successful
+  PUBREC advances to the stage awaiting PUBREL.
+  Automatic replies on a detached copy leave the live handle valid.
   Retained clients release receipt storage when the driver exits.
   Loading a checkpoint invalidates earlier local handles. Oversized receipt
   tables release storage on session reset or after 30 seconds empty.
