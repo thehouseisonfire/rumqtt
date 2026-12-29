@@ -1368,6 +1368,11 @@ impl EventLoop {
     }
 
     fn clean_with_notice_reason(&mut self, reason: NoticeFailureReason) {
+        self.clean_connection(reason);
+        self.state.events.clear();
+    }
+
+    fn clean_connection(&mut self, reason: NoticeFailureReason) {
         self.attach_ack_tracking();
         self.ack_submissions.connection_lost();
         self.pending_wait_started = None;
@@ -1477,7 +1482,6 @@ impl EventLoop {
             }
         }
         self.state.reset_connection_scoped_state();
-        self.state.events.clear();
     }
 
     fn prioritize_replay_pubrel(&mut self) {
@@ -2258,9 +2262,11 @@ impl EventLoop {
 
         self.observe_redirect_transition();
         self.pending_redirect_shutdown |= self.redirect_shutdown_requested();
-        let events = std::mem::take(&mut self.state.events);
-        self.clean_with_notice_reason(NoticeFailureReason::Redirected);
-        self.state.events = events;
+        // Preserve the batch that preceded the redirect, excluding any
+        // terminal authentication events appended during cleanup.
+        let queued_events = self.state.events.len();
+        self.clean_connection(NoticeFailureReason::Redirected);
+        self.state.events.truncate(queued_events);
         self.pending_server_redirect = Some(PendingServerRedirect::Checkpoint(outcome));
         true
     }
@@ -7891,6 +7897,38 @@ mod tests {
             }
             result => panic!("unexpected publish notice result: {result:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn deferred_redirect_cleanup_preserves_only_preexisting_events() {
+        let mut options = MqttOptions::new("client", "primary.example");
+        options.set_authentication_method(Some("test-method".to_owned()));
+        let mut eventloop = EventLoop::new(options, 1);
+        let (tx, notice) = AuthNoticeTx::new();
+        eventloop
+            .state
+            .handle_outgoing_packet_with_notice(
+                Request::Auth(Auth::new(AuthReasonCode::ReAuthenticate, None)),
+                Some(TrackedNoticeTx::Auth(tx)),
+            )
+            .unwrap();
+        let queued = eventloop.state.events.clone();
+        assert!(!queued.is_empty());
+        eventloop.pending_server_redirect =
+            Some(PendingServerRedirect::DrainEvents(redirect_outcome(
+                RedirectReason::UseAnotherServer,
+                RedirectSource::Disconnect,
+                Some("backup.example"),
+            )));
+
+        assert!(eventloop.clean_after_deferred_redirect_failure());
+        assert_eq!(eventloop.state.events, queued);
+        assert_eq!(
+            notice.wait_async().await.unwrap_err(),
+            crate::notice::AuthNoticeError::Redirected
+        );
+        eventloop.clean();
+        assert!(eventloop.state.events.is_empty());
     }
 
     #[tokio::test]
