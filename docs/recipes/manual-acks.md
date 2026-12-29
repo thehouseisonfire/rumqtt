@@ -100,6 +100,11 @@ has since changed. A later snapshot cannot supply a missing match.
 
 ## MQTT 5 Reason Codes
 
-MQTT 5 manual ACKs can include reason codes and properties. Use these only when
-the broker and downstream consumers expect them; many deployments only need the
-default success ACK.
+For an accepted publication, use the default `Success` (`0x00`) for PUBACK or
+PUBREC. Only the server can send `NoMatchingSubscribers` (`0x10`). A Reason
+String and User Properties can give the broker additional diagnostics. The
+original publisher does not receive them as an application response.
+
+A negative PUBACK or PUBREC ends that delivery. Even during temporary overload,
+`QuotaExceeded` does not request redelivery. For a shared subscription, the
+broker must discard the message and cannot reassign it to another subscriber.

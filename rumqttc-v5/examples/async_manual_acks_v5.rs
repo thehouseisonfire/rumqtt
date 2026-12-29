@@ -72,22 +72,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let c = client.clone();
             tokio::spawn(async move {
                 if add_properties {
-                    match ack.packet_mut() {
-                        ManualAck::PubAck(puback) => {
-                            puback.reason = PubAckReason::NoMatchingSubscribers;
-                            puback.properties = Some(PubAckProperties {
-                                reason_string: Some("No active subscribers now".to_owned()),
-                                user_properties: vec![("source".to_owned(), "example".to_owned())],
-                            });
-                        }
-                        ManualAck::PubRec(pubrec) => {
-                            pubrec.reason = PubRecReason::Success;
-                            pubrec.properties = Some(PubRecProperties {
-                                reason_string: Some("Accepted for QoS2 handshake".to_owned()),
-                                user_properties: vec![("source".to_owned(), "example".to_owned())],
-                            });
-                        }
-                    }
+                    customize_ack(ack.packet_mut());
                 }
 
                 c.ack_delivery(ack).await.unwrap();
@@ -96,6 +81,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+fn customize_ack(ack: &mut ManualAck) {
+    match ack {
+        ManualAck::PubAck(puback) => {
+            puback.reason = PubAckReason::Success;
+            puback.properties = Some(PubAckProperties {
+                reason_string: Some("Publication accepted".to_owned()),
+                user_properties: vec![("source".to_owned(), "example".to_owned())],
+            });
+        }
+        ManualAck::PubRec(pubrec) => {
+            pubrec.reason = PubRecReason::Success;
+            pubrec.properties = Some(PubRecProperties {
+                reason_string: Some("Accepted for QoS2 handshake".to_owned()),
+                user_properties: vec![("source".to_owned(), "example".to_owned())],
+            });
+        }
+    }
 }
 
 async fn requests(client: &AsyncClient) {
@@ -110,5 +114,27 @@ async fn requests(client: &AsyncClient) {
             .unwrap();
 
         time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[test]
+fn customized_client_acknowledgements_use_success() {
+    use rumqttc::{PubAck, PubRec};
+
+    for mut ack in [
+        ManualAck::PubAck(PubAck::new(1, None)),
+        ManualAck::PubRec(PubRec::new(1, None)),
+    ] {
+        customize_ack(&mut ack);
+        match ack {
+            ManualAck::PubAck(packet) => {
+                assert!(packet.properties.is_some());
+                assert_eq!(packet.reason, PubAckReason::Success);
+            }
+            ManualAck::PubRec(packet) => {
+                assert!(packet.properties.is_some());
+                assert_eq!(packet.reason, PubRecReason::Success);
+            }
+        }
     }
 }

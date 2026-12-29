@@ -6,17 +6,15 @@ Allow applications to choose legal PUBACK/PUBREC reason codes, Reason String,
 and User Properties when acknowledging an incoming MQTT 5 publication.
 Retain the existing safe acknowledgement token and flush completion model.
 
-## Current foundation and feasibility
+## Design
 
 Rust `ManualAck` exposes packet contents in `rumqttc-v5/src/client.rs`.
 Wrapper-core stores a generated `PreparedAck` behind an opaque, client- and
-generation-bound token. The C acknowledgement calls currently have no options.
+generation-bound token. It customizes a copy before admission, leaving the
+stored default acknowledgement unchanged on failure. The token retains
+authority over the packet identifier. Wrapper-core checks the encoded size
+before calling native `try_manual_ack`, which queues the packet.
 
-This is feasible by customizing a copy of the reserved native packet before
-admission, leaving the stored default acknowledgement unchanged on failure.
-Do not replace the token with an application-supplied packet identifier.
-Native `try_manual_ack` currently queues the packet without a pre-admission
-packet-size check, so that validation must be added rather than assumed.
 Consult `docs/spec/mqtt-v5.0.md`, sections 3.4, 3.5, 3.2.2.3.6, 4.3.3, and
 4.8.2, and its requirement index for legal client-originated reason codes,
 properties, negotiated size limits, and rejection handling.
@@ -106,6 +104,24 @@ flush completion. C parser, FFI race, and native consumer tests verify record
 validation, token preservation, input copying, and event lifetime after client
 destruction. Native negative-PUBREC handling required no state-machine change.
 
-Verified with full wrapper-core/C tests using default and no-default features,
-full v4/v5 client tests and doctests, root and wrapper workspace checks, Clippy
-with warnings denied, C ABI/header/export checks, and all 53 portable C tests.
+The original implementation passed full wrapper-core/C tests with default
+features enabled and disabled, full v4/v5 client tests and doctests, root and
+wrapper workspace checks, Clippy with warnings denied, C ABI/header/export
+checks, and all 53 portable C tests.
+
+## Follow-up verification
+
+The [Rust example](../rumqttc-v5/examples/async_manual_acks_v5.rs) now uses
+`Success` for both PUBACK and PUBREC. Its regression test exercises the same
+customization function as the runnable client. It failed with the previous
+server-only PUBACK reason and passed after the correction. The
+[parity review](../native-wrappers/wrapper-core/PARITY.md#manual-acknowledgement-timing-and-content)
+documents ACK timing, MQTT 5 content and local flush completion outside the
+generated tables.
+
+- `cargo test --locked -p rumqttc-v5-next` passed, including the example
+  regression test and doctests (780 passed, 3 ignored).
+- The three wrapper-core `manual_ack` tests and both native C tests
+  (`rumqttc-native-acknowledgement-options` and `rumqttc-native-ack-tokens`) passed.
+- The parity audit, example build, example Clippy check with warnings denied
+  and workspace formatting check passed.

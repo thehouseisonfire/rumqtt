@@ -502,6 +502,21 @@ requires behavior evidence and does not establish semantic or platform parity.
 
 <!-- parity-audit:end -->
 
+## Manual acknowledgement timing and content
+
+Wrapper-core and C let applications choose when to acknowledge incoming QoS 1
+and QoS 2 publications on both MQTT 3.1.1 and MQTT 5. On MQTT 5 they also let
+applications set the PUBACK or PUBREC reason code, optional Reason String and
+ordered User Properties, including duplicate names. Both protocols default to
+success. MQTT 3.1.1 rejects explicit MQTT 5 options.
+
+Tracked completion confirms a local ACK flush, even for a rejection. It does
+not confirm broker receipt or application processing. See the
+[C example](../c/examples/manual_acknowledgement.c) and
+[wire tests](tests/manual_ack.rs).
+
+## Terminal acknowledgement details
+
 Terminal acknowledgement details are exposed through wrapper-core and C only.
 Python/JavaScript retain their coarse completion/error contracts. C detail views
 are completion-owned, survive client destruction, and use existing copy helpers

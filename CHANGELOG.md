@@ -779,9 +779,11 @@
 - Native wrapper validation: Cover TLS-profile and capability APIs with NULL
   error outputs on success and failure. Resolve strict pedantic/nursery lint
   warnings and make CI lint checks read-only across the wrapper workspace.
-- MQTT 5 manual-ACK documentation: Use client success rather than server-only
-  `NoMatchingSubscribers` in the Rust example. Wrapper ACK reservation rollback
-  no longer restores a token invalidated by a connection change.
+- The MQTT 5 Rust API documentation and `async_manual_acks_v5` example now use
+  `Success` for accepted publications. Only the server can send
+  `NoMatchingSubscribers`.
+- Wrapper ACK reservation rollback no longer restores a token invalidated by
+  a connection change.
 - Native C examples: Mark the WebSocket token example as skipped in CTest when
   WebSocket callbacks are unavailable, preserving argument-validation failures.
 - Native wrappers: Preserve typed WebSocket handshake destructor failures when

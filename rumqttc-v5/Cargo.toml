@@ -114,6 +114,7 @@ required-features = ["auth-scram"]
 [[example]]
 name = "async_manual_acks_v5"
 path = "examples/async_manual_acks_v5.rs"
+test = true
 
 [[example]]
 name = "broker_recipe_smoke_v5"
