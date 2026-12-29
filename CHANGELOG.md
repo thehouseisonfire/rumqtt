@@ -530,6 +530,10 @@
 
 ### Fixed
 
+- Rust MQTT 3.1.1 and MQTT 5 clients now treat an omitted `client_id` in
+  `MqttOptions::parse_url` and `TryFrom<url::Url>` as an empty ID. Applications
+  can call `set_client_id` after parsing. MQTT 3.1.1 URLs with
+  `clean_session=false` still require a nonempty ID.
 - Rust MQTT 3.1.1 and MQTT 5 clients preserve PUBLISH send order and keep PUBRELs
   in PUBREC receipt order across partial reconnect replay and session checkpoints.
   On resume, older PUBRELs go out before a QoS 2 PUBLISH can trigger a newer one.

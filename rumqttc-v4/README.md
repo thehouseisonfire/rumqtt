@@ -426,8 +426,8 @@ for complete examples.
 
 - On Unix targets, local broker sockets are supported via
   `MqttOptions::new(..., Broker::unix(...))`. When the `url` feature is enabled,
-  `MqttOptions::parse_url("unix:///tmp/mqtt.sock?client_id=...")` is also
-  supported.
+  `MqttOptions::parse_url("unix:///tmp/mqtt.sock")` is also supported.
+  You can set the client ID after parsing with `set_client_id`.
 
 ## Protocol compatibility
 

@@ -639,12 +639,16 @@ impl MqttOptions {
     }
 
     #[cfg(feature = "url")]
-    /// Creates an [`MqttOptions`] object by parsing provided string with the [url] crate's
-    /// [`Url::parse(url)`](url::Url::parse) method and is only enabled when run using the "url" feature.
+    /// Parses a broker URL into [`MqttOptions`]. Requires the `url` feature.
+    ///
+    /// Omitting the `client_id` query parameter is equivalent to specifying `client_id=`.
+    /// You can set the ID after parsing with [`set_client_id`](Self::set_client_id).
+    /// If the URL specifies `clean_session=false`, it must include a nonempty `client_id`.
     ///
     /// ```
     /// # use rumqttc::MqttOptions;
-    /// let options = MqttOptions::parse_url("mqtt://example.com:1883?client_id=123").unwrap();
+    /// let mut options = MqttOptions::parse_url("mqtt://example.com:1883").unwrap();
+    /// options.set_client_id("123".to_owned());
     /// ```
     ///
     /// **NOTE:** A url must be prefixed with one of either `tcp://`, `mqtt://` or `ws://` to
@@ -1653,10 +1657,7 @@ impl std::convert::TryFrom<url::Url> for MqttOptions {
 
         let mut queries = url.query_pairs().collect::<HashMap<_, _>>();
 
-        let id = queries
-            .remove("client_id")
-            .ok_or(OptionError::ClientId)?
-            .into_owned();
+        let id = queries.remove("client_id").unwrap_or_default().into_owned();
 
         let mut options = Self::new(id, broker);
 
@@ -2132,7 +2133,6 @@ mod test {
             }
         );
 
-        assert_eq!(err("mqtt://host:42"), OptionError::ClientId);
         assert_eq!(
             err("mqtt://host:42?client_id=foo&foo=bar"),
             OptionError::Unknown("foo".to_owned())
@@ -2216,6 +2216,9 @@ mod test {
     #[test]
     #[cfg(all(feature = "url", unix))]
     fn from_url_supports_unix_socket_paths() {
+        let options = MqttOptions::parse_url("unix:///tmp/mqtt.sock").unwrap();
+        assert!(options.client_id().is_empty());
+
         let options = MqttOptions::parse_url(
             "unix:///tmp/mqtt.sock?client_id=foo&keep_alive_secs=5&read_batch_size_num=32",
         )
@@ -2263,7 +2266,6 @@ mod test {
             MqttOptions::parse_url(s).expect_err("invalid unix socket url")
         }
 
-        assert_eq!(err("unix:///tmp/mqtt.sock"), OptionError::ClientId);
         assert_eq!(
             err("unix://localhost/tmp/mqtt.sock?client_id=foo"),
             OptionError::UnixSocketPath
@@ -2532,12 +2534,15 @@ mod test {
     #[test]
     #[cfg(feature = "url")]
     fn parse_url_errors_on_clean_session_false_with_empty_client_id() {
-        assert!(matches!(
-            MqttOptions::parse_url("mqtt://127.0.0.1?client_id=&clean_session=false"),
-            Err(OptionError::Config(
-                ConfigError::PersistentSessionRequiresClientId
-            ))
-        ));
+        for url in [
+            "mqtt://127.0.0.1?clean_session=false",
+            "mqtt://127.0.0.1?client_id=&clean_session=false",
+        ] {
+            assert_eq!(
+                MqttOptions::parse_url(url).unwrap_err(),
+                OptionError::Config(ConfigError::PersistentSessionRequiresClientId)
+            );
+        }
     }
 
     #[test]

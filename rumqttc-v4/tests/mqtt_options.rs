@@ -5,6 +5,16 @@ use std::sync::Arc;
 #[cfg(not(feature = "websocket"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "url")]
+#[test]
+fn client_id_can_be_set_after_parsing_a_url_without_one() {
+    let mut options = rumqttc::MqttOptions::parse_url("mqtt://host:42").unwrap();
+    assert!(options.client_id().is_empty());
+
+    options.set_client_id("generated".to_owned());
+    assert_eq!(options.client_id(), "generated");
+}
+
 #[cfg(not(feature = "websocket"))]
 #[tokio::test]
 async fn v4_custom_socket_connector_is_invoked() {
