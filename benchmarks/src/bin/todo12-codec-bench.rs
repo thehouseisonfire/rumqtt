@@ -6,6 +6,7 @@ use serde::Serialize;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::io::Write;
+use std::num::{NonZeroUsize, ParseIntError};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -56,13 +57,17 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
+fn parse_iterations(value: &str) -> Result<usize, ParseIntError> {
+    value.parse::<NonZeroUsize>().map(NonZeroUsize::get)
+}
+
 #[derive(Parser)]
 struct Args {
     #[arg(long, value_enum)]
     protocol: Protocol,
     #[arg(long, value_enum)]
     mode: Mode,
-    #[arg(long, default_value_t = 20_000)]
+    #[arg(long, default_value_t = 20_000, value_parser = parse_iterations)]
     iterations: usize,
     /// Use a PUBLISH-only corpus with this payload size.
     #[arg(long)]
@@ -1219,6 +1224,23 @@ mod tests {
         Args, BytesMut, Parser, Protocol, publish_payload_fits, v4_encode_packets,
         v5_encode_packets, wire_frames,
     };
+
+    #[test]
+    fn iterations_must_be_positive() {
+        let parse = |iterations| {
+            Args::try_parse_from([
+                "benchmark",
+                "--protocol",
+                "v5",
+                "--mode",
+                "owned-decode",
+                "--iterations",
+                iterations,
+            ])
+        };
+        assert!(parse("0").is_err());
+        assert_eq!(parse("1").unwrap().iterations, 1);
+    }
 
     #[test]
     fn publish_payload_cap_matches_remaining_length_for_each_wire_format() {
