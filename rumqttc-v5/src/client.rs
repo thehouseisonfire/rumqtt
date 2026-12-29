@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::eventloop::{RequestChannelCapacity, RequestEnvelope};
-use super::mqttbytes::QoS;
 use super::mqttbytes::v5::{
     Auth, AuthProperties, AuthReasonCode, PubAck, PubRec, Publish, PublishProperties,
     RetainForwardRule, Subscribe, SubscribeFilter, SubscribeProperties, Unsubscribe,
     UnsubscribeProperties,
 };
+use super::mqttbytes::{Error as MqttError, QoS};
 use super::{
     ConfigError, ConnectionError, DisconnectOptions, Event, EventLoop, MqttOptions, Request,
 };
@@ -4011,14 +4011,19 @@ fn empty_topic_without_valid_alias(topic: &str, properties: Option<&PublishPrope
             == 0
 }
 
-#[must_use]
-fn valid_mqtt_string_value(value: &str) -> bool {
-    !value.as_bytes().contains(&0) && u16::try_from(value.len()).is_ok()
+fn validate_mqtt_string_value(value: &str) -> Result<(), MqttError> {
+    if u16::try_from(value.len()).is_err() {
+        return Err(MqttError::PayloadTooLong);
+    }
+    if value.as_bytes().contains(&0) {
+        return Err(MqttError::MalformedPacket);
+    }
+    Ok(())
 }
 
 #[must_use]
 fn valid_publish_topic(topic: &str) -> bool {
-    crate::valid_topic(topic) && valid_mqtt_string_value(topic)
+    crate::valid_topic(topic) && validate_mqtt_string_value(topic).is_ok()
 }
 
 fn prepare_publish<T: Into<PublishTopic>, P: IntoPublishPayload>(
@@ -4082,45 +4087,47 @@ fn valid_publish_properties(properties: Option<&PublishProperties>) -> bool {
     {
         return false;
     }
-    if properties
-        .user_properties
-        .iter()
-        .any(|(key, value)| !valid_mqtt_string_value(key) || !valid_mqtt_string_value(value))
-    {
+    if validate_user_properties(&properties.user_properties).is_err() {
         return false;
     }
     properties
         .content_type
         .as_ref()
-        .is_none_or(|content_type| valid_mqtt_string_value(content_type))
+        .is_none_or(|content_type| validate_mqtt_string_value(content_type).is_ok())
 }
 
 #[must_use]
-fn valid_topic_filter(filter: &str) -> bool {
-    valid_filter(filter) && valid_mqtt_string_value(filter)
+pub fn valid_topic_filter(filter: &str) -> bool {
+    u16::try_from(filter.len()).is_ok() && valid_filter(filter)
+}
+
+pub fn validate_user_properties(properties: &[(String, String)]) -> Result<(), MqttError> {
+    for (key, value) in properties {
+        validate_mqtt_string_value(key)?;
+        validate_mqtt_string_value(value)?;
+    }
+    Ok(())
+}
+
+pub fn validate_subscribe_properties(
+    id: Option<usize>,
+    user_properties: &[(String, String)],
+) -> Result<(), MqttError> {
+    match id {
+        Some(0) => Err(MqttError::ProtocolError),
+        Some(id) if id > 268_435_455 => Err(MqttError::PayloadTooLong),
+        _ => validate_user_properties(user_properties),
+    }
 }
 
 #[must_use]
 fn valid_subscribe_properties(properties: Option<&SubscribeProperties>) -> bool {
-    properties.is_none_or(|properties| {
-        properties
-            .id
-            .is_none_or(|identifier| (1..=268_435_455).contains(&identifier))
-            && properties
-                .user_properties
-                .iter()
-                .all(|(key, value)| valid_mqtt_string_value(key) && valid_mqtt_string_value(value))
-    })
+    properties.is_none_or(|p| validate_subscribe_properties(p.id, &p.user_properties).is_ok())
 }
 
 #[must_use]
 fn valid_unsubscribe_properties(properties: Option<&UnsubscribeProperties>) -> bool {
-    properties.is_none_or(|properties| {
-        properties
-            .user_properties
-            .iter()
-            .all(|(key, value)| valid_mqtt_string_value(key) && valid_mqtt_string_value(value))
-    })
+    properties.is_none_or(|p| validate_user_properties(&p.user_properties).is_ok())
 }
 
 fn subscribe_from_topic_filter<F: Into<TopicFilter>>(

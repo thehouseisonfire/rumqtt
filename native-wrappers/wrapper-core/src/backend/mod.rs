@@ -85,6 +85,13 @@ pub enum AckKey {
 }
 
 impl BackendClient {
+    pub fn valid_filter(&self, filter: &str) -> bool {
+        match self {
+            Self::V4(_) => rumqttc_v4::valid_filter(filter),
+            Self::V5(_) => v5::valid_filter(filter),
+        }
+    }
+
     pub(crate) fn try_reauthenticate(
         &self,
         properties: Option<&crate::AuthProperties>,

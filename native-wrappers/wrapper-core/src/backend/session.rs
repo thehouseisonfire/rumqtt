@@ -89,6 +89,37 @@ impl Adapter {
         }
     }
 
+    #[cfg(feature = "file-session-store")]
+    async fn save_file_snapshot(
+        &self,
+        store: crate::FileStore,
+        input_bytes: usize,
+        encode: impl FnOnce(usize) -> Result<Vec<u8>, StoreFailure> + Send + 'static,
+    ) -> Result<(), StoreFailure> {
+        let protocol = self.protocol_byte();
+        let limit = self.config.max_checkpoint_size;
+        if input_bytes > limit.saturating_mul(4) {
+            return Err(StoreFailure::Oversized);
+        }
+        let key = self.lease.1.clone();
+        let bound = input_bytes.saturating_add(64).min(limit.saturating_sub(8));
+        let budget = input_bytes
+            .saturating_add(bound.saturating_mul(2))
+            .saturating_add(8);
+        // Encoding and writing share a deadline. The worker releases its
+        // snapshot before the encoded checkpoint goes to storage.
+        self.call(|| async move {
+            let checkpoint = store
+                .codec(key.clone(), budget, move || {
+                    let bytes = encode(bound)?;
+                    envelope(&bytes, protocol, limit)
+                })
+                .await?;
+            self.config.store.save(key, checkpoint).await
+        })
+        .await
+    }
+
     fn envelope(&self, bytes: &[u8]) -> Result<SessionCheckpoint, StoreFailure> {
         envelope(bytes, self.protocol_byte(), self.config.max_checkpoint_size)
     }
@@ -197,7 +228,7 @@ impl Drop for Adapter {
 }
 
 macro_rules! implement_store {
-    ($backend:ident, $protocol:ident) => {
+    ($backend:ident, $protocol:ident, $($(#[$attr:meta])* $save:ident($snapshot:ty)),+ $(,)?) => {
         impl $backend::SessionStore for Adapter {
             fn load<'a>(
                 &'a self,
@@ -288,32 +319,31 @@ macro_rules! implement_store {
                 })
             }
 
-            fn save_owned<'a>(
-                &'a self, key: &'a $backend::SessionStoreKey, session: $backend::PersistedSession,
-            ) -> NativeFuture<'a, ()> {
-                Box::pin(async move {
-                    #[cfg(feature = "file-session-store")]
-                    if let Some(store) = self.config.store.file_store() {
-                        if self.lease.1.protocol != ProtocolVersion::$protocol || key.scope() != self.lease.1.scope || key.client_id() != self.lease.1.client_id {
-                            return Err(Box::new(StoreFailure::KeyMismatch) as $backend::SessionStoreError);
+            // Both owned and shared snapshots can move to the bounded file worker.
+            $(
+                $(#[$attr])*
+                fn $save<'a>(
+                    &'a self,
+                    key: &'a $backend::SessionStoreKey,
+                    session: $snapshot,
+                ) -> NativeFuture<'a, ()> {
+                    Box::pin(async move {
+                        #[cfg(feature = "file-session-store")]
+                        if let Some(store) = self.config.store.file_store() {
+                            if self.lease.1.protocol != ProtocolVersion::$protocol
+                                || key.scope() != self.lease.1.scope
+                                || key.client_id() != self.lease.1.client_id
+                            {
+                                return Err(Box::new(StoreFailure::KeyMismatch) as $backend::SessionStoreError);
+                            }
+                            return self.save_file_snapshot(store, session.allocated_size(), move |bound| {
+                                session.encode_with_limit(bound).map_err(|_| StoreFailure::Oversized)
+                            }).await.map_err(|e| Box::new(e) as $backend::SessionStoreError);
                         }
-                        let protocol = self.protocol_byte(); let limit = self.config.max_checkpoint_size;
-                        let input_bytes = session.allocated_size();
-                        if input_bytes > limit.saturating_mul(4) { return Err(Box::new(StoreFailure::Oversized) as $backend::SessionStoreError); }
-                        let key = self.lease.1.clone();
-                        let target = self.config.store.clone();
-                        return self.call(|| Box::pin(async move {
-                            let encoded_bound = input_bytes.saturating_add(64).min(limit.saturating_sub(8));
-                            let checkpoint = store.codec(key.clone(), input_bytes.saturating_add(encoded_bound.saturating_mul(2)).saturating_add(8), move || {
-                                let bytes = session.encode_with_limit(encoded_bound).map_err(|_| StoreFailure::Oversized)?;
-                                envelope(&bytes, protocol, limit)
-                            }).await?;
-                            target.save(key, checkpoint).await
-                        })).await.map_err(|e| Box::new(e) as $backend::SessionStoreError);
-                    }
-                    self.save(key, &session).await
-                })
-            }
+                        self.save(key, &session).await
+                    })
+                }
+            )+
 
             fn clear<'a>(&'a self, key: &'a $backend::SessionStoreKey) -> NativeFuture<'a, ()> {
                 Box::pin(async move {
@@ -334,8 +364,14 @@ macro_rules! implement_store {
     };
 }
 
-implement_store!(rumqttc_v4, V4);
-implement_store!(rumqttc_v5, V5);
+implement_store!(rumqttc_v4, V4, save_owned(rumqttc_v4::PersistedSession));
+implement_store!(
+    rumqttc_v5,
+    V5,
+    save_owned(rumqttc_v5::PersistedSession),
+    #[cfg(feature = "file-session-store")]
+    save_shared(Arc<rumqttc_v5::PersistedSession>),
+);
 
 #[cfg(test)]
 mod tests {
@@ -528,6 +564,59 @@ mod tests {
             *self.0.lock().unwrap() = None;
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[cfg(feature = "file-session-store")]
+    #[tokio::test]
+    async fn v5_file_save_releases_the_shared_checkpoint_for_replay() {
+        use rumqttc_v5 as v5;
+        let deadline = std::time::Duration::from_secs(5);
+        let root = tempfile::tempdir().unwrap();
+        let context =
+            crate::FileStoreContext::new(crate::FileStoreContextOptions::default()).unwrap();
+        let store = context
+            .open(
+                ProtocolVersion::V5,
+                root.path().to_owned(),
+                crate::FileStoreOptions::default(),
+            )
+            .unwrap()
+            .wait(deadline)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let config = store.configuration("scope".into(), deadline, 8192).unwrap();
+        let adapter = Adapter::new(config, ProtocolVersion::V5, "client").unwrap();
+        let key = v5::SessionStoreKey::new("scope", "client");
+        let session = Arc::new(v5::PersistedSession {
+            format_version: 2,
+            client_id: "client".into(),
+            clean_start: false,
+            session_expiry_interval: Some(60),
+            outgoing_inflight_upper_limit: None,
+            ack_mode: v5::PersistedAckMode::Automatic,
+            replay: vec![v5::PersistedRequest::Publish(v5::PersistedPublish {
+                dup: true,
+                qos: v5::PersistedQoS::AtLeastOnce,
+                retain: false,
+                topic: b"sensor".to_vec(),
+                pkid: 1,
+                payload: vec![42; 4096],
+                properties: None,
+            })],
+            incoming_qos2: Vec::new(),
+        });
+        v5::SessionStore::save_shared(&adapter, &key, Arc::clone(&session))
+            .await
+            .unwrap();
+        let recovered = Arc::try_unwrap(session).expect("worker retained the snapshot");
+        assert_eq!(
+            v5::SessionStore::load(&adapter, &key).await.unwrap(),
+            Some(recovered)
+        );
+        drop(adapter);
+        context.request_shutdown().unwrap();
+        assert!(context.join(deadline).unwrap());
     }
 
     #[cfg(feature = "file-session-store")]

@@ -24,6 +24,8 @@ on:
       - 'scripts/smoke-production-recipes.sh'
       - 'scripts/test-low-memory.sh'
       - 'tests/low-memory/**'
+      - 'tests/no-allocator-codec/**'
+      - 'fuzz/**'
       - '.dockerignore'
       - '.github/workflows/*'
   push:
@@ -115,7 +117,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          target: thumbv7em-none-eabi
+          targets: thumbv7em-none-eabi
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -127,6 +129,50 @@ jobs:
             -p mqttbytes-core-next \
             -p mqttbytes-v4-next \
             -p mqttbytes-v5-next
+
+          tree="$(cargo tree --locked --target thumbv7em-none-eabi --no-default-features \
+            -e normal,no-proc-macro --prefix none --format '{p} [{f}]' \
+            -p mqttbytes-core-next -p mqttbytes-v4-next -p mqttbytes-v5-next)"
+          # Permit thiserror's core-only target crate without its host derive dependencies.
+          if grep -Ev '^(mqttbytes-(core|v4|v5)-next v|thiserror v[^ ]+ \[\]( \(\*\))?$|$)' <<<"$tree"; then
+            echo "allocation/runtime dependency found in feature-free closure" >&2
+            exit 1
+          fi
+
+      - name: Link allocator-free public API consumer
+        run: |
+          cargo rustc --locked --manifest-path tests/no-allocator-codec/Cargo.toml \
+            --target thumbv7em-none-eabi --bin no-allocator-codec -- -C link-arg=--entry=_start
+
+      - name: Check alloc-only no_std tier
+        run: |
+          cargo check --locked --target thumbv7em-none-eabi --no-default-features --features alloc \
+            -p mqttbytes-core-next -p mqttbytes-v4-next -p mqttbytes-v5-next
+
+      - name: Test codec capability tiers
+        run: |
+          packages=(-p mqttbytes-core-next -p mqttbytes-v4-next -p mqttbytes-v5-next)
+          cargo test --locked "${packages[@]}" --no-default-features
+          cargo test --locked "${packages[@]}" --no-default-features --features alloc
+          cargo test --locked "${packages[@]}"
+          cargo test --locked "${packages[@]}" --all-features
+
+  codec-fuzz:
+    name: Borrowed codec fuzz smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - run: cargo fuzz build --fuzz-dir fuzz
+      - run: cargo fuzz run --fuzz-dir fuzz borrowed_v4 -- -max_total_time=10
+      - run: cargo fuzz run --fuzz-dir fuzz borrowed_v5 -- -max_total_time=10
+      - run: cargo miri test -p mqttbytes-core-next --no-default-features -- cursor::tests
+      - run: cargo miri test -p mqttbytes-v4-next -p mqttbytes-v5-next --no-default-features --test borrowed_codec every
 
   test:
     name: Build and test on ${{ matrix.os }}

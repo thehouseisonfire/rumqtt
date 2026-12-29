@@ -1,11 +1,8 @@
-use super::{
-    BufMut, BytesMut, DisconnectReasonCode, Error, FixedHeader, PropertyType, QoS, len_len, length,
-    property, qos, read_mqtt_bytes, read_mqtt_string, read_u8, read_u16, read_u32,
-    transactional_write, validate_mqtt_string, write_mqtt_bytes, write_mqtt_string,
-    write_remaining_length,
-};
+#[cfg(feature = "bench-instrumentation")]
+use super::{BufMut, transactional_write, write_mqtt_bytes, write_remaining_length};
+use super::{BytesMut, Error, FixedHeader, QoS, len_len};
 use alloc::{string::String, vec::Vec};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
 /// Publish packet
 #[derive(Clone, Debug, Eq, Default)]
@@ -56,7 +53,18 @@ impl Publish {
         let len = self.len();
         let remaining_len_size = len_len(len);
 
-        1 + remaining_len_size + len
+        len.saturating_add(1 + remaining_len_size)
+    }
+
+    /// Returns the encoded length after the same checks as [`Self::write`].
+    ///
+    /// The application payload is treated as opaque bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the header, properties, or encoded length are invalid.
+    pub fn encoded_len(&self) -> Result<usize, Error> {
+        self.with_wire_view(crate::borrowed::owned_publish_encoded_len)
     }
 
     fn len(&self) -> usize {
@@ -68,69 +76,56 @@ impl Publish {
         if let Some(p) = &self.properties {
             let properties_len = p.len();
             let properties_len_len = len_len(properties_len);
-            len += properties_len_len + properties_len;
+            len = len.saturating_add(properties_len.saturating_add(properties_len_len));
         } else {
             // just 1 byte representing 0 len
             len += 1;
         }
 
-        len += self.payload.len();
-        len
+        // The topic, payload and correlation data may share backing storage.
+        len.saturating_add(self.payload.len())
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let qos_num = (fixed_header.byte1 & 0b0110) >> 1;
-        let qos = qos(qos_num).map_err(|_| Error::MalformedPacket)?;
-        let dup = (fixed_header.byte1 & 0b1000) != 0;
-        let retain = (fixed_header.byte1 & 0b0001) != 0;
-        if qos == QoS::AtMostOnce && dup {
-            return Err(Error::MalformedPacket);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::Publish)? {
+            super::Packet::Publish(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-        let topic = read_mqtt_bytes(&mut bytes)?;
-        validate_publish_topic_name(&topic)?;
-
-        // Packet identifier exists where QoS > 0
-        let pkid = match qos {
-            QoS::AtMostOnce => 0,
-            QoS::AtLeastOnce | QoS::ExactlyOnce => read_u16(&mut bytes)?,
-        };
-
-        if qos != QoS::AtMostOnce && pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-
-        let properties = PublishProperties::read(&mut bytes)?;
-        let publish = Self {
-            dup,
-            retain,
-            qos,
-            pkid,
-            delivery_id: None,
-            topic,
-            payload: bytes,
-            properties,
-        };
-
-        Ok(publish)
     }
 
+    /// Checks the payload when the Payload Format Indicator declares UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PayloadNotUtf8`] for malformed UTF-8 with indicator 1.
+    pub fn validate_payload_format(&self) -> Result<(), Error> {
+        let utf8 = self
+            .properties
+            .as_ref()
+            .is_some_and(|properties| properties.payload_format_indicator == Some(1));
+        crate::borrowed::validate_payload_format(utf8, &self.payload)
+    }
+
+    /// Appends this packet to the output buffer.
+    ///
+    /// If the Payload Format Indicator is 1, the caller must supply valid
+    /// UTF-8. This method writes application payload bytes verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the header, properties, or encoded length are invalid.
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner::<true>(buffer))
+        super::Encode::encode(self, buffer, None)
     }
 
     #[cfg(feature = "bench-instrumentation")]
     #[doc(hidden)]
     pub fn write_prevalidated(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner::<false>(buffer))
+        transactional_write(buffer, |buffer| self.write_prevalidated_inner(buffer))
     }
 
-    fn write_inner<const VALIDATE_TOPIC: bool>(
-        &self,
-        buffer: &mut BytesMut,
-    ) -> Result<usize, Error> {
+    #[cfg(feature = "bench-instrumentation")]
+    fn write_prevalidated_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
         if self.qos == QoS::AtMostOnce && self.dup {
             return Err(Error::MalformedPacket);
         }
@@ -143,9 +138,6 @@ impl Publish {
         buffer.put_u8(0b0011_0000 | retain | (qos << 1) | (dup << 3));
 
         let count = write_remaining_length(buffer, len)?;
-        if VALIDATE_TOPIC {
-            validate_publish_topic_name(&self.topic)?;
-        }
         write_mqtt_bytes(buffer, &self.topic)?;
 
         if self.qos != QoS::AtMostOnce {
@@ -167,15 +159,6 @@ impl Publish {
 
         Ok(1 + count + len)
     }
-}
-
-fn validate_publish_topic_name(topic: &[u8]) -> Result<(), Error> {
-    let topic = validate_mqtt_string(topic)?;
-    if topic.contains('+') || topic.contains('#') {
-        return Err(Error::MalformedPacket);
-    }
-
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -230,144 +213,12 @@ impl PublishProperties {
     }
 
     pub fn read(bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let mut payload_format_indicator = None;
-        let mut message_expiry_interval = None;
-        let mut topic_alias = None;
-        let mut response_topic = None;
-        let mut correlation_data = None;
-        let mut user_properties = Vec::new();
-        let mut subscription_identifiers = Vec::new();
-        let mut content_type = None;
-
-        let (properties_len_len, properties_len) = length(bytes.iter())?;
-        bytes.advance(properties_len_len);
-        if properties_len == 0 {
-            return Ok(None);
-        }
-
-        let mut cursor = 0;
-        // read until cursor reaches property length. properties_len = 0 will skip this loop
-        while cursor < properties_len {
-            let prop = read_u8(bytes)?;
-            cursor += 1;
-
-            match property(prop)? {
-                PropertyType::PayloadFormatIndicator => {
-                    payload_format_indicator = Some(read_u8(bytes)?);
-                    cursor += 1;
-                }
-                PropertyType::MessageExpiryInterval => {
-                    message_expiry_interval = Some(read_u32(bytes)?);
-                    cursor += 4;
-                }
-                PropertyType::TopicAlias => {
-                    let alias = read_u16(bytes)?;
-                    if alias == 0 {
-                        return Err(Error::ProtocolViolation(
-                            DisconnectReasonCode::TopicAliasInvalid,
-                        ));
-                    }
-                    topic_alias = Some(alias);
-                    cursor += 2;
-                }
-                PropertyType::ResponseTopic => {
-                    let topic = read_mqtt_string(bytes)?;
-                    cursor += 2 + topic.len();
-                    response_topic = Some(topic);
-                }
-                PropertyType::CorrelationData => {
-                    let data = read_mqtt_bytes(bytes)?;
-                    cursor += 2 + data.len();
-                    correlation_data = Some(data);
-                }
-                PropertyType::UserProperty => {
-                    let key = read_mqtt_string(bytes)?;
-                    let value = read_mqtt_string(bytes)?;
-                    cursor += 2 + key.len() + 2 + value.len();
-                    user_properties.push((key, value));
-                }
-                PropertyType::SubscriptionIdentifier => {
-                    let (id_len, id) = length(bytes.iter())?;
-                    cursor += 1 + id_len;
-                    bytes.advance(id_len);
-                    subscription_identifiers.push(id);
-                }
-                PropertyType::ContentType => {
-                    let typ = read_mqtt_string(bytes)?;
-                    cursor += 2 + typ.len();
-                    content_type = Some(typ);
-                }
-                _ => return Err(Error::InvalidPropertyType(prop)),
-            }
-        }
-
-        Ok(Some(Self {
-            payload_format_indicator,
-            message_expiry_interval,
-            topic_alias,
-            response_topic,
-            correlation_data,
-            user_properties,
-            subscription_identifiers,
-            content_type,
-        }))
+        super::read_properties(bytes, crate::borrowed::Location::Publish)
+            .map_err(super::map_borrowed_error)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        let len = self.len();
-        write_remaining_length(buffer, len)?;
-
-        if let Some(payload_format_indicator) = self.payload_format_indicator {
-            buffer.put_u8(PropertyType::PayloadFormatIndicator as u8);
-            buffer.put_u8(payload_format_indicator);
-        }
-
-        if let Some(message_expiry_interval) = self.message_expiry_interval {
-            buffer.put_u8(PropertyType::MessageExpiryInterval as u8);
-            buffer.put_u32(message_expiry_interval);
-        }
-
-        if let Some(topic_alias) = self.topic_alias {
-            if topic_alias == 0 {
-                return Err(Error::ProtocolViolation(
-                    DisconnectReasonCode::TopicAliasInvalid,
-                ));
-            }
-            buffer.put_u8(PropertyType::TopicAlias as u8);
-            buffer.put_u16(topic_alias);
-        }
-
-        if let Some(topic) = &self.response_topic {
-            buffer.put_u8(PropertyType::ResponseTopic as u8);
-            write_mqtt_string(buffer, topic)?;
-        }
-
-        if let Some(data) = &self.correlation_data {
-            buffer.put_u8(PropertyType::CorrelationData as u8);
-            write_mqtt_bytes(buffer, data)?;
-        }
-
-        for (key, value) in &self.user_properties {
-            buffer.put_u8(PropertyType::UserProperty as u8);
-            write_mqtt_string(buffer, key)?;
-            write_mqtt_string(buffer, value)?;
-        }
-
-        for id in &self.subscription_identifiers {
-            buffer.put_u8(PropertyType::SubscriptionIdentifier as u8);
-            write_remaining_length(buffer, *id)?;
-        }
-
-        if let Some(typ) = &self.content_type {
-            buffer.put_u8(PropertyType::ContentType as u8);
-            write_mqtt_string(buffer, typ)?;
-        }
-
-        Ok(())
+        super::encode::publish_properties(self, buffer)
     }
 }
 
@@ -375,6 +226,7 @@ impl PublishProperties {
 mod test {
     use super::super::test::{USER_PROP_KEY, USER_PROP_VAL};
     use super::*;
+    use crate::v5::DisconnectReasonCode;
     use crate::v5::Packet;
     use alloc::vec;
     use bytes::{Bytes, BytesMut};

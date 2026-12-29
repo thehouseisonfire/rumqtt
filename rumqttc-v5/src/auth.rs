@@ -139,14 +139,14 @@ impl AuthLifecycle {
     }
 
     pub(crate) fn validate_successful_connack(&self, connack: &ConnAck) -> Result<(), StateError> {
-        let actual = connack
-            .properties
-            .as_ref()
-            .and_then(|properties| properties.authentication_method.as_deref());
+        let properties = connack.properties.as_ref();
+        let actual = properties.and_then(|properties| properties.authentication_method.as_deref());
 
         match (self.method(), actual) {
             (Some(expected), Some(actual)) if expected == actual => Ok(()),
-            (None, None) => Ok(()),
+            (None, None) if properties.is_none_or(|props| props.authentication_data.is_none()) => {
+                Ok(())
+            }
             _ => Err(protocol_error()),
         }
     }

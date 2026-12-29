@@ -1,9 +1,6 @@
-use super::{
-    Error, FixedHeader, PropertyType, len_len, length, property, read_mqtt_string, read_u8,
-    read_u16, transactional_write, write_mqtt_string, write_remaining_length,
-};
+use super::{Error, FixedHeader, len_len};
 use alloc::{string::String, vec::Vec};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 
 /// Acknowledgement to unsubscribe
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,65 +34,15 @@ impl UnsubAck {
         1 + remaining_len_size + len
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-
-        let pkid = read_u16(&mut bytes)?;
-
-        if pkid == 0 {
-            return Err(Error::PacketIdZero);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::UnsubAck)? {
+            super::Packet::UnsubAck(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-
-        let properties = UnsubAckProperties::read(&mut bytes)?;
-
-        if !bytes.has_remaining() {
-            return Err(Error::MalformedPacket);
-        }
-
-        let mut reasons = Vec::new();
-        while bytes.has_remaining() {
-            let r = read_u8(&mut bytes)?;
-            reasons.push(reason(r)?);
-        }
-
-        let unsuback = Self {
-            pkid,
-            reasons,
-            properties,
-        };
-
-        Ok(unsuback)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        if self.pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-        if self.reasons.is_empty() {
-            return Err(Error::PayloadRequired);
-        }
-
-        buffer.put_u8(0xB0);
-        let remaining_len = self.len();
-        let remaining_len_bytes = write_remaining_length(buffer, remaining_len)?;
-
-        buffer.put_u16(self.pkid);
-
-        if let Some(p) = &self.properties {
-            p.write(buffer)?;
-        } else {
-            write_remaining_length(buffer, 0)?;
-        }
-
-        for &reason in &self.reasons {
-            buffer.put_u8(code(reason));
-        }
-        Ok(1 + remaining_len_bytes + remaining_len)
+        super::Encode::encode(self, buffer, None)
     }
 }
 
@@ -133,75 +80,15 @@ impl UnsubAckProperties {
     }
 
     pub fn read(bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let mut reason_string = None;
-        let mut user_properties = Vec::new();
-
-        let (properties_len_len, properties_len) = length(bytes.iter())?;
-        bytes.advance(properties_len_len);
-        if properties_len == 0 {
-            return Ok(None);
-        }
-
-        let mut cursor = 0;
-        // read until cursor reaches property length. properties_len = 0 will skip this loop
-        while cursor < properties_len {
-            let prop = read_u8(bytes)?;
-            cursor += 1;
-
-            match property(prop)? {
-                PropertyType::ReasonString => {
-                    if reason_string.is_some() {
-                        return Err(Error::ProtocolError);
-                    }
-                    let reason = read_mqtt_string(bytes)?;
-                    cursor += 2 + reason.len();
-                    reason_string = Some(reason);
-                }
-                PropertyType::UserProperty => {
-                    let key = read_mqtt_string(bytes)?;
-                    let value = read_mqtt_string(bytes)?;
-                    cursor += 2 + key.len() + 2 + value.len();
-                    user_properties.push((key, value));
-                }
-                _ => return Err(Error::InvalidPropertyType(prop)),
-            }
-        }
-
-        Ok(Some(Self {
-            reason_string,
-            user_properties,
-        }))
+        super::read_ack_properties(bytes, crate::borrowed::Location::UnsubAck)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        let len = self.len();
-        write_remaining_length(buffer, len)?;
-
-        if let Some(reason) = &self.reason_string {
-            buffer.put_u8(PropertyType::ReasonString as u8);
-            write_mqtt_string(buffer, reason)?;
-        }
-
-        for (key, value) in &self.user_properties {
-            buffer.put_u8(PropertyType::UserProperty as u8);
-            write_mqtt_string(buffer, key)?;
-            write_mqtt_string(buffer, value)?;
-        }
-
-        Ok(())
+        super::encode::unsuback_properties(self, buffer)
     }
 }
 
-/// Connection return code type
-fn reason(num: u8) -> Result<UnsubAckReason, Error> {
-    num.try_into()
-}
-
-const fn code(reason: UnsubAckReason) -> u8 {
+pub const fn code(reason: UnsubAckReason) -> u8 {
     reason as u8
 }
 
@@ -267,7 +154,7 @@ mod test {
         ];
 
         for (raw, parsed) in values {
-            assert_eq!(reason(raw).unwrap(), parsed);
+            assert_eq!(super::super::unsuback_reason(raw).unwrap(), parsed);
             assert_eq!(code(parsed), raw);
         }
     }
@@ -275,7 +162,7 @@ mod test {
     #[test]
     fn reason_invalid_code_errors() {
         assert!(matches!(
-            reason(42),
+            super::super::unsuback_reason(42),
             Err(Error::InvalidSubscribeReasonCode(42))
         ));
     }
@@ -310,14 +197,14 @@ mod test {
     #[test]
     fn read_errors_on_invalid_first_reason_code() {
         let packet = Bytes::from_static(&[
-            0xB0, 0x0C, // packet type + remaining length
+            0xB0, 0x0B, // packet type + remaining length
             0x00, 0x0A, // pkid
             0x00, // properties length
             0xFF, // invalid first reason code
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // trailing reason bytes
         ]);
 
-        let fixed_header = FixedHeader::new(0xB0, 1, 0x0C);
+        let fixed_header = FixedHeader::new(0xB0, 1, 0x0B);
         assert!(matches!(
             UnsubAck::read(fixed_header, packet),
             Err(Error::InvalidSubscribeReasonCode(0xFF))
@@ -327,15 +214,15 @@ mod test {
     #[test]
     fn unsuback_parsing_rejects_duplicate_reason_string() {
         let packet = Bytes::from_static(&[
-            0xB0, 0x16, // packet type + remaining length
+            0xB0, 0x15, // packet type + remaining length
             0x00, 0x0A, // pkid
-            0x12, // properties length
+            0x11, // properties length
             0x1F, 0x00, 0x05, b'f', b'i', b'r', b's', b't', // reason string
             0x1F, 0x00, 0x06, b's', b'e', b'c', b'o', b'n', b'd', // reason string
             0x00, // Success
         ]);
 
-        let fixed_header = FixedHeader::new(0xB0, 1, 0x16);
+        let fixed_header = FixedHeader::new(0xB0, 1, 0x15);
         assert!(matches!(
             UnsubAck::read(fixed_header, packet),
             Err(Error::ProtocolError)

@@ -1,9 +1,8 @@
-use super::{
-    BufMut, BytesMut, Error, FixedHeader, QoS, fmt, len_len, qos, read_mqtt_bytes, read_u16,
-    transactional_write, write_mqtt_bytes, write_remaining_length,
-};
+#[cfg(feature = "bench-instrumentation")]
+use super::{BufMut, transactional_write, write_mqtt_bytes, write_remaining_length};
+use super::{BytesMut, Error, FixedHeader, QoS, fmt, len_len};
 use alloc::{string::String, vec::Vec};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
 /// Publish packet
 #[derive(Clone, Eq)]
@@ -59,71 +58,41 @@ impl Publish {
     }
 
     fn len(&self) -> usize {
-        let len = 2 + self.topic.len() + self.payload.len();
-        if self.qos != QoS::AtMostOnce && self.pkid != 0 {
-            len + 2
+        let identifier_len = if self.qos != QoS::AtMostOnce && self.pkid != 0 {
+            2
         } else {
-            len
-        }
+            0
+        };
+        // Topic and payload may share the same backing allocation.
+        (2 + identifier_len + self.topic.len()).saturating_add(self.payload.len())
     }
 
     pub fn size(&self) -> usize {
         let len = self.len();
         let remaining_len_size = len_len(len);
 
-        1 + remaining_len_size + len
+        len.saturating_add(1 + remaining_len_size)
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let qos = qos((fixed_header.byte1 & 0b0110) >> 1)?;
-        let dup = (fixed_header.byte1 & 0b1000) != 0;
-        let retain = (fixed_header.byte1 & 0b0001) != 0;
-        if qos == QoS::AtMostOnce && dup {
-            return Err(Error::IncorrectPacketFormat);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::Publish)? {
+            super::Packet::Publish(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-        let topic = read_mqtt_bytes(&mut bytes)?;
-        validate_publish_topic_name(&topic)?;
-
-        // Packet identifier exists where QoS > 0
-        let pkid = match qos {
-            QoS::AtMostOnce => 0,
-            QoS::AtLeastOnce | QoS::ExactlyOnce => read_u16(&mut bytes)?,
-        };
-
-        if qos != QoS::AtMostOnce && pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-
-        let publish = Self {
-            dup,
-            retain,
-            qos,
-            pkid,
-            delivery_id: None,
-            topic,
-            payload: bytes,
-        };
-
-        Ok(publish)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner::<true>(buffer))
+        super::encode::publish(self, buffer, usize::MAX)
     }
 
     #[cfg(feature = "bench-instrumentation")]
     #[doc(hidden)]
     pub fn write_prevalidated(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner::<false>(buffer))
+        transactional_write(buffer, |buffer| self.write_prevalidated_inner(buffer))
     }
 
-    fn write_inner<const VALIDATE_TOPIC: bool>(
-        &self,
-        buffer: &mut BytesMut,
-    ) -> Result<usize, Error> {
+    #[cfg(feature = "bench-instrumentation")]
+    fn write_prevalidated_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
         if self.qos == QoS::AtMostOnce && self.dup {
             return Err(Error::IncorrectPacketFormat);
         }
@@ -134,10 +103,6 @@ impl Publish {
         let qos = self.qos as u8;
         let retain = u8::from(self.retain);
         buffer.put_u8(0b0011_0000 | retain | (qos << 1) | (dup << 3));
-
-        if VALIDATE_TOPIC {
-            validate_publish_topic_name(&self.topic)?;
-        }
 
         let count = write_remaining_length(buffer, len)?;
         write_mqtt_bytes(buffer, &self.topic)?;
@@ -155,23 +120,6 @@ impl Publish {
 
         Ok(1 + count + len)
     }
-}
-
-fn validate_publish_topic_name(topic: &[u8]) -> Result<(), Error> {
-    if topic.is_empty() {
-        return Err(Error::IncorrectPacketFormat);
-    }
-
-    if topic.iter().any(|&b| b == b'+' || b == b'#') {
-        return Err(Error::IncorrectPacketFormat);
-    }
-
-    let topic = core::str::from_utf8(topic).map_err(|source| Error::TopicNotUtf8 { source })?;
-    if topic.contains('\0') {
-        return Err(Error::MalformedPacket);
-    }
-
-    Ok(())
 }
 
 impl fmt::Debug for Publish {

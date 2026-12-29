@@ -91,6 +91,11 @@ quota, negotiated Receive Maximum, or other connection-local counters. Version
 1 canonical checkpoints are intentionally incompatible and are rejected rather
 than migrated or reinterpreted.
 
+Recovery checks stored subscription filters, options and properties before
+reserving packet identifiers. If any request has invalid fields, the client
+saves the filtered checkpoint before exposing the remaining replay work.
+A failed save leaves recovery retryable.
+
 ## Topic Alias Lifecycle
 
 Topic aliases never cross a network-connection boundary, even when
@@ -102,6 +107,13 @@ is removed. An alias-only publish whose topic cannot be recovered is failed with
 `TopicAliasReplayUnavailable` instead of being sent with an invalid empty topic.
 Explicit and automatic aliases are checked against the maximum advertised by
 the opposite endpoint.
+
+Checkpoint recovery removes a PUBLISH before charging replay capacity only when
+it cannot fit the MQTT Remaining Length limit with either a Topic Name or a
+mapped Topic Alias, or its stored fields are invalid. Actual replay sizing uses
+the wire form chosen on that connection. A size rejection ends the connection
+attempt and preserves the unacknowledged PUBLISH, its order and packet ID for
+another session resume.
 
 ## Clean Start, Session Expiry, and Session Present
 

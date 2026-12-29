@@ -1,8 +1,8 @@
 use super::{
-    BufMut, BytesMut, Error, FixedHeader, PropertyType, QoS, len_len, length, property, qos,
-    read_mqtt_string, read_u8, read_u16, transactional_write, write_mqtt_string,
-    write_remaining_length,
+    BufMut, BytesMut, Error, FixedHeader, QoS, len_len, qos, read_mqtt_string, read_u8,
+    write_mqtt_string,
 };
+use crate::borrowed::validate_subscribe_filter;
 use alloc::{string::String, vec, vec::Vec};
 use bytes::{Buf, Bytes};
 
@@ -58,64 +58,15 @@ impl Subscribe {
         len
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-
-        let pkid = read_u16(&mut bytes)?;
-        if pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-
-        let properties = SubscribeProperties::read(&mut bytes)?;
-
-        // variable header size = 2 (packet identifier)
-        let filters = SubscribeFilter::read(&mut bytes)?;
-
-        match filters.len() {
-            0 => Err(Error::EmptySubscription),
-            _ => Ok(Self {
-                pkid,
-                filters,
-                properties,
-            }),
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::Subscribe)? {
+            super::Packet::Subscribe(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        if self.pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-        if self.filters.is_empty() {
-            return Err(Error::EmptySubscription);
-        }
-
-        // write packet type
-        buffer.put_u8(0x82);
-
-        // write remaining length
-        let remaining_len = self.len();
-        let remaining_len_bytes = write_remaining_length(buffer, remaining_len)?;
-
-        // write packet id
-        buffer.put_u16(self.pkid);
-
-        if let Some(p) = &self.properties {
-            p.write(buffer)?;
-        } else {
-            write_remaining_length(buffer, 0)?;
-        }
-
-        // write filters
-        for f in &self.filters {
-            f.write(buffer)?;
-        }
-
-        Ok(1 + remaining_len_bytes + remaining_len)
+        super::Encode::encode(self, buffer, None)
     }
 }
 
@@ -168,10 +119,12 @@ impl SubscribeFilter {
                 2 => RetainForwardRule::Never,
                 r => return Err(Error::InvalidRetainForwardRule(r)),
             };
+            let qos = qos(requested_qos)?;
+            validate_subscribe_filter(&path, nolocal)?;
 
             filters.push(Self {
                 path,
-                qos: qos(requested_qos)?,
+                qos,
                 nolocal,
                 preserve_retain,
                 retain_forward_rule,
@@ -182,6 +135,8 @@ impl SubscribeFilter {
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
+        validate_subscribe_filter(&self.path, self.nolocal)?;
+
         let mut options = 0;
         options |= self.qos as u8;
 
@@ -235,71 +190,11 @@ impl SubscribeProperties {
     }
 
     pub fn read(bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let mut id = None;
-        let mut user_properties = Vec::new();
-
-        let (properties_len_len, properties_len) = length(bytes.iter())?;
-        bytes.advance(properties_len_len);
-
-        if properties_len == 0 {
-            return Ok(None);
-        }
-
-        let mut cursor = 0;
-        // read until cursor reaches property length. properties_len = 0 will skip this loop
-        while cursor < properties_len {
-            let prop = read_u8(bytes)?;
-            cursor += 1;
-
-            match property(prop)? {
-                PropertyType::SubscriptionIdentifier => {
-                    let (id_len, sub_id) = length(bytes.iter())?;
-                    if sub_id == 0 {
-                        return Err(Error::ProtocolError);
-                    }
-                    cursor += id_len;
-                    bytes.advance(id_len);
-                    id = Some(sub_id);
-                }
-                PropertyType::UserProperty => {
-                    let key = read_mqtt_string(bytes)?;
-                    let value = read_mqtt_string(bytes)?;
-                    cursor += 2 + key.len() + 2 + value.len();
-                    user_properties.push((key, value));
-                }
-                _ => return Err(Error::InvalidPropertyType(prop)),
-            }
-        }
-
-        Ok(Some(Self {
-            id,
-            user_properties,
-        }))
+        super::read_properties(bytes, crate::borrowed::Location::Subscribe)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        let len = self.len();
-        write_remaining_length(buffer, len)?;
-
-        if let Some(id) = &self.id {
-            if *id == 0 {
-                return Err(Error::ProtocolError);
-            }
-            buffer.put_u8(PropertyType::SubscriptionIdentifier as u8);
-            write_remaining_length(buffer, *id)?;
-        }
-
-        for (key, value) in &self.user_properties {
-            buffer.put_u8(PropertyType::UserProperty as u8);
-            write_mqtt_string(buffer, key)?;
-            write_mqtt_string(buffer, value)?;
-        }
-
-        Ok(())
+        super::encode::subscribe_properties(self, buffer)
     }
 }
 
@@ -381,6 +276,35 @@ mod test {
 
         assert!(matches!(result, Err(Error::EmptySubscription)));
         assert_eq!(&bytes[..], b"prefix");
+    }
+
+    #[test]
+    fn subscribe_encoding_rejects_invalid_shared_filters_transactionally() {
+        for (path, nolocal) in [
+            ("$share//a", false),
+            ("$share/group", false),
+            ("$share/group/", false),
+            ("$share/gr+oup/a", false),
+            ("$share/gr#oup/a", false),
+            ("$share/group/a/+", true),
+        ] {
+            let mut filter = SubscribeFilter::new(path, QoS::AtMostOnce);
+            filter.nolocal = nolocal;
+            let subscribe = Subscribe {
+                pkid: 1,
+                filters: vec![filter],
+                properties: None,
+            };
+            let mut bytes = BytesMut::from(&b"prefix"[..]);
+
+            let error = subscribe.write(&mut bytes).unwrap_err();
+            if nolocal {
+                assert!(matches!(error, Error::ProtocolError));
+            } else {
+                assert!(matches!(error, Error::IncorrectPacketFormat));
+            }
+            assert_eq!(&bytes[..], b"prefix");
+        }
     }
 
     #[test]

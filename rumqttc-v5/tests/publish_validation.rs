@@ -279,3 +279,64 @@ fn metadata_validation_remains_required_in_both_content_modes() {
     }
     assert!(rx.is_empty());
 }
+
+#[tokio::test]
+async fn incoming_payload_validation_is_opt_in() {
+    use rumqttc::{ConnectionError, Event, EventLoop, Packet, StateError, mqttbytes};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (validate, limit, expected) in [
+        (false, 3, b"".as_slice()),
+        (true, 2, b""),
+        (true, 3, b"\xe0\x01\x99"),
+        (true, 4, b"\xe0\x02\x99\0"),
+    ] {
+        let (socket, mut peer) = tokio::io::duplex(128);
+        let socket = Arc::new(Mutex::new(Some(socket)));
+        let mut options = MqttOptions::new("payload-validation", "localhost");
+        if validate {
+            options.set_validate_incoming_publish_payload(true);
+        }
+        options.set_socket_connector(move |_, _| {
+            let socket = socket.lock().unwrap().take().unwrap();
+            async move { Ok::<_, std::io::Error>(socket) }
+        });
+
+        // Negotiate Maximum Packet Size, then send invalid UTF-8 marked as text.
+        peer.write_all(&[0x20, 8, 0, 0, 5, 0x27, 0, 0, 0, limit])
+            .await
+            .unwrap();
+        peer.write_all(b"\x30\x07\x00\x01a\x02\x01\x01\xff")
+            .await
+            .unwrap();
+        let mut eventloop = EventLoop::new(options, 1);
+        assert!(matches!(
+            eventloop.poll().await.unwrap(),
+            Event::Incoming(Packet::ConnAck(_))
+        ));
+        let outcome = eventloop.poll().await;
+        if validate {
+            assert!(matches!(
+                outcome,
+                Err(ConnectionError::MqttState(StateError::Deserialization(
+                    mqttbytes::Error::PayloadNotUtf8(_)
+                )))
+            ));
+        } else {
+            assert!(matches!(
+                outcome,
+                Ok(Event::Incoming(Packet::Publish(publish))) if publish.payload.as_ref() == b"\xff"
+            ));
+        }
+        drop(eventloop);
+        let mut sent = Vec::new();
+        peer.read_to_end(&mut sent).await.unwrap();
+        let mut wire = bytes::BytesMut::from(sent.as_slice());
+        assert!(matches!(
+            Packet::read(&mut wire, None),
+            Ok(Packet::Connect(..))
+        ));
+        assert_eq!(&wire[..], expected);
+    }
+}

@@ -145,6 +145,28 @@ fn malformed_packets_and_handshake_packet_kinds_are_sanitized() {
             rumqttc_v5::StateError::Deserialization(rumqttc_v5::mqttbytes::Error::MalformedPacket)
                 .into(),
         ),
+        mapped5(
+            rumqttc_v5::StateError::Deserialization(
+                rumqttc_v5::mqttbytes::Error::InvalidPropertyIdentifier(256),
+            )
+            .into(),
+        ),
+        mapped5(
+            rumqttc_v5::StateError::Deserialization(
+                rumqttc_v5::mqttbytes::Error::MissingAuthenticationMethod(
+                    rumqttc_v5::AuthReasonCode::Continue,
+                ),
+            )
+            .into(),
+        ),
+        mapped5(
+            rumqttc_v5::StateError::Deserialization(
+                rumqttc_v5::mqttbytes::Error::AuthProtocolError(
+                    rumqttc_v5::AuthReasonCode::Continue,
+                ),
+            )
+            .into(),
+        ),
     ] {
         assert_eq!(error.native_failure().unwrap().code, C::MalformedPacket);
     }

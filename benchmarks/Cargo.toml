@@ -20,6 +20,7 @@ anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4.5", features = ["derive"] }
 itoa = "1"
+futures-util = { version = "0.3", features = ["sink"] }
 mqtt5 = { version = "=0.38.3", default-features = false }
 rumqttc_v4 = { package = "rumqttc-v4-next", path = "../rumqttc-v4", features = ["bench-instrumentation",] }
 rumqttc_v5 = { package = "rumqttc-v5-next", path = "../rumqttc-v5", features = ["bench-instrumentation"] }
@@ -28,6 +29,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
 url_parser = { package = "url", version = "2" }
 rand = "0.10"
 
@@ -46,3 +48,7 @@ path = "src/bin/rumqtt-bench-router.rs"
 [[bin]]
 name = "rumqtt-library-bench"
 path = "src/bin/rumqtt-library-bench.rs"
+
+[[bin]]
+name = "todo12-codec-bench"
+path = "src/bin/todo12-codec-bench.rs"

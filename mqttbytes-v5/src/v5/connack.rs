@@ -1,10 +1,6 @@
-use super::{
-    Error, FixedHeader, PropertyType, len_len, length, property, read_mqtt_bytes, read_mqtt_string,
-    read_u8, read_u16, read_u32, transactional_write, write_mqtt_bytes, write_mqtt_string,
-    write_remaining_length,
-};
+use super::{Error, FixedHeader, len_len};
 use alloc::{string::String, vec::Vec};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 
 /// Return code in connack
 // This contains return codes for both MQTT v311 and v5
@@ -68,54 +64,15 @@ impl ConnAck {
         1 + remaining_len_size + len
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-
-        let flags = read_u8(&mut bytes)?;
-        if flags & 0xFE != 0 {
-            return Err(Error::IncorrectPacketFormat);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::ConnAck)? {
+            super::Packet::ConnAck(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-        let return_code = read_u8(&mut bytes)?;
-        let session_present = (flags & 0x01) == 1;
-        let code = connect_return(return_code)?;
-        if code != ConnectReturnCode::Success && session_present {
-            return Err(Error::ProtocolError);
-        }
-
-        let properties = ConnAckProperties::read(&mut bytes)?;
-        let connack = Self {
-            session_present,
-            code,
-            properties,
-        };
-
-        Ok(connack)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        if self.code != ConnectReturnCode::Success && self.session_present {
-            return Err(Error::ProtocolError);
-        }
-
-        let len = Self::len(self);
-        buffer.put_u8(0x20);
-
-        let count = write_remaining_length(buffer, len)?;
-        buffer.put_u8(u8::from(self.session_present));
-        buffer.put_u8(connect_code(self.code));
-
-        if let Some(p) = &self.properties {
-            p.write(buffer)?;
-        } else {
-            write_remaining_length(buffer, 0)?;
-        }
-
-        Ok(1 + count + len)
+        super::Encode::encode(self, buffer, None)
     }
 }
 
@@ -216,303 +173,15 @@ impl ConnAckProperties {
     }
 
     pub fn read(bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let mut properties = Self {
-            session_expiry_interval: None,
-            receive_max: None,
-            max_qos: None,
-            retain_available: None,
-            max_packet_size: None,
-            assigned_client_identifier: None,
-            topic_alias_max: None,
-            reason_string: None,
-            user_properties: Vec::new(),
-            wildcard_subscription_available: None,
-            subscription_identifiers_available: None,
-            shared_subscription_available: None,
-            server_keep_alive: None,
-            response_information: None,
-            server_reference: None,
-            authentication_method: None,
-            authentication_data: None,
-        };
-
-        let (properties_len_len, properties_len) = length(bytes.iter())?;
-        bytes.advance(properties_len_len);
-        if properties_len == 0 {
-            return Ok(None);
-        }
-
-        let mut cursor = 0;
-        // read until cursor reaches property length. properties_len = 0 will skip this loop
-        while cursor < properties_len {
-            let prop = read_u8(bytes)?;
-            cursor += 1;
-            read_connack_property(property(prop)?, bytes, &mut cursor, &mut properties)?;
-        }
-
-        Ok(Some(properties))
+        super::read_properties(bytes, crate::borrowed::Location::ConnAck)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        for value in [
-            self.max_qos,
-            self.retain_available,
-            self.wildcard_subscription_available,
-            self.subscription_identifiers_available,
-            self.shared_subscription_available,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if value > 1 {
-                return Err(Error::ProtocolError);
-            }
-        }
-
-        let len = self.len();
-        write_remaining_length(buffer, len)?;
-
-        if let Some(session_expiry_interval) = self.session_expiry_interval {
-            buffer.put_u8(PropertyType::SessionExpiryInterval as u8);
-            buffer.put_u32(session_expiry_interval);
-        }
-
-        if let Some(receive_maximum) = self.receive_max {
-            buffer.put_u8(PropertyType::ReceiveMaximum as u8);
-            buffer.put_u16(receive_maximum);
-        }
-
-        if let Some(qos) = self.max_qos {
-            buffer.put_u8(PropertyType::MaximumQos as u8);
-            buffer.put_u8(qos);
-        }
-
-        if let Some(retain_available) = self.retain_available {
-            buffer.put_u8(PropertyType::RetainAvailable as u8);
-            buffer.put_u8(retain_available);
-        }
-
-        if let Some(max_packet_size) = self.max_packet_size {
-            buffer.put_u8(PropertyType::MaximumPacketSize as u8);
-            buffer.put_u32(max_packet_size);
-        }
-
-        if let Some(id) = &self.assigned_client_identifier {
-            buffer.put_u8(PropertyType::AssignedClientIdentifier as u8);
-            write_mqtt_string(buffer, id)?;
-        }
-
-        if let Some(topic_alias_max) = self.topic_alias_max {
-            buffer.put_u8(PropertyType::TopicAliasMaximum as u8);
-            buffer.put_u16(topic_alias_max);
-        }
-
-        if let Some(reason) = &self.reason_string {
-            buffer.put_u8(PropertyType::ReasonString as u8);
-            write_mqtt_string(buffer, reason)?;
-        }
-
-        for (key, value) in &self.user_properties {
-            buffer.put_u8(PropertyType::UserProperty as u8);
-            write_mqtt_string(buffer, key)?;
-            write_mqtt_string(buffer, value)?;
-        }
-
-        if let Some(w) = self.wildcard_subscription_available {
-            buffer.put_u8(PropertyType::WildcardSubscriptionAvailable as u8);
-            buffer.put_u8(w);
-        }
-
-        if let Some(s) = self.subscription_identifiers_available {
-            buffer.put_u8(PropertyType::SubscriptionIdentifierAvailable as u8);
-            buffer.put_u8(s);
-        }
-
-        if let Some(s) = self.shared_subscription_available {
-            buffer.put_u8(PropertyType::SharedSubscriptionAvailable as u8);
-            buffer.put_u8(s);
-        }
-
-        if let Some(keep_alive) = self.server_keep_alive {
-            buffer.put_u8(PropertyType::ServerKeepAlive as u8);
-            buffer.put_u16(keep_alive);
-        }
-
-        if let Some(info) = &self.response_information {
-            buffer.put_u8(PropertyType::ResponseInformation as u8);
-            write_mqtt_string(buffer, info)?;
-        }
-
-        if let Some(reference) = &self.server_reference {
-            buffer.put_u8(PropertyType::ServerReference as u8);
-            write_mqtt_string(buffer, reference)?;
-        }
-
-        if let Some(authentication_method) = &self.authentication_method {
-            buffer.put_u8(PropertyType::AuthenticationMethod as u8);
-            write_mqtt_string(buffer, authentication_method)?;
-        }
-
-        if let Some(authentication_data) = &self.authentication_data {
-            buffer.put_u8(PropertyType::AuthenticationData as u8);
-            write_mqtt_bytes(buffer, authentication_data)?;
-        }
-
-        Ok(())
+        super::encode::connack_properties(self, buffer)
     }
 }
 
-fn read_connack_property(
-    property_type: PropertyType,
-    bytes: &mut Bytes,
-    cursor: &mut usize,
-    properties: &mut ConnAckProperties,
-) -> Result<(), Error> {
-    match property_type {
-        PropertyType::SessionExpiryInterval => {
-            properties.session_expiry_interval = Some(read_u32(bytes)?);
-            *cursor += 4;
-        }
-        PropertyType::ReceiveMaximum => {
-            let receive_max = read_u16(bytes)?;
-            if receive_max == 0 {
-                return Err(Error::ProtocolError);
-            }
-            properties.receive_max = Some(receive_max);
-            *cursor += 2;
-        }
-        PropertyType::MaximumQos => {
-            read_boolean_connack_property(bytes, &mut properties.max_qos)?;
-            *cursor += 1;
-        }
-        PropertyType::RetainAvailable => {
-            read_boolean_connack_property(bytes, &mut properties.retain_available)?;
-            *cursor += 1;
-        }
-        PropertyType::AssignedClientIdentifier => {
-            if properties.assigned_client_identifier.is_some() {
-                return Err(Error::ProtocolError);
-            }
-            let id = read_mqtt_string(bytes)?;
-            *cursor += 2 + id.len();
-            properties.assigned_client_identifier = Some(id);
-        }
-        PropertyType::MaximumPacketSize => {
-            properties.max_packet_size = Some(read_u32(bytes)?);
-            *cursor += 4;
-        }
-        PropertyType::TopicAliasMaximum => {
-            properties.topic_alias_max = Some(read_u16(bytes)?);
-            *cursor += 2;
-        }
-        PropertyType::ReasonString => {
-            let reason = read_mqtt_string(bytes)?;
-            *cursor += 2 + reason.len();
-            properties.reason_string = Some(reason);
-        }
-        PropertyType::UserProperty => {
-            let key = read_mqtt_string(bytes)?;
-            let value = read_mqtt_string(bytes)?;
-            *cursor += 2 + key.len() + 2 + value.len();
-            properties.user_properties.push((key, value));
-        }
-        PropertyType::WildcardSubscriptionAvailable => {
-            read_boolean_connack_property(bytes, &mut properties.wildcard_subscription_available)?;
-            *cursor += 1;
-        }
-        PropertyType::SubscriptionIdentifierAvailable => {
-            read_boolean_connack_property(
-                bytes,
-                &mut properties.subscription_identifiers_available,
-            )?;
-            *cursor += 1;
-        }
-        PropertyType::SharedSubscriptionAvailable => {
-            read_boolean_connack_property(bytes, &mut properties.shared_subscription_available)?;
-            *cursor += 1;
-        }
-        PropertyType::ServerKeepAlive => {
-            properties.server_keep_alive = Some(read_u16(bytes)?);
-            *cursor += 2;
-        }
-        PropertyType::ResponseInformation => {
-            let info = read_mqtt_string(bytes)?;
-            *cursor += 2 + info.len();
-            properties.response_information = Some(info);
-        }
-        PropertyType::ServerReference => {
-            let reference = read_mqtt_string(bytes)?;
-            *cursor += 2 + reference.len();
-            properties.server_reference = Some(reference);
-        }
-        PropertyType::AuthenticationMethod => {
-            let method = read_mqtt_string(bytes)?;
-            *cursor += 2 + method.len();
-            properties.authentication_method = Some(method);
-        }
-        PropertyType::AuthenticationData => {
-            let data = read_mqtt_bytes(bytes)?;
-            *cursor += 2 + data.len();
-            properties.authentication_data = Some(data);
-        }
-        _ => return Err(Error::InvalidPropertyType(property_type as u8)),
-    }
-
-    Ok(())
-}
-
-fn read_boolean_connack_property(
-    bytes: &mut Bytes,
-    destination: &mut Option<u8>,
-) -> Result<(), Error> {
-    if destination.is_some() {
-        return Err(Error::ProtocolError);
-    }
-
-    let value = read_u8(bytes)?;
-    if value > 1 {
-        return Err(Error::ProtocolError);
-    }
-    *destination = Some(value);
-    Ok(())
-}
-
-/// Connection return code type
-const fn connect_return(num: u8) -> Result<ConnectReturnCode, Error> {
-    let code = match num {
-        0 => ConnectReturnCode::Success,
-        128 => ConnectReturnCode::UnspecifiedError,
-        129 => ConnectReturnCode::MalformedPacket,
-        130 => ConnectReturnCode::ProtocolError,
-        131 => ConnectReturnCode::ImplementationSpecificError,
-        132 => ConnectReturnCode::UnsupportedProtocolVersion,
-        133 => ConnectReturnCode::ClientIdentifierNotValid,
-        134 => ConnectReturnCode::BadUserNamePassword,
-        135 => ConnectReturnCode::NotAuthorized,
-        136 => ConnectReturnCode::ServerUnavailable,
-        137 => ConnectReturnCode::ServerBusy,
-        138 => ConnectReturnCode::Banned,
-        140 => ConnectReturnCode::BadAuthenticationMethod,
-        144 => ConnectReturnCode::TopicNameInvalid,
-        149 => ConnectReturnCode::PacketTooLarge,
-        151 => ConnectReturnCode::QuotaExceeded,
-        153 => ConnectReturnCode::PayloadFormatInvalid,
-        154 => ConnectReturnCode::RetainNotSupported,
-        155 => ConnectReturnCode::QoSNotSupported,
-        156 => ConnectReturnCode::UseAnotherServer,
-        157 => ConnectReturnCode::ServerMoved,
-        159 => ConnectReturnCode::ConnectionRateExceeded,
-        num => return Err(Error::InvalidConnectReturnCode(num)),
-    };
-
-    Ok(code)
-}
-
-fn connect_code(return_code: ConnectReturnCode) -> u8 {
+pub(super) fn connect_code(return_code: ConnectReturnCode) -> u8 {
     match return_code {
         ConnectReturnCode::Success => 0,
         ConnectReturnCode::UnspecifiedError => 128,
@@ -542,6 +211,7 @@ fn connect_code(return_code: ConnectReturnCode) -> u8 {
 
 #[cfg(test)]
 mod test {
+    use super::super::PropertyType;
     use super::super::test::{USER_PROP_KEY, USER_PROP_VAL};
     use super::*;
     use crate::parse_fixed_header;

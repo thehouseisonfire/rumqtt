@@ -93,7 +93,9 @@ Scalar fields not listed are absent. These mappings supplement the legacy mappin
 - `SessionRecoveryPending / SessionRecoveryInvalid`: `CONNECTION / RECOVERY`.
 - `SessionStore / SessionRestore`, optional `OrderedDisconnect`: Existing dedicated details; store/restore has no
   supplemental record. Ordered results retain available nested transport/protocol evidence.
-- v5 `AuthProcessingError`: `PROTOCOL / AUTHENTICATION`; no AUTH text / data.
+- v5 `AuthProcessingError` maps to `PROTOCOL / AUTHENTICATION` without AUTH text or data.
+  This includes AUTH Success and Re-authenticate before CONNACK, even if the Authentication Method
+  is missing or duplicated.
 - v5 `Redirect`: Recurse only `FollowFailed` / `SrvTargetsExhausted.last_error`; other redirect variants use
   existing details.
 - optional `Tls / Proxy / Websocket`: See feature inventories below.
@@ -128,14 +130,15 @@ Scalar fields not listed are absent. These mappings supplement the legacy mappin
 - v5 `AuthError / AuthenticatorNotSet / AuthenticatorLockPoisoned`: `PROTOCOL / AUTHENTICATION`; text omitted.
 - codec `InsufficientBytes`: `PROTOCOL / MALFORMED_PACKET`, additional bytes needed; no stage inference.
 - codec `InvalidConnectReturnCode / InvalidProtocol / InvalidProtocolLevel / IncorrectPacketFormat /
-  InvalidPacketType / InvalidPropertyType / InvalidQoS / InvalidSubscribeReasonCode / PacketIdZero`: `PROTOCOL
+  InvalidPacketType / InvalidPropertyType / InvalidPropertyIdentifier / InvalidQoS /
+  InvalidSubscribeReasonCode / PacketIdZero`: `PROTOCOL
   / MALFORMED_PACKET`; invalid field values intentionally grouped.
 - codec `PayloadSizeIncorrect / PayloadTooLong / PayloadRequired / TopicNotUtf8 / BoundaryCrossed /
   MalformedPacket / MalformedRemainingLength`, v4 `UnexpectedConnect`: `PROTOCOL / MALFORMED_PACKET`; text and
   boundary counts omitted.
 - v5 codec `InvalidReason / InvalidRemainingLength / InvalidRetainForwardRule / ProtocolError /
-  ProtocolViolation / PayloadNotUtf8`: `PROTOCOL / MALFORMED_PACKET`; existing broker reason behavior
-  unchanged.
+  ProtocolViolation / PayloadNotUtf8 / MissingAuthenticationMethod / AuthProtocolError`: `PROTOCOL / MALFORMED_PACKET`;
+  existing broker reason behavior unchanged.
 
 ### Feature-dependent causes
 

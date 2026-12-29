@@ -128,13 +128,14 @@ pub mod bench_instrumentation {
 
     pub fn apply_persisted_session(
         options: &MqttOptions,
-        session: &PersistedSession,
+        mut session: PersistedSession,
     ) -> Result<usize, SessionRestoreError> {
         let maximum = session.outgoing_inflight_upper_limit.unwrap_or(u16::MAX);
         let mut state = MqttState::builder(maximum).build();
-        state
-            .restore_persisted_session(options, session)
-            .map(|replay| replay.len())
+        state.validate_persisted_replay(options, &mut session)?;
+        let replay: Vec<_> = MqttState::materialize_persisted_replay(session.replay).collect();
+        state.restore_persisted_state(&session.incoming_qos2, &replay);
+        Ok(replay.len())
     }
 
     /// Encodes a PUBLISH whose topic has already been validated.
@@ -720,6 +721,7 @@ pub struct MqttOptions {
     default_max_incoming_size: u32,
     /// Local incoming packet size policy.
     incoming_packet_size_limit: IncomingPacketSizeLimit,
+    validate_incoming_publish_payload: bool,
     /// Connect Properties
     connect_properties: Option<ConnectProperties>,
     /// Policy used when assigning outgoing MQTT 5 topic aliases.
@@ -796,6 +798,7 @@ impl MqttOptions {
             connect_timeout: Duration::from_secs(5),
             default_max_incoming_size: 10 * 1024,
             incoming_packet_size_limit: IncomingPacketSizeLimit::Default,
+            validate_incoming_publish_payload: false,
             connect_properties: None,
             topic_alias_policy: TopicAliasPolicy::Disabled,
             ack_mode: AckMode::Automatic,
@@ -1662,6 +1665,21 @@ impl MqttOptions {
         self.incoming_packet_size_limit
     }
 
+    /// Enables validation of incoming PUBLISH payloads marked as UTF-8.
+    ///
+    /// Disabled by default. When enabled, invalid payloads cause a DISCONNECT
+    /// with reason `0x99` (Payload Format Invalid).
+    pub const fn set_validate_incoming_publish_payload(&mut self, validate: bool) -> &mut Self {
+        self.validate_incoming_publish_payload = validate;
+        self
+    }
+
+    /// Returns whether incoming PUBLISH payloads marked as UTF-8 are checked.
+    #[must_use]
+    pub const fn validate_incoming_publish_payload(&self) -> bool {
+        self.validate_incoming_publish_payload
+    }
+
     pub(crate) const fn max_incoming_packet_size(&self) -> Option<u32> {
         match self.incoming_packet_size_limit {
             IncomingPacketSizeLimit::Default => Some(self.default_max_incoming_size),
@@ -2227,6 +2245,13 @@ impl MqttOptionsBuilder {
     #[must_use]
     pub fn unlimited_incoming_packet_size(mut self) -> Self {
         self.options.set_unlimited_incoming_packet_size();
+        self
+    }
+
+    /// Sets whether incoming PUBLISH payloads marked as UTF-8 are checked.
+    #[must_use]
+    pub const fn validate_incoming_publish_payload(mut self, validate: bool) -> Self {
+        self.options.set_validate_incoming_publish_payload(validate);
         self
     }
 

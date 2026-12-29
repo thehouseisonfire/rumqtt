@@ -1,0 +1,17 @@
+[package]
+name = "no-allocator-codec"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+mqttbytes-v4 = { package = "mqttbytes-v4-next", path = "../../mqttbytes-v4", default-features = false }
+mqttbytes-v5 = { package = "mqttbytes-v5-next", path = "../../mqttbytes-v5", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

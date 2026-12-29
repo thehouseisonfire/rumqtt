@@ -1,10 +1,6 @@
-use super::{
-    BufMut, BytesMut, Error, FixedHeader, PropertyType, len_len, length, property,
-    read_mqtt_string, read_u8, read_u16, transactional_write, write_mqtt_string,
-    write_remaining_length,
-};
+use super::{BytesMut, Error, FixedHeader, len_len};
 use alloc::{string::String, vec, vec::Vec};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
 /// Unsubscribe packet
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -48,68 +44,15 @@ impl Unsubscribe {
         len
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-
-        let pkid = read_u16(&mut bytes)?;
-        if pkid == 0 {
-            return Err(Error::PacketIdZero);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::Unsubscribe)? {
+            super::Packet::Unsubscribe(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-
-        let properties = UnsubscribeProperties::read(&mut bytes)?;
-
-        let mut filters = Vec::with_capacity(1);
-        while bytes.has_remaining() {
-            let filter = read_mqtt_string(&mut bytes)?;
-            filters.push(filter);
-        }
-
-        if filters.is_empty() {
-            return Err(Error::EmptyUnsubscription);
-        }
-
-        let unsubscribe = Self {
-            pkid,
-            filters,
-            properties,
-        };
-        Ok(unsubscribe)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        if self.pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-        if self.filters.is_empty() {
-            return Err(Error::EmptyUnsubscription);
-        }
-
-        buffer.put_u8(0xA2);
-
-        // write remaining length
-        let remaining_len = self.len();
-        let remaining_len_bytes = write_remaining_length(buffer, remaining_len)?;
-
-        // write packet id
-        buffer.put_u16(self.pkid);
-
-        if let Some(p) = &self.properties {
-            p.write(buffer)?;
-        } else {
-            write_remaining_length(buffer, 0)?;
-        }
-
-        // write filters
-        for filter in &self.filters {
-            write_mqtt_string(buffer, filter)?;
-        }
-
-        Ok(1 + remaining_len_bytes + remaining_len)
+        super::Encode::encode(self, buffer, None)
     }
 }
 
@@ -130,50 +73,11 @@ impl UnsubscribeProperties {
     }
 
     pub fn read(bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let mut user_properties = Vec::new();
-
-        let (properties_len_len, properties_len) = length(bytes.iter())?;
-        bytes.advance(properties_len_len);
-
-        if properties_len == 0 {
-            return Ok(None);
-        }
-
-        let mut cursor = 0;
-        // read until cursor reaches property length. properties_len = 0 will skip this loop
-        while cursor < properties_len {
-            let prop = read_u8(bytes)?;
-            cursor += 1;
-
-            match property(prop)? {
-                PropertyType::UserProperty => {
-                    let key = read_mqtt_string(bytes)?;
-                    let value = read_mqtt_string(bytes)?;
-                    cursor += 2 + key.len() + 2 + value.len();
-                    user_properties.push((key, value));
-                }
-                _ => return Err(Error::InvalidPropertyType(prop)),
-            }
-        }
-
-        Ok(Some(Self { user_properties }))
+        super::read_properties(bytes, crate::borrowed::Location::Unsubscribe)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        let len = self.len();
-        write_remaining_length(buffer, len)?;
-
-        for (key, value) in &self.user_properties {
-            buffer.put_u8(PropertyType::UserProperty as u8);
-            write_mqtt_string(buffer, key)?;
-            write_mqtt_string(buffer, value)?;
-        }
-
-        Ok(())
+        super::encode::unsubscribe_properties(self, buffer)
     }
 }
 

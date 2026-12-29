@@ -1,10 +1,6 @@
-use super::{
-    BufMut, BytesMut, Error, FixedHeader, QoS, len_len, qos, read_mqtt_bytes, read_mqtt_string,
-    read_u8, read_u16, transactional_write, write_mqtt_bytes, write_mqtt_string,
-    write_remaining_length,
-};
+use super::{BytesMut, Error, FixedHeader, QoS, len_len};
 use alloc::{string::String, vec::Vec};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
 /// Connection packet initiated by the client
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +58,7 @@ impl Connect {
     }
 
     const fn len(&self) -> usize {
-        let mut len = 2 + "MQTT".len() // protocol name
+        let mut len: usize = 2 + "MQTT".len() // protocol name
                               + 1            // protocol version
                               + 1            // connect flags
                               + 2; // keep alive
@@ -71,97 +67,29 @@ impl Connect {
 
         // last will len
         if let Some(last_will) = &self.last_will {
-            len += last_will.len();
+            len = len.saturating_add(last_will.len());
         }
 
         // username and password len
-        len += self.auth.len();
-
-        len
+        len.saturating_add(self.auth.len())
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-
-        // Variable header
-        let protocol_name = read_mqtt_string(&mut bytes)?;
-        let protocol_level = read_u8(&mut bytes)?;
-        if protocol_name != "MQTT" {
-            return Err(Error::InvalidProtocol);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::Connect)? {
+            super::Packet::Connect(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-
-        if protocol_level != 4 {
-            return Err(Error::InvalidProtocolLevel(protocol_level));
-        }
-
-        let connect_flags = read_u8(&mut bytes)?;
-        validate_connect_flags(connect_flags)?;
-        let clean_session = (connect_flags & 0b10) != 0;
-        let keep_alive = read_u16(&mut bytes)?;
-
-        let client_id = read_mqtt_string(&mut bytes)?;
-        let last_will = LastWill::read(connect_flags, &mut bytes)?;
-        let auth = ConnectAuth::read(connect_flags, &mut bytes)?;
-
-        if bytes.has_remaining() {
-            return Err(Error::IncorrectPacketFormat);
-        }
-
-        let connect = Self {
-            keep_alive,
-            client_id,
-            clean_session,
-            last_will,
-            auth,
-        };
-
-        Ok(connect)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        // MQTT-3.1.3-7: zero-byte ClientId requires CleanSession=1
-        if self.client_id.is_empty() && !self.clean_session {
-            return Err(Error::IncorrectPacketFormat);
-        }
-
-        let len = self.len();
-        buffer.put_u8(0b0001_0000);
-        let count = write_remaining_length(buffer, len)?;
-        write_mqtt_string(buffer, "MQTT")?;
-
-        buffer.put_u8(0x04);
-
-        let mut connect_flags = 0;
-        if self.clean_session {
-            connect_flags |= 0x02;
-        }
-
-        let flags_index = buffer.len();
-        buffer.put_u8(connect_flags);
-        buffer.put_u16(self.keep_alive);
-        write_mqtt_string(buffer, &self.client_id)?;
-
-        if let Some(last_will) = &self.last_will {
-            connect_flags |= last_will.write(buffer)?;
-        }
-
-        connect_flags |= self.auth.write(buffer)?;
-
-        // update connect flags
-        buffer[flags_index] = connect_flags;
-        Ok(1 + count + len)
+        super::EncodeRef::packet_ref(self)?.write_owned(buffer, usize::MAX)
     }
 
     pub const fn size(&self) -> usize {
         let len = self.len();
         let remaining_len_size = len_len(len);
 
-        1 + remaining_len_size + len
+        len.saturating_add(1 + remaining_len_size)
     }
 }
 
@@ -190,48 +118,7 @@ impl LastWill {
     }
 
     const fn len(&self) -> usize {
-        let mut len = 0;
-        len += 2 + self.topic.len() + 2 + self.message.len();
-        len
-    }
-
-    fn read(connect_flags: u8, bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let last_will = match connect_flags & 0b100 {
-            0 if (connect_flags & 0b0011_1000) != 0 => {
-                return Err(Error::IncorrectPacketFormat);
-            }
-            0 => None,
-            _ => {
-                let will_topic = read_mqtt_string(bytes)?;
-                let will_message = read_mqtt_bytes(bytes)?;
-                let will_qos = qos((connect_flags & 0b11000) >> 3)?;
-                Some(Self {
-                    topic: will_topic,
-                    message: will_message,
-                    qos: will_qos,
-                    retain: (connect_flags & 0b0010_0000) != 0,
-                })
-            }
-        };
-
-        Ok(last_will)
-    }
-
-    fn write(&self, buffer: &mut BytesMut) -> Result<u8, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<u8, Error> {
-        let mut connect_flags = 0;
-
-        connect_flags |= 0x04 | ((self.qos as u8) << 3);
-        if self.retain {
-            connect_flags |= 0x20;
-        }
-
-        write_mqtt_string(buffer, &self.topic)?;
-        write_mqtt_bytes(buffer, &self.message)?;
-        Ok(connect_flags)
+        (4 + self.topic.len()).saturating_add(self.message.len())
     }
 }
 
@@ -249,52 +136,14 @@ pub enum ConnectAuth {
 }
 
 impl ConnectAuth {
-    fn read(connect_flags: u8, bytes: &mut Bytes) -> Result<Self, Error> {
-        let username_flag = (connect_flags & 0b1000_0000) != 0;
-        let password_flag = (connect_flags & 0b0100_0000) != 0;
-
-        match (username_flag, password_flag) {
-            (false, false) => Ok(Self::None),
-            (true, false) => Ok(Self::Username {
-                username: read_mqtt_string(bytes)?,
-            }),
-            (true, true) => Ok(Self::UsernamePassword {
-                username: read_mqtt_string(bytes)?,
-                password: read_mqtt_bytes(bytes)?,
-            }),
-            (false, true) => Err(Error::IncorrectPacketFormat),
-        }
-    }
-
     const fn len(&self) -> usize {
         match self {
             Self::None => 0,
             Self::Username { username } => 2 + username.len(),
             Self::UsernamePassword { username, password } => {
-                2 + username.len() + 2 + password.len()
+                (4 + username.len()).saturating_add(password.len())
             }
         }
-    }
-
-    fn write(&self, buffer: &mut BytesMut) -> Result<u8, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<u8, Error> {
-        let flags = match self {
-            Self::None => 0,
-            Self::Username { username } => {
-                write_mqtt_string(buffer, username)?;
-                0x80
-            }
-            Self::UsernamePassword { username, password } => {
-                write_mqtt_string(buffer, username)?;
-                write_mqtt_bytes(buffer, password.as_ref())?;
-                0xC0
-            }
-        };
-
-        Ok(flags)
     }
 
     #[must_use]
@@ -309,26 +158,11 @@ impl ConnectAuth {
     }
 }
 
-const fn validate_connect_flags(connect_flags: u8) -> Result<(), Error> {
-    // CONNECT reserved bit must be zero.
-    if (connect_flags & 0x01) != 0 {
-        return Err(Error::IncorrectPacketFormat);
-    }
-
-    let username_flag = (connect_flags & 0x80) != 0;
-    let password_flag = (connect_flags & 0x40) != 0;
-    // Password flag implies username flag.
-    if password_flag && !username_flag {
-        return Err(Error::IncorrectPacketFormat);
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::parse_fixed_header;
+    use crate::qos;
     use alloc::{borrow::ToOwned, vec, vec::Vec};
     use bytes::BytesMut;
     use pretty_assertions::assert_eq;
@@ -716,7 +550,7 @@ mod test {
     }
 
     /// MQTT-3.1.2-19: If the User Name Flag is set to 1, a user name MUST
-    /// be present in the payload. Verify that encoding ConnectAuth::Username
+    /// be present in the payload. Verify that encoding `ConnectAuth::Username`
     /// sets the User Name Flag bit (0x80) in the CONNECT flags byte.
     #[test]
     fn connect_encoding_with_username_only_sets_username_flag_bit() {
@@ -742,7 +576,7 @@ mod test {
 
     /// MQTT-3.1.2-21: If the Password Flag is set to 1, a password MUST
     /// be present in the payload. Verify that encoding
-    /// ConnectAuth::UsernamePassword sets both the User Name Flag bit (0x80)
+    /// `ConnectAuth::UsernamePassword` sets both the User Name Flag bit (0x80)
     /// and the Password Flag bit (0x40) in the CONNECT flags byte.
     #[test]
     fn connect_encoding_with_username_password_sets_both_flag_bits() {
@@ -1184,7 +1018,7 @@ mod test {
     }
 
     /// MQTT-3.1.2-9 / MQTT-3.1.2-11: When no last will is set, the Will Flag,
-    /// Will QoS, and Will Retain bits in the CONNECT flags MUST all be zero.
+    /// Will `QoS`, and Will Retain bits in the CONNECT flags MUST all be zero.
     #[test]
     fn connect_encoding_without_last_will_emits_zero_will_bits() {
         let connect = Connect {
@@ -1243,7 +1077,7 @@ mod test {
     }
 
     /// MQTT-3.1.2-11 / MQTT-3.1.2-13: If the Will Flag is set to 0, the Will
-    /// QoS fields in the Connect Flags MUST be set to zero.
+    /// `QoS` fields in the Connect Flags MUST be set to zero.
     #[test]
     fn connect_parsing_rejects_will_flag_zero_with_will_qos_1() {
         // CONNECT with Will Flag=0 but Will QoS=1 (bits 3-4 = 0b01)
@@ -1279,7 +1113,7 @@ mod test {
         assert!(matches!(packet, Err(Error::IncorrectPacketFormat)));
     }
 
-    /// MQTT-3.1.2-14: If the Will Flag is set to 1, Will QoS MUST NOT be 3.
+    /// MQTT-3.1.2-14: If the Will Flag is set to 1, Will `QoS` MUST NOT be 3.
     #[test]
     fn connect_parsing_rejects_will_qos_3() {
         // CONNECT with Will Flag=1 and Will QoS=3 (bits 3-4 = 0b11)
@@ -1318,10 +1152,10 @@ mod test {
         assert!(matches!(packet, Err(Error::InvalidQoS(3))));
     }
 
-    /// MQTT-3.1.2-14: Encode-side verification that each valid Will QoS
+    /// MQTT-3.1.2-14: Encode-side verification that each valid Will `QoS`
     /// level (0, 1, 2) produces the correct bit pattern in CONNECT flags.
-    /// The QoS enum cannot represent value 3, so the encode path can never
-    /// produce an invalid Will QoS on the wire.
+    /// The `QoS` enum cannot represent value 3, so the encode path can never
+    /// produce an invalid Will `QoS` on the wire.
     #[test]
     fn connect_encoding_emits_correct_will_qos_bits() {
         let expected_flags: [(QoS, u8); 3] = [
@@ -1359,8 +1193,8 @@ mod test {
         }
     }
 
-    /// MQTT-3.1.2-14: Round-trip each valid Will QoS through encode+decode
-    /// and verify the decoded LastWill preserves the original QoS.
+    /// MQTT-3.1.2-14: Round-trip each valid Will `QoS` through encode+decode
+    /// and verify the decoded `LastWill` preserves the original `QoS`.
     #[test]
     fn connect_roundtrips_all_valid_will_qos_levels() {
         for qos in [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce] {
@@ -1391,7 +1225,7 @@ mod test {
         }
     }
 
-    /// MQTT-3.1.2-14: Decode must accept all valid Will QoS values (0, 1, 2)
+    /// MQTT-3.1.2-14: Decode must accept all valid Will `QoS` values (0, 1, 2)
     /// and reject only the forbidden value 3.
     #[test]
     fn connect_parsing_accepts_all_valid_will_qos_levels() {
@@ -1443,7 +1277,7 @@ mod test {
         }
     }
 
-    /// MQTT-3.1.2-14: The QoS enum guarantees that Will QoS=3 is impossible
+    /// MQTT-3.1.2-14: The `QoS` enum guarantees that Will QoS=3 is impossible
     /// on the encode path because it only defines discriminants 0, 1, 2.
     #[test]
     fn qos_enum_discriminants_exclude_forbidden_value_3() {
@@ -1452,7 +1286,7 @@ mod test {
         assert_eq!(QoS::ExactlyOnce as u8, 2);
 
         for n in 0u8..=2 {
-            assert!(qos(n).is_ok(), "qos({}) should be valid", n);
+            assert!(qos(n).is_ok(), "qos({n}) should be valid");
         }
         assert!(qos(3).is_err(), "qos(3) must fail per MQTT-3.1.2-14");
     }
@@ -1496,7 +1330,7 @@ mod test {
 
     /// MQTT-3.1.2-19: If the User Name Flag is set to 1, a user name MUST
     /// be present in the payload. Verify that decoding a CONNECT with
-    /// username_flag=1 but no username data is rejected.
+    /// `username_flag=1` but no username data is rejected.
     #[test]
     fn connect_parsing_rejects_truncated_username_when_username_flag_set() {
         // CONNECT with username_flag=1 but payload truncated right after
@@ -1629,7 +1463,7 @@ mod test {
 
     /// MQTT-3.1.2-21: If the Password Flag is set to 1, a password MUST be
     /// present in the payload. Verify that decoding a CONNECT with
-    /// password_flag=1 but no password data is rejected.
+    /// `password_flag=1` but no password data is rejected.
     #[test]
     fn connect_parsing_rejects_password_flag_set_without_password() {
         // CONNECT with username_flag=1, password_flag=1, but payload truncated
@@ -1764,7 +1598,7 @@ mod test {
         assert_eq!(buf.len(), password_start + 4);
     }
 
-    /// MQTT-3.1.3-3: zero-byte ClientId is still serialized as the first payload field.
+    /// MQTT-3.1.3-3: zero-byte `ClientId` is still serialized as the first payload field.
     #[test]
     fn connect_encoding_emits_zero_byte_client_id_first_in_payload() {
         let connect = Connect {
@@ -1791,7 +1625,7 @@ mod test {
         assert_eq!(&buf[will_topic_start..will_topic_start + 4], b"\x00\x02wt");
     }
 
-    /// MQTT-3.1.3-7: zero-byte ClientId with CleanSession=0 must be rejected.
+    /// MQTT-3.1.3-7: zero-byte `ClientId` with CleanSession=0 must be rejected.
     #[test]
     fn connect_encoding_rejects_empty_client_id_with_clean_session_false() {
         let connect = Connect {

@@ -88,4 +88,36 @@ mod tests {
             _ => unreachable!(),
         }
     }
+
+    #[test]
+    fn disconnect_with_a_body_is_rejected_as_soon_as_the_header_arrives() {
+        let mut buf = BytesMut::from(&[0xe0, 1][..]);
+        let mut codec = Codec {
+            max_incoming_size: 10,
+            max_outgoing_size: 200,
+        };
+        assert!(matches!(
+            codec.decode(&mut buf),
+            Err(Error::PayloadSizeIncorrect)
+        ));
+        assert_eq!(buf.as_ref(), &[0xe0, 1]);
+    }
+
+    #[test]
+    fn large_invalid_puback_length_does_not_reserve_receive_space() {
+        let header = [0x40, 0x80, 0x80, 1];
+        let mut buffer = BytesMut::from(header.as_slice());
+        let capacity = buffer.capacity();
+        let mut codec = Codec {
+            max_incoming_size: 65_536,
+            max_outgoing_size: 200,
+        };
+
+        assert!(matches!(
+            codec.decode(&mut buffer),
+            Err(Error::PayloadSizeIncorrect)
+        ));
+        assert_eq!(buffer.capacity(), capacity);
+        assert_eq!(buffer.as_ref(), &header);
+    }
 }

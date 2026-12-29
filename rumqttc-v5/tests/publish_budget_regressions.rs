@@ -280,6 +280,86 @@ fn persistent_client(
 }
 
 #[tokio::test]
+async fn cancelling_filtered_checkpoint_save_releases_reservations_before_retry() {
+    #[derive(Debug)]
+    struct Store(AtomicBool);
+    impl SessionStore for Store {
+        fn load<'a>(
+            &'a self,
+            key: &'a SessionStoreKey,
+        ) -> StoreFuture<'a, Option<PersistedSession>> {
+            Box::pin(async move {
+                let mut session = stored_publish(key.client_id());
+                let mut invalid = session.replay[0].clone();
+                let PersistedRequest::Publish(publish) = &mut invalid else {
+                    unreachable!()
+                };
+                publish.pkid = 2;
+                publish.topic = b"bad/#".to_vec();
+                session.replay.push(invalid);
+                Ok(Some(session))
+            })
+        }
+
+        fn save<'a>(
+            &'a self,
+            key: &'a SessionStoreKey,
+            session: &'a PersistedSession,
+        ) -> StoreFuture<'a, ()> {
+            Box::pin(async move {
+                assert_eq!(*session, stored_publish(key.client_id()));
+                if self.0.swap(false, Ordering::Relaxed) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
+        }
+
+        fn clear<'a>(&'a self, _: &'a SessionStoreKey) -> StoreFuture<'a, ()> {
+            panic!("restoring a filtered checkpoint should not clear it");
+        }
+    }
+
+    let (mut options, mut rx) = memory_options();
+    options
+        .set_clean_start(false)
+        .set_session_expiry_interval(Some(60))
+        .set_session_store(Store(AtomicBool::new(true)));
+    let (client, mut driver) = AsyncClient::builder(options)
+        .publish_budget(PublishBudgetLimits {
+            max_outstanding: 1,
+            max_bytes: 5,
+        })
+        .build();
+    let mut restore = Box::pin(driver.poll());
+    assert!(restore.as_mut().now_or_never().is_none());
+    let reserved = client.publish_budget_snapshot().unwrap();
+    assert!(reserved.recovery_pending);
+    assert_eq!((reserved.outstanding, reserved.retained_bytes), (1, 5));
+    assert!(rx.try_recv().is_err());
+    drop(restore);
+    let cancelled = client.publish_budget_snapshot().unwrap();
+    assert!(cancelled.recovery_pending);
+    assert_eq!((cancelled.outstanding, cancelled.retained_bytes), (0, 0));
+    assert!(driver.pending_is_empty());
+    assert_eq!(driver.diagnostics().outbound.packet_identifiers_in_use, 0);
+
+    let (event, _peer) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(driver.poll(), handshake(&mut rx, true))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        event.unwrap(),
+        Event::Incoming(Incoming::ConnAck(_))
+    ));
+    assert_eq!(driver.pending_len(), 1);
+    let restored = client.publish_budget_snapshot().unwrap();
+    assert!(!restored.recovery_pending);
+    assert_eq!((restored.outstanding, restored.retained_bytes), (1, 5));
+}
+
+#[tokio::test]
 async fn fresh_load_errors_keep_admission_closed_and_empty_store_reopens_it() {
     for policy in [
         PublishAdmissionPolicy::EventLoopValidated,

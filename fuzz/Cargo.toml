@@ -1,0 +1,30 @@
+[package]
+name = "mqttbytes-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = { version = "1.5", default-features = false }
+mqttbytes-v4 = { package = "mqttbytes-v4-next", path = "../mqttbytes-v4", default-features = false, features = ["alloc"] }
+mqttbytes-v5 = { package = "mqttbytes-v5-next", path = "../mqttbytes-v5", default-features = false, features = ["alloc"] }
+
+[[bin]]
+name = "borrowed_v4"
+path = "fuzz_targets/borrowed_v4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "borrowed_v5"
+path = "fuzz_targets/borrowed_v5.rs"
+test = false
+doc = false
+bench = false

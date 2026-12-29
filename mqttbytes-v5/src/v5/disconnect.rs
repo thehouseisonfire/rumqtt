@@ -1,14 +1,9 @@
 use alloc::{string::String, vec::Vec};
-use core::convert::{TryFrom, TryInto};
+use core::convert::TryFrom;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 
-use super::{
-    Buf, Error, FixedHeader, PacketType, len_len, length, read_mqtt_string, read_u8, read_u32,
-    transactional_write, write_mqtt_string, write_remaining_length,
-};
-
-use super::{PropertyType, property};
+use super::{Error, FixedHeader, len_len};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -171,91 +166,7 @@ impl DisconnectProperties {
     }
 
     pub fn extract(bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let (properties_len_len, properties_len) = length(bytes.iter())?;
-
-        bytes.advance(properties_len_len);
-
-        if properties_len == 0 {
-            return Ok(None);
-        }
-
-        let mut session_expiry_interval = None;
-        let mut reason_string = None;
-        let mut user_properties = Vec::new();
-        let mut server_reference = None;
-
-        let mut cursor = 0;
-
-        // read until cursor reaches property length. properties_len = 0 will skip this loop
-        while cursor < properties_len {
-            let prop = read_u8(bytes)?;
-            cursor += 1;
-
-            match property(prop)? {
-                PropertyType::SessionExpiryInterval => {
-                    session_expiry_interval = Some(read_u32(bytes)?);
-                    cursor += 4;
-                }
-                PropertyType::ReasonString => {
-                    let reason = read_mqtt_string(bytes)?;
-                    cursor += 2 + reason.len();
-                    reason_string = Some(reason);
-                }
-                PropertyType::UserProperty => {
-                    let key = read_mqtt_string(bytes)?;
-                    let value = read_mqtt_string(bytes)?;
-                    cursor += 2 + key.len() + 2 + value.len();
-                    user_properties.push((key, value));
-                }
-                PropertyType::ServerReference => {
-                    let reference = read_mqtt_string(bytes)?;
-                    cursor += 2 + reference.len();
-                    server_reference = Some(reference);
-                }
-                _ => return Err(Error::InvalidPropertyType(prop)),
-            }
-        }
-
-        let properties = Self {
-            session_expiry_interval,
-            reason_string,
-            user_properties,
-            server_reference,
-        };
-
-        Ok(Some(properties))
-    }
-
-    fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        let length = self.len();
-        write_remaining_length(buffer, length)?;
-
-        if let Some(session_expiry_interval) = self.session_expiry_interval {
-            buffer.put_u8(PropertyType::SessionExpiryInterval as u8);
-            buffer.put_u32(session_expiry_interval);
-        }
-
-        if let Some(reason) = &self.reason_string {
-            buffer.put_u8(PropertyType::ReasonString as u8);
-            write_mqtt_string(buffer, reason)?;
-        }
-
-        for (key, value) in &self.user_properties {
-            buffer.put_u8(PropertyType::UserProperty as u8);
-            write_mqtt_string(buffer, key)?;
-            write_mqtt_string(buffer, value)?;
-        }
-
-        if let Some(reference) = &self.server_reference {
-            buffer.put_u8(PropertyType::ServerReference as u8);
-            write_mqtt_string(buffer, reference)?;
-        }
-
-        Ok(())
+        super::read_properties(bytes, crate::borrowed::Location::Disconnect)
     }
 }
 
@@ -279,99 +190,31 @@ impl Disconnect {
         }
     }
 
-    fn len(&self) -> usize {
-        if self.can_use_compact_success_encoding() {
-            return 2; // Packet type + 0x00
-        }
-
-        let mut length = 1; // Disconnect Reason Code
-
-        if let Some(properties) = &self.properties {
-            let properties_len = properties.len();
-            let properties_len_len = len_len(properties_len);
-            length += properties_len_len + properties_len;
-        } else {
-            // MQTT v5 only permits omitting both the Disconnect Reason Code and
-            // Property Length for a normal disconnect with no properties. If a
-            // non-normal reason code is present, "no properties" is still
-            // encoded as a zero Property Length.
-            length += 1;
-        }
-
-        length
-    }
-
-    // Compact DISCONNECT is E0 00. A reason-only packet such as E0 01 <reason>
-    // is not a valid MQTT v5 encoding for non-normal reasons; it must include
-    // a zero Property Length: E0 02 <reason> 00.
-    const fn can_use_compact_success_encoding(&self) -> bool {
-        self.reason_code as u8 == DisconnectReasonCode::NormalDisconnection as u8
-            && self.properties.is_none()
-    }
-
     #[must_use]
     pub fn size(&self) -> usize {
-        let len = self.len();
-        if self.can_use_compact_success_encoding() {
-            return len;
+        if self.reason_code == DisconnectReasonCode::NormalDisconnection
+            && self.properties.is_none()
+        {
+            return 2;
         }
-
-        let remaining_len_size = len_len(len);
-
-        1 + remaining_len_size + len
+        // The default encoding includes the Property Length even when zero.
+        let body = self
+            .properties
+            .as_ref()
+            .map_or(0, DisconnectProperties::len);
+        let remaining = 1 + len_len(body) + body;
+        1 + len_len(remaining) + remaining
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let packet_type = fixed_header.packet_type()?;
-        if packet_type != PacketType::Disconnect {
-            return Err(Error::InvalidPacketType(packet_type as u8));
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::Disconnect)? {
+            super::Packet::Disconnect(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-
-        if fixed_header.flags() != 0 {
-            return Err(Error::IncorrectPacketFormat);
-        }
-
-        bytes.advance(fixed_header.header_len);
-
-        if fixed_header.remaining_len == 0 {
-            return Ok(Self::new(DisconnectReasonCode::NormalDisconnection));
-        }
-
-        let reason_code = read_u8(&mut bytes)?;
-
-        let disconnect = Self {
-            reason_code: reason_code.try_into()?,
-            properties: DisconnectProperties::extract(&mut bytes)?,
-        };
-
-        Ok(disconnect)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        buffer.put_u8(0xE0);
-
-        let length = self.len();
-
-        if self.can_use_compact_success_encoding() {
-            buffer.put_u8(0x00);
-            return Ok(length);
-        }
-
-        let len_len = write_remaining_length(buffer, length)?;
-
-        buffer.put_u8(self.reason_code as u8);
-
-        if let Some(properties) = &self.properties {
-            properties.write(buffer)?;
-        } else {
-            write_remaining_length(buffer, 0)?;
-        }
-
-        Ok(1 + len_len + length)
+        super::Encode::encode(self, buffer, None)
     }
 }
 

@@ -49,16 +49,19 @@ const fn inbound_disconnect_reason(error: &mqttbytes::Error) -> Option<Disconnec
         | mqttbytes::Error::PayloadSizeIncorrect
         | mqttbytes::Error::PayloadTooLong
         | mqttbytes::Error::PayloadRequired
-        | mqttbytes::Error::PayloadNotUtf8(_)
         | mqttbytes::Error::BoundaryCrossed(_)
         | mqttbytes::Error::MalformedPacket
         | mqttbytes::Error::MalformedRemainingLength
         | mqttbytes::Error::InvalidPropertyType(_)
+        | mqttbytes::Error::InvalidPropertyIdentifier(_)
         | mqttbytes::Error::TopicNotUtf8 { .. } => DisconnectReasonCode::MalformedPacket,
         mqttbytes::Error::EmptySubscription
         | mqttbytes::Error::EmptyUnsubscription
         | mqttbytes::Error::ProtocolError
+        | mqttbytes::Error::MissingAuthenticationMethod(_)
+        | mqttbytes::Error::AuthProtocolError(_)
         | mqttbytes::Error::PacketIdZero => DisconnectReasonCode::ProtocolError,
+        mqttbytes::Error::PayloadNotUtf8(_) => DisconnectReasonCode::PayloadFormatInvalid,
         mqttbytes::Error::PayloadSizeLimitExceeded { .. } => DisconnectReasonCode::PacketTooLarge,
         // Local transport/incremental framing conditions and future codec errors
         // are not mapped into MQTT protocol responses.
@@ -75,6 +78,7 @@ pub struct Network {
     /// Frame MQTT packets from network connection
     framed: Framed<Box<dyn AsyncReadWrite>, Codec>,
     write_deadline: Option<Instant>,
+    validate_incoming_publish_payload: bool,
 }
 
 pub type IncomingFrame = Option<Result<Packet, mqttbytes::Error>>;
@@ -118,7 +122,12 @@ impl Network {
         Self {
             framed,
             write_deadline: None,
+            validate_incoming_publish_payload: false,
         }
+    }
+
+    pub(crate) const fn set_validate_incoming_publish_payload(&mut self, validate: bool) {
+        self.validate_incoming_publish_payload = validate;
     }
 
     pub fn set_max_outgoing_size(&mut self, max_outgoing_size: Option<u32>) {
@@ -174,8 +183,15 @@ impl Network {
 
     /// Wait for one frame for arbitration. Protocol state and replies are
     /// processed only after this read wins selection.
-    pub(crate) fn read_frame(&mut self) -> impl Future<Output = IncomingFrame> + '_ {
-        self.framed.next()
+    pub(crate) async fn read_frame(&mut self) -> IncomingFrame {
+        let frame = self.framed.next().await;
+        if self.validate_incoming_publish_payload
+            && let Some(Ok(Packet::Publish(publish))) = &frame
+            && let Err(error) = publish.validate_payload_format()
+        {
+            return Some(Err(error));
+        }
+        frame
     }
 
     /// Reads and returns a single packet from network
@@ -280,14 +296,17 @@ impl Network {
                 Some(Err(mqttbytes::Error::InsufficientBytes(_))) => unreachable!(),
                 Some(Err(e)) => {
                     let err = self.handle_incoming_decode_error(e).await;
-                    return Err(ReadBatchError::new(err, notices));
+                    return Err(ReadBatchError::new(
+                        state.handle_auth_decode_error(err),
+                        notices,
+                    ));
                 }
                 None => {
                     return Err(ReadBatchError::new(StateError::ConnectionAborted, notices));
                 }
             }
             // do not wait for subsequent reads
-            match self.framed.next().now_or_never() {
+            match self.read_frame().now_or_never() {
                 Some(r) => res = r,
                 _ => break,
             }
@@ -688,6 +707,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_reports_full_unknown_property_identifier_with_malformed_packet_disconnect() {
+        let (client, mut peer) = duplex(64);
+        let mut network = Network::new(client, Some(1024));
+
+        peer.write_all(&[0x30, 6, 0, 1, b'a', 2, 0x80, 2])
+            .await
+            .unwrap();
+        assert!(matches!(
+            network.read().await,
+            Err(StateError::Deserialization(
+                mqttbytes::Error::InvalidPropertyIdentifier(256)
+            ))
+        ));
+        let mut response = [0; 4];
+        peer.read_exact(&mut response).await.unwrap();
+        assert_eq!(
+            response,
+            [0xe0, 2, DisconnectReasonCode::MalformedPacket as u8, 0]
+        );
+    }
+
+    #[tokio::test]
     async fn readb_sends_packet_too_large_disconnect_before_returning_error() {
         let (client, mut peer) = duplex(64);
         let mut network = Network::new(client, Some(10));
@@ -915,6 +956,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_sends_protocol_error_for_missing_topic_alias_and_shared_no_local() {
+        let packets: &[&[u8]] = &[
+            b"\x30\x03\x00\x00\x00",
+            b"\x82\x10\x00\x01\x00\x00\x0a$share/g/a\x04",
+        ];
+        for packet in packets {
+            let (client, mut peer) = duplex(64);
+            let mut network = Network::new(client, Some(1024));
+            peer.write_all(packet).await.unwrap();
+
+            assert!(matches!(
+                network.read().await,
+                Err(StateError::Deserialization(mqttbytes::Error::ProtocolError))
+            ));
+            let mut response = [0; 4];
+            peer.read_exact(&mut response).await.unwrap();
+            assert_eq!(response, [0xe0, 0x02, 0x82, 0x00]);
+        }
+    }
+
+    #[tokio::test]
     async fn read_sends_protocol_error_disconnect_for_zero_subscription_identifier() {
         let (client, mut peer) = duplex(64);
         let mut network = Network::new(client, Some(1024));
@@ -993,6 +1055,27 @@ mod tests {
                 0x00
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn read_sends_payload_format_invalid_disconnect_for_invalid_publish_payload() {
+        let (client, mut peer) = duplex(64);
+        let mut network = Network::new(client, Some(1024));
+        network.set_validate_incoming_publish_payload(true);
+        peer.write_all(b"\x30\x07\x00\x01a\x02\x01\x01\xff")
+            .await
+            .unwrap();
+
+        let err = network.read().await.unwrap_err();
+        assert!(matches!(
+            err,
+            StateError::Deserialization(mqttbytes::Error::PayloadNotUtf8(_))
+        ));
+
+        let mut response = [0; 4];
+        peer.read_exact(&mut response).await.unwrap();
+        // MQTT 5 §3.3.2.3.2 requires 0x99 for an invalid payload format.
+        assert_eq!(response, [0xE0, 0x02, 0x99, 0x00]);
     }
 
     #[tokio::test]

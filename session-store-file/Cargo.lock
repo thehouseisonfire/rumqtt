@@ -624,6 +624,7 @@ name = "mqttbytes-core-next"
 version = "0.35.0"
 dependencies = [
  "bytes",
+ "memchr",
  "thiserror",
 ]
 

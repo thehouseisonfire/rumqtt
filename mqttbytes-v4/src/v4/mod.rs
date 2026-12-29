@@ -1,8 +1,10 @@
-use super::{
-    BufMut, BytesMut, Error, FixedHeader, PacketType, QoS, check, fmt, qos, read_mqtt_bytes,
-    read_mqtt_string, read_u8, read_u16, transactional_write, write_mqtt_bytes, write_mqtt_string,
-    write_remaining_length,
-};
+#[cfg(any(test, feature = "bench-instrumentation"))]
+use super::transactional_write;
+#[cfg(feature = "bench-instrumentation")]
+use super::{BufMut, write_mqtt_bytes, write_remaining_length};
+use super::{BytesMut, Error, FixedHeader, PacketType, QoS, check, fmt};
+use alloc::{string::String, vec::Vec};
+use bytes::{Buf, Bytes};
 
 #[allow(clippy::missing_errors_doc)]
 #[cfg(feature = "codec")]
@@ -13,6 +15,8 @@ mod connack;
 mod connect;
 #[expect(clippy::missing_errors_doc)]
 mod disconnect;
+mod encode;
+use encode::EncodeRef;
 #[expect(clippy::missing_errors_doc)]
 mod ping;
 #[expect(clippy::missing_errors_doc)]
@@ -69,6 +73,35 @@ pub enum Packet {
     Disconnect,
 }
 
+fn check_frame(header: FixedHeader, frame: &[u8]) -> Result<(), Error> {
+    if check(frame.iter(), usize::MAX)? != header || header.frame_length() != frame.len() {
+        return Err(Error::IncorrectPacketFormat);
+    }
+    Ok(())
+}
+
+#[inline]
+fn ack_body(header: FixedHeader, mut frame: Bytes, byte1: u8) -> Result<Bytes, Error> {
+    // A compact ACK has a two-byte header and a two-byte packet ID.
+    // Match both headers and the exact length before skipping the general check.
+    let compact = frame.len() == 4
+        && frame.starts_with(&[byte1, 2])
+        && header == FixedHeader::new(byte1, 1, 2);
+    if !compact {
+        check_frame(header, &frame)?;
+        if header.byte1 != byte1 {
+            return Err(Error::IncorrectPacketFormat);
+        }
+    }
+    frame.advance(header.header_len);
+    Ok(frame)
+}
+
+#[inline]
+fn read_ack_id(body: &[u8]) -> Result<u16, Error> {
+    crate::borrowed::packet_id(&mut mqttbytes_core::ReadCursor::new(body))
+}
+
 impl Packet {
     #[must_use]
     pub const fn packet_type(&self) -> PacketType {
@@ -117,41 +150,118 @@ impl Packet {
     /// `max_size`.
     pub fn read(stream: &mut BytesMut, max_size: usize) -> Result<Self, Error> {
         let fixed_header = check(stream.iter(), max_size)?;
-
-        // Test with a stream with exactly the size to check border panics
-        let packet = stream.split_to(fixed_header.frame_length());
-        let packet_type = fixed_header.packet_type()?;
-        validate_fixed_header_flags(packet_type, fixed_header.byte1)?;
-
-        if fixed_header.remaining_len == 0 {
-            // no payload packets
-            return match packet_type {
-                PacketType::PingReq => Ok(Self::PingReq),
-                PacketType::PingResp => Ok(Self::PingResp),
-                PacketType::Disconnect => Ok(Self::Disconnect),
-                _ => Err(Error::PayloadRequired),
-            };
+        if fixed_header.remaining_len == 0 && matches!(fixed_header.byte1, 0xc0 | 0xd0) {
+            stream.advance(fixed_header.frame_length());
+            return Ok(if fixed_header.byte1 == 0xc0 {
+                Self::PingReq
+            } else {
+                Self::PingResp
+            });
         }
 
-        let packet = packet.freeze();
-        let packet = match packet_type {
-            PacketType::Connect => Self::Connect(Connect::read(fixed_header, packet)?),
-            PacketType::ConnAck => Self::ConnAck(ConnAck::read(fixed_header, packet)?),
-            PacketType::Publish => Self::Publish(Publish::read(fixed_header, packet)?),
-            PacketType::PubAck => Self::PubAck(PubAck::read(fixed_header, packet)?),
-            PacketType::PubRec => Self::PubRec(PubRec::read(fixed_header, packet)?),
-            PacketType::PubRel => Self::PubRel(PubRel::read(fixed_header, packet)?),
-            PacketType::PubComp => Self::PubComp(PubComp::read(fixed_header, packet)?),
-            PacketType::Subscribe => Self::Subscribe(Subscribe::read(fixed_header, packet)?),
-            PacketType::SubAck => Self::SubAck(SubAck::read(fixed_header, packet)?),
-            PacketType::Unsubscribe => Self::Unsubscribe(Unsubscribe::read(fixed_header, packet)?),
-            PacketType::UnsubAck => Self::UnsubAck(UnsubAck::read(fixed_header, packet)?),
-            PacketType::PingReq => Self::PingReq,
-            PacketType::PingResp => Self::PingResp,
-            PacketType::Disconnect => Self::Disconnect,
+        // These packets can be read in place. Consume exactly one complete
+        // frame even when its body is invalid, just as split_to does below.
+        let end = fixed_header.frame_length();
+        let body = &stream[fixed_header.header_len..end];
+        let packet = match fixed_header.byte1 {
+            0x40 => read_ack_id(body).map(|pkid| Self::PubAck(PubAck::new(pkid))),
+            0x50 => read_ack_id(body).map(|pkid| Self::PubRec(PubRec::new(pkid))),
+            0x62 => read_ack_id(body).map(|pkid| Self::PubRel(PubRel::new(pkid))),
+            0x70 => read_ack_id(body).map(|pkid| Self::PubComp(PubComp::new(pkid))),
+            0xb0 => read_ack_id(body).map(|pkid| Self::UnsubAck(UnsubAck::new(pkid))),
+            0x90 => Self::read_suback(body),
+            0xa2 => Self::read_unsubscribe(body),
+            _ => return Self::read_shared_frame(fixed_header, stream.split_to(end)),
         };
+        stream.advance(end);
+        packet
+    }
 
-        Ok(packet)
+    fn read_shared_frame(fixed_header: FixedHeader, mut frame: BytesMut) -> Result<Self, Error> {
+        if fixed_header.byte1 >> 4 == PacketType::Publish as u8 {
+            let crate::borrowed::PublishRef {
+                dup,
+                qos,
+                retain,
+                pkid,
+                topic,
+                payload,
+            } = crate::borrowed::decode_publish_frame(&frame, fixed_header)?;
+            let topic_len = topic.len();
+            let payload_len = payload.len();
+            // Split the validated topic and payload before freezing either range.
+            frame.advance(fixed_header.header_len + 2);
+            let topic = frame.split_to(topic_len).freeze();
+            frame.advance(frame.len() - payload_len);
+            return Ok(Self::Publish(Publish {
+                dup,
+                qos,
+                retain,
+                pkid: pkid.unwrap_or(0),
+                delivery_id: None,
+                topic,
+                payload: frame.freeze(),
+            }));
+        }
+        let frame = frame.freeze();
+        if fixed_header.byte1 >> 4 == PacketType::Subscribe as u8 {
+            return Self::read_subscribe(fixed_header, frame);
+        }
+        let packet = crate::borrowed::decode_frame(&frame, fixed_header)?;
+        Ok(Self::from_borrowed(packet, Some(&frame)))
+    }
+
+    fn read_subscribe(header: FixedHeader, frame: Bytes) -> Result<Self, Error> {
+        let mut filters = Vec::new();
+        let pkid = crate::borrowed::visit_subscribe_frame(&frame, header, |view| {
+            filters.push(own_subscribe_filter(view));
+        })?;
+        drop(frame);
+        Ok(Self::Subscribe(Subscribe { pkid, filters }))
+    }
+
+    fn read_suback(body: &[u8]) -> Result<Self, Error> {
+        let (pkid, wire) =
+            crate::borrowed::read_suback(&mut mqttbytes_core::ReadCursor::new(body))?;
+        let (&first, rest) = wire.split_first().ok_or(Error::PayloadRequired)?;
+        let first = SubscribeReasonCode::try_from(first)?;
+        // Grow large lists only as their reason codes pass validation.
+        let mut return_codes = Vec::with_capacity(wire.len().min(32));
+        return_codes.push(first);
+        for &reason in rest {
+            return_codes.push(SubscribeReasonCode::try_from(reason)?);
+        }
+        Ok(Self::SubAck(SubAck { pkid, return_codes }))
+    }
+
+    fn read_unsubscribe(body: &[u8]) -> Result<Self, Error> {
+        let mut topics = Vec::with_capacity(1);
+        let view = crate::borrowed::decode_unsubscribe(
+            &mut mqttbytes_core::ReadCursor::new(body),
+            |topic| topics.push(String::from(topic)),
+        )?;
+        Ok(Self::Unsubscribe(Unsubscribe {
+            pkid: view.pkid,
+            topics,
+        }))
+    }
+
+    // Compatibility entry point for callers who hold a separately parsed header.
+    fn read_frame(header: FixedHeader, frame: Bytes, expected: PacketType) -> Result<Self, Error> {
+        check_frame(header, &frame)?;
+        if header.packet_type()? != expected {
+            return Err(Error::IncorrectPacketFormat);
+        }
+        match header.byte1 {
+            0x82 => return Self::read_subscribe(header, frame),
+            0x90 => return Self::read_suback(&frame[header.header_len..]),
+            0xa2 => return Self::read_unsubscribe(&frame[header.header_len..]),
+            _ => {}
+        }
+        let packet = crate::borrowed::decode_frame(&frame, header)?;
+        let output = Self::from_borrowed(packet, Some(&frame));
+        drop(frame);
+        Ok(output)
     }
 
     /// Serializes this MQTT v3.1.1 packet into the output buffer.
@@ -161,56 +271,182 @@ impl Packet {
     /// Returns an error if the packet cannot be encoded within `max_size` or
     /// violates MQTT encoding limits.
     pub fn write(&self, stream: &mut BytesMut, max_size: usize) -> Result<usize, Error> {
-        transactional_write(stream, |stream| {
-            if self.size() > max_size {
+        if max_size != usize::MAX {
+            let pkt_size = self.size();
+            if pkt_size > max_size {
                 return Err(Error::OutgoingPacketTooLarge {
-                    pkt_size: self.size(),
+                    pkt_size,
                     max: max_size,
                 });
             }
+        }
 
-            match self {
-                Self::Connect(c) => c.write(stream),
-                Self::ConnAck(c) => c.write(stream),
-                Self::Publish(p) => p.write(stream),
-                Self::PubAck(p) => p.write(stream),
-                Self::PubRec(p) => p.write(stream),
-                Self::PubRel(p) => p.write(stream),
-                Self::PubComp(p) => p.write(stream),
-                Self::Subscribe(s) => s.write(stream),
-                Self::SubAck(s) => s.write(stream),
-                Self::Unsubscribe(u) => u.write(stream),
-                Self::UnsubAck(u) => u.write(stream),
-                Self::PingReq => PingReq.write(stream),
-                Self::PingResp => PingResp.write(stream),
-                Self::Disconnect => Disconnect.write(stream),
+        let view = match self {
+            Self::Connect(value) => value.packet_ref()?,
+            Self::ConnAck(value) => value.packet_ref()?,
+            Self::Publish(value) => return encode::publish(value, stream, max_size),
+            Self::PubAck(value) => value.packet_ref()?,
+            Self::PubRec(value) => value.packet_ref()?,
+            Self::PubRel(value) => value.packet_ref()?,
+            Self::PubComp(value) => value.packet_ref()?,
+            Self::Subscribe(value) => {
+                return crate::borrowed::write_owned_subscribe(
+                    value.pkid,
+                    &value.filters,
+                    stream,
+                    max_size,
+                );
             }
-        })
+            Self::SubAck(value) => {
+                return crate::borrowed::write_owned_suback(
+                    value.pkid,
+                    &value.return_codes,
+                    stream,
+                    max_size,
+                );
+            }
+            Self::Unsubscribe(value) => {
+                return crate::borrowed::write_owned_unsubscribe(
+                    value.pkid,
+                    &value.topics,
+                    stream,
+                    max_size,
+                );
+            }
+            Self::UnsubAck(value) => value.packet_ref()?,
+            Self::PingReq => crate::borrowed::PacketRef::PingReq,
+            Self::PingResp => crate::borrowed::PacketRef::PingResp,
+            Self::Disconnect => crate::borrowed::PacketRef::Disconnect,
+        };
+        view.write_owned(stream, max_size)
+    }
+
+    pub(crate) fn from_borrowed_copy(packet: crate::borrowed::PacketRef<'_>) -> Self {
+        Self::from_borrowed(packet, None)
+    }
+
+    fn from_borrowed(packet: crate::borrowed::PacketRef<'_>, frame: Option<&Bytes>) -> Self {
+        use crate::borrowed::{ConnectAuthRef, ConnectReturnCodeRef, PacketRef};
+        match packet {
+            PacketRef::Connect(value) => {
+                let last_will = value.last_will.map(|will| LastWill {
+                    topic: String::from(will.topic),
+                    message: owned_bytes(frame, will.message),
+                    qos: will.qos,
+                    retain: will.retain,
+                });
+                let auth = match value.auth {
+                    ConnectAuthRef::None => ConnectAuth::None,
+                    ConnectAuthRef::Username { username } => ConnectAuth::Username {
+                        username: String::from(username),
+                    },
+                    ConnectAuthRef::UsernamePassword { username, password } => {
+                        ConnectAuth::UsernamePassword {
+                            username: String::from(username),
+                            password: owned_bytes(frame, password),
+                        }
+                    }
+                };
+                Self::Connect(Connect {
+                    keep_alive: value.keep_alive,
+                    client_id: String::from(value.client_id),
+                    clean_session: value.clean_session,
+                    last_will,
+                    auth,
+                })
+            }
+            PacketRef::ConnAck(value) => Self::ConnAck(ConnAck {
+                session_present: value.session_present,
+                code: match value.code {
+                    ConnectReturnCodeRef::Success => ConnectReturnCode::Success,
+                    ConnectReturnCodeRef::RefusedProtocolVersion => {
+                        ConnectReturnCode::RefusedProtocolVersion
+                    }
+                    ConnectReturnCodeRef::BadClientId => ConnectReturnCode::BadClientId,
+                    ConnectReturnCodeRef::ServiceUnavailable => {
+                        ConnectReturnCode::ServiceUnavailable
+                    }
+                    ConnectReturnCodeRef::BadUserNamePassword => {
+                        ConnectReturnCode::BadUserNamePassword
+                    }
+                    ConnectReturnCodeRef::NotAuthorized => ConnectReturnCode::NotAuthorized,
+                },
+            }),
+            PacketRef::Publish(value) => Self::Publish(own_publish(value, frame)),
+            PacketRef::PubAck(value) => Self::PubAck(PubAck { pkid: value.pkid }),
+            PacketRef::PubRec(value) => Self::PubRec(PubRec { pkid: value.pkid }),
+            PacketRef::PubRel(value) => Self::PubRel(PubRel { pkid: value.pkid }),
+            PacketRef::PubComp(value) => Self::PubComp(PubComp { pkid: value.pkid }),
+            PacketRef::UnsubAck(value) => Self::UnsubAck(UnsubAck { pkid: value.pkid }),
+            PacketRef::Subscribe(value) => Self::Subscribe(Subscribe {
+                pkid: value.pkid,
+                filters: value
+                    .filters
+                    .iter()
+                    .map(own_subscribe_filter)
+                    .collect::<Vec<_>>(),
+            }),
+            PacketRef::SubAck(value) => Self::SubAck(SubAck {
+                pkid: value.pkid,
+                return_codes: value
+                    .return_codes
+                    .iter()
+                    .map(SubscribeReasonCode::from_ref)
+                    .collect::<Vec<_>>(),
+            }),
+            PacketRef::Unsubscribe(value) => {
+                let mut topics = Vec::with_capacity(1);
+                topics.extend(value.topics.iter().map(String::from));
+                Self::Unsubscribe(Unsubscribe {
+                    pkid: value.pkid,
+                    topics,
+                })
+            }
+            PacketRef::PingReq => Self::PingReq,
+            PacketRef::PingResp => Self::PingResp,
+            PacketRef::Disconnect => Self::Disconnect,
+        }
     }
 }
 
-const fn validate_fixed_header_flags(packet_type: PacketType, byte1: u8) -> Result<(), Error> {
-    let flags = byte1 & 0x0F;
-    let valid = match packet_type {
-        PacketType::Publish => true,
-        PacketType::PubRel | PacketType::Subscribe | PacketType::Unsubscribe => flags == 0b0010,
-        PacketType::Connect
-        | PacketType::ConnAck
-        | PacketType::PubAck
-        | PacketType::PubRec
-        | PacketType::PubComp
-        | PacketType::SubAck
-        | PacketType::UnsubAck
-        | PacketType::PingReq
-        | PacketType::PingResp
-        | PacketType::Disconnect => flags == 0,
-    };
+fn bytes_range(frame: &Bytes, value: &[u8]) -> Bytes {
+    let base = frame.as_ptr() as usize;
+    let start = (value.as_ptr() as usize)
+        .checked_sub(base)
+        .expect("borrowed field belongs to frame");
+    frame.slice(start..start + value.len())
+}
 
-    if valid {
-        Ok(())
-    } else {
-        Err(Error::IncorrectPacketFormat)
+#[inline]
+fn own_publish(value: crate::borrowed::PublishRef<'_>, frame: Option<&Bytes>) -> Publish {
+    Publish {
+        dup: value.dup,
+        qos: value.qos,
+        retain: value.retain,
+        topic: owned_bytes(frame, value.topic.as_bytes()),
+        pkid: value.pkid.unwrap_or(0),
+        delivery_id: None,
+        payload: if value.payload.is_empty() {
+            Bytes::new()
+        } else {
+            owned_bytes(frame, value.payload)
+        },
     }
+}
+
+#[inline]
+fn own_subscribe_filter(f: crate::borrowed::SubscribeFilterRef<'_>) -> SubscribeFilter {
+    SubscribeFilter {
+        path: String::from(f.path),
+        qos: f.qos,
+    }
+}
+
+fn owned_bytes(frame: Option<&Bytes>, value: &[u8]) -> Bytes {
+    frame.map_or_else(
+        || Bytes::copy_from_slice(value),
+        |frame| bytes_range(frame, value),
+    )
 }
 
 /// Return number of remaining length bytes required for encoding length

@@ -1,5 +1,5 @@
-use super::{Error, FixedHeader, len_len, read_u8, write_remaining_length};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use super::{Error, FixedHeader, len_len};
+use bytes::{Bytes, BytesMut};
 
 /// Return code in connack
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,48 +35,15 @@ impl ConnAck {
         1 + 1
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        if fixed_header.remaining_len != Self::len() {
-            return Err(Error::PayloadSizeIncorrect);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::ConnAck)? {
+            super::Packet::ConnAck(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-
-        let flags = read_u8(&mut bytes)?;
-        let return_code = read_u8(&mut bytes)?;
-
-        if (flags & 0xFE) != 0 {
-            return Err(Error::IncorrectPacketFormat);
-        }
-
-        let session_present = (flags & 0x01) == 1;
-        let code = connect_return(return_code)?;
-        if code != ConnectReturnCode::Success && session_present {
-            return Err(Error::IncorrectPacketFormat);
-        }
-
-        let connack = Self {
-            session_present,
-            code,
-        };
-
-        Ok(connack)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        if self.code != ConnectReturnCode::Success && self.session_present {
-            return Err(Error::IncorrectPacketFormat);
-        }
-
-        let len = Self::len();
-        buffer.put_u8(0x20);
-
-        let count = write_remaining_length(buffer, len)?;
-        buffer.put_u8(u8::from(self.session_present));
-        buffer.put_u8(self.code as u8);
-
-        Ok(1 + count + len)
+        super::EncodeRef::packet_ref(self)?.write_owned(buffer, usize::MAX)
     }
 
     #[must_use]
@@ -85,19 +52,6 @@ impl ConnAck {
         let remaining_len_size = len_len(len);
 
         1 + remaining_len_size + len
-    }
-}
-
-/// Connection return code type
-const fn connect_return(num: u8) -> Result<ConnectReturnCode, Error> {
-    match num {
-        0 => Ok(ConnectReturnCode::Success),
-        1 => Ok(ConnectReturnCode::RefusedProtocolVersion),
-        2 => Ok(ConnectReturnCode::BadClientId),
-        3 => Ok(ConnectReturnCode::ServiceUnavailable),
-        4 => Ok(ConnectReturnCode::BadUserNamePassword),
-        5 => Ok(ConnectReturnCode::NotAuthorized),
-        num => Err(Error::InvalidConnectReturnCode(num)),
     }
 }
 

@@ -165,6 +165,120 @@ async fn poll(eventloop: &mut EventLoop) -> Result<Event, ConnectionError> {
         .expect("poll deadline")
 }
 
+#[test]
+fn invalid_raw_subscription_filters_never_enter_pending_state() {
+    let (options, _) = options(None);
+    let mut eventloop = EventLoop::new(options, 10);
+
+    for (filter, expected) in [
+        ("a/#/b".to_owned(), mqttbytes::Error::IncorrectPacketFormat),
+        ("a\0b".to_owned(), mqttbytes::Error::MalformedPacket),
+        ("a".repeat(65_536), mqttbytes::Error::PayloadTooLong),
+    ] {
+        let mut subscribe = Subscribe::new("valid/+", QoS::AtMostOnce);
+        subscribe
+            .filters
+            .push(SubscribeFilter::new(filter.clone(), QoS::AtMostOnce));
+        subscribe.pkid = 7;
+        let unsubscribe = Unsubscribe {
+            pkid: 0,
+            topics: vec!["valid/+".into(), filter],
+        };
+
+        for request in [
+            Request::Subscribe(subscribe),
+            Request::Unsubscribe(unsubscribe),
+        ] {
+            let error = eventloop.state.handle_outgoing_packet(request).unwrap_err();
+            let StateError::Deserialization(error) = error else {
+                panic!("unexpected state error: {error:?}");
+            };
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected)
+            );
+            assert!(eventloop.state.pending_control_requests_is_empty());
+            assert_eq!(
+                eventloop
+                    .state
+                    .outbound_diagnostics()
+                    .packet_identifiers_in_use,
+                0
+            );
+        }
+    }
+    eventloop.clean();
+    assert!(eventloop.pending_is_empty());
+}
+
+#[tokio::test]
+async fn invalid_restored_subscription_filters_are_discarded_on_resume() {
+    for request in [
+        PersistedRequest::Subscribe(PersistedSubscribe {
+            pkid: 7,
+            filters: vec![PersistedFilter {
+                path: "a/#/b".into(),
+                qos: PersistedQoS::AtMostOnce,
+            }],
+        }),
+        PersistedRequest::Unsubscribe(PersistedUnsubscribe {
+            pkid: 7,
+            topics: vec!["a/#/b".into()],
+        }),
+    ] {
+        let store = ControlledStore::seeded();
+        store.checkpoint.lock().unwrap().as_mut().unwrap().replay = vec![request];
+        let (mut options, rx) = options(Some(store.clone()));
+        options.set_clean_session(false);
+        let task = broker(rx, vec![true, true]);
+        let mut eventloop = EventLoop::new(options, 10);
+
+        assert!(
+            matches!(poll(&mut eventloop).await, Ok(Event::Incoming(Packet::ConnAck(c))) if c.session_present)
+        );
+        assert_eq!(eventloop.pending_len(), 1);
+        assert_eq!(
+            eventloop
+                .state
+                .outbound_diagnostics()
+                .packet_identifiers_in_use,
+            1
+        );
+        assert!(matches!(
+            poll(&mut eventloop).await,
+            Err(ConnectionError::MqttState(StateError::Deserialization(
+                mqttbytes::Error::IncorrectPacketFormat
+            )))
+        ));
+        assert!(eventloop.pending_is_empty());
+        assert!(eventloop.state.pending_control_requests_is_empty());
+        assert_eq!(
+            eventloop
+                .state
+                .outbound_diagnostics()
+                .packet_identifiers_in_use,
+            0
+        );
+        assert!(
+            store
+                .checkpoint
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .replay
+                .is_empty()
+        );
+
+        assert!(
+            matches!(poll(&mut eventloop).await, Ok(Event::Incoming(Packet::ConnAck(c))) if c.session_present)
+        );
+        assert!(eventloop.pending_is_empty());
+        drop(eventloop);
+        tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+    }
+}
+
 fn assert_accepted(eventloop: &EventLoop, event: Event) {
     assert!(matches!(event, Event::Incoming(Packet::ConnAck(c)) if c.session_present));
     let diagnostics = eventloop.diagnostics();

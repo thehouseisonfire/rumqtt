@@ -204,6 +204,9 @@ fn codec(error: &native::mqttbytes::Error, budget: &mut usize) -> Details {
         | E::IncorrectPacketFormat
         | E::InvalidPacketType(_)
         | E::InvalidPropertyType(_)
+        | E::InvalidPropertyIdentifier(_)
+        | E::MissingAuthenticationMethod(_)
+        | E::AuthProtocolError(_)
         | E::InvalidQoS(_)
         | E::InvalidSubscribeReasonCode(_)
         | E::PacketIdZero

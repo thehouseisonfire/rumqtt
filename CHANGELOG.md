@@ -546,6 +546,61 @@
   before an isolated target fails. A temporary target that starts fresh can
   no longer transfer its pending work to the origin through rollback or a
   shared checkpoint.
+- MQTT 5: Standalone property readers return `InsufficientBytes(1)` without
+  consuming input when the Property Length prefix is incomplete.
+- MQTT 5: Reuse loaded payloads for session replay and commit any filtered
+  checkpoint before queuing restored requests. Worker-backed stores can use
+  `SessionStore::save_shared` with the `owned-session-store` feature.
+- MQTT 5: Add allocator-free `DisconnectRef::compact_encoded_len` and
+  `DisconnectRef::encode_compact` for reason-only DISCONNECT packets.
+- MQTT 5: Preserve the Rust and native authentication error when the broker sends
+  AUTH Success or Re-authenticate before CONNACK, including when the Authentication
+  Method is missing or duplicated. The authenticator still receives the protocol
+  failure and the broker receives DISCONNECT with reason 0x82.
+- MQTT 5: Send a reason-only DISCONNECT when the broker permits only three bytes.
+  Account for removal of an existing Topic Alias when computing the minimum
+  PUBLISH size.
+- MQTT 5: Reject invalid SUBSCRIBE and UNSUBSCRIBE properties before tracking
+  requests. Remove invalid subscription filters and properties from restored
+  checkpoints before replay.
+- MQTT 5: Report duplicate AUTH properties as authentication protocol failures.
+- MQTT 5: Notify the authenticator when session reconciliation fails after
+  CONNACK. The event loop still returns the original session error.
+- MQTT 5: Preserve replay and its packet identifier when a resumed connection
+  cannot carry the PUBLISH. Reject a resumed connection if its Maximum QoS or
+  Retain Available setting prevents replay of an unfinished QoS 2 PUBLISH.
+- MQTT 5: Size replayed PUBLISH packets after choosing the Topic Alias for the
+  resumed connection.
+- MQTT 5: Validate restored PUBLISH entries and check replay limits before
+  copying payloads. Report unexpected AUTH packets during CONNECT as protocol
+  errors to the authenticator.
+- MQTT 5: Accept AUTH Success with an explicit zero Property Length in the codec.
+- MQTT 5: Filter unencodable QoS 1 publishes before charging replay capacity.
+  An invalid QoS 2 PUBLISH now preserves the checkpoint and prevents resuming
+  the broker session with `SessionRestoreError::UnreplayableQoS2Publish`.
+  A fresh broker session clears the old checkpoint.
+- MQTT 5: Report AUTH packets missing Property Length as malformed.
+- MQTT 3.1.1 and MQTT 5: Standalone packet readers reject a mismatched packet
+  type before decoding or allocating its body.
+- MQTT 5: Reject invalid PUBLISH topic bytes and CONNACK flags before
+  decoding properties.
+- MQTT 3.1.1: Reject invalid outbound subscription filters before tracking requests
+  and discard invalid requests recovered from a previous session.
+- Decode standalone MQTT 3.1.1 SUBSCRIBE packets and MQTT 5 property sections
+  in one pass.
+- MQTT 3.1.1: Reject impossible CONNACK and fixed-length acknowledgement
+  lengths before buffering their bodies.
+- Preserve exhaustive matching on `mqttbytes_core::primitives::Error`.
+  Checked cursors expose a separate error type for capacity and overflow.
+- MQTT 5: Encode owned AUTH Success with empty properties as the compact
+  two-byte packet and use that size for outgoing limits.
+- MQTT 5: Reduce owned CONNECT and CONNACK encoding overhead with direct
+  validation of typed handshake properties.
+- MQTT 5: Report `ProtocolError` in authentication notices and lifecycle
+  events when a broker AUTH property section lacks an Authentication Method.
+- `rumqttc-wrapper-core`: Use the selected MQTT version's filter rules for
+  deferred subscriptions and unsubscriptions, so MQTT 3.1.1 can use literal
+  filters such as `$share/sensor`.
 - Rust MQTT 3.1.1 and MQTT 5 clients preserve PUBLISH send order and keep PUBRELs
   in PUBREC receipt order across partial reconnect replay and session checkpoints.
   On resume, older PUBRELs go out before a QoS 2 PUBLISH can trigger a newer one.
@@ -966,6 +1021,48 @@
 - `rumqttc` v5: Validate SUBSCRIBE/UNSUBSCRIBE properties and reject No Local on
   shared subscriptions before request-channel admission instead of allowing an
   invalid packet to fail during event-loop serialization.
+- `mqttbytes-core-next`, `mqttbytes-v4-next`, and `mqttbytes-v5-next`: Add a
+  feature-free MQTT codec. Borrowed packet and property views decode from
+  slices, expose validated restartable iterators, compute exact encoded
+  lengths, and encode transactionally into caller-provided buffers.
+  Downstream dependencies that disable default features should enable
+  `alloc` for the owned packet API or `codec` for Tokio framing. Direct owned
+  packet readers that take a fixed header now validate framing and packet
+  fields for exactly one frame.
+- MQTT 5 checks shared-filter syntax before subscribing or unsubscribing and
+  retains the broker's refusal reason when a CONNACK includes authentication data.
+  The standalone Will helpers apply the same field rules as CONNECT.
+- MQTT 5 classifies an empty PUBLISH topic without an alias and No Local on a
+  shared subscription as protocol errors. MQTT 3.1.1 CONNECT decoding exposes
+  a dedicated error for an empty ClientId with CleanSession disabled, so a
+  server can return CONNACK `0x02`.
+- Restore fast owned PING decoding in both codecs and compact MQTT 5 publish
+  acknowledgement encoding. Bounded length-prefixed field writes preserve the
+  destination and cursor position on capacity errors.
+- Decode and copy owned UNSUBSCRIBE filters in one pass and avoid duplicate
+  filter validation during encoding in both MQTT codecs.
+- Decode MQTT 3.1.1 identifier-only acknowledgements in place. Standalone
+  MQTT 3.1.1 and MQTT 5 publish acknowledgement readers validate the exact
+  frame and decode directly into the requested type.
+- Write batched ACK reason codes directly into the output buffer. Owned MQTT 5
+  packets collect properties and ACK reasons during validation, and SUBSCRIBE
+  preserves the invalid Retain Handling value in its error.
+- Require an Authentication Method on successful MQTT 5 CONNACKs that carry
+  Authentication Data. Bound initial reason-list allocation when decoding
+  MQTT 5 SUBACK and UNSUBACK packets.
+- Collect owned MQTT 3.1.1 SUBACK reasons during validation. Report unknown
+  MQTT 5 Property Identifiers above 255 as `InvalidPropertyIdentifier` with
+  the full wire value.
+- Reject PING and MQTT 3.1.1 DISCONNECT headers with a nonzero Remaining Length
+  during inspection. Reject oversized owned packets before validating field
+  contents. Fixed-header writes leave bounded cursors unchanged when the header
+  cannot fit.
+- Speed up validation of longer MQTT 5 PUBLISH topics using the existing bulk
+  search for NUL and wildcard characters.
+- MQTT 5 borrowed PUBLISH codecs check UTF-8 when Payload Format Indicator is
+  1. The owned and Tokio codecs preserve the existing payload behavior. Clients
+  can enable receive validation with `MqttOptions::set_validate_incoming_publish_payload`
+  to send DISCONNECT reason `0x99` when the payload is invalid.
 - Documentation: Add checked-in Docker Compose usage examples that build and
   run MQTT 3.1.1 and MQTT 5 clients against a health-checked Mosquitto broker.
 - `rumqttc-core`: Add eager, fallible rustls constructors for native roots or

@@ -273,6 +273,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
+ "futures-util",
  "itoa",
  "libc",
  "mqtt5",
@@ -285,6 +286,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
+ "tokio-util",
  "url",
 ]
 
@@ -1567,6 +1569,7 @@ name = "mqttbytes-core-next"
 version = "0.35.0"
 dependencies = [
  "bytes",
+ "memchr",
  "thiserror 2.0.24",
 ]
 

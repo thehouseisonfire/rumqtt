@@ -1,9 +1,6 @@
-use super::{
-    Error, FixedHeader, PropertyType, len_len, length, property, read_mqtt_string, read_u8,
-    read_u16, transactional_write, write_mqtt_string, write_remaining_length,
-};
+use super::{Error, FixedHeader, len_len};
 use alloc::{string::String, vec::Vec};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 
 /// Return code in puback
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,72 +66,23 @@ impl PubAck {
         len
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-        let pkid = read_u16(&mut bytes)?;
-
-        if pkid == 0 {
-            return Err(Error::PacketIdZero);
+    #[inline]
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        let body = super::ack_body(fixed_header, bytes, 0x40)?;
+        let mut cursor = mqttbytes_core::ReadCursor::new(&body);
+        if body.len() == 2 {
+            return Ok(Self::new(crate::borrowed::packet_id(&mut cursor)?, None));
         }
-
-        // No reason code or properties if remaining length == 2
-        if fixed_header.remaining_len == 2 {
-            return Ok(Self {
-                pkid,
-                reason: PubAckReason::Success,
-                properties: None,
-            });
-        }
-
-        // No properties len or properties if remaining len > 2 but < 4
-        let ack_reason = read_u8(&mut bytes)?;
-        if fixed_header.remaining_len < 4 {
-            return Ok(Self {
-                pkid,
-                reason: reason(ack_reason)?,
-                properties: None,
-            });
-        }
-
-        let properties = PubAckProperties::read(&mut bytes)?;
-        let puback = Self {
+        let (pkid, reason, properties) = super::read_extended_ack(fixed_header, &mut cursor)?;
+        Ok(Self {
             pkid,
-            reason: reason(ack_reason)?,
-            properties,
-        };
-
-        Ok(puback)
+            reason: super::puback_reason(reason)?,
+            properties: properties.map(Into::into),
+        })
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        if self.pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-
-        let len = self.len();
-        buffer.put_u8(0x40);
-
-        let count = write_remaining_length(buffer, len)?;
-        buffer.put_u16(self.pkid);
-
-        // Reason code is optional with success if there are no properties
-        if self.reason == PubAckReason::Success && self.properties.is_none() {
-            return Ok(4);
-        }
-
-        buffer.put_u8(code(self.reason));
-        if let Some(p) = &self.properties {
-            p.write(buffer)?;
-        } else {
-            write_remaining_length(buffer, 0)?;
-        }
-
-        Ok(1 + count + len)
+        super::Encode::encode(self, buffer, None)
     }
 }
 
@@ -160,73 +108,12 @@ impl PubAckProperties {
     }
 
     pub fn read(bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let mut reason_string = None;
-        let mut user_properties = Vec::new();
-
-        let (properties_len_len, properties_len) = length(bytes.iter())?;
-        bytes.advance(properties_len_len);
-        if properties_len == 0 {
-            return Ok(None);
-        }
-
-        let mut cursor = 0;
-        // read until cursor reaches property length. properties_len = 0 will skip this loop
-        while cursor < properties_len {
-            let prop = read_u8(bytes)?;
-            cursor += 1;
-
-            match property(prop)? {
-                PropertyType::ReasonString => {
-                    let reason = read_mqtt_string(bytes)?;
-                    cursor += 2 + reason.len();
-                    reason_string = Some(reason);
-                }
-                PropertyType::UserProperty => {
-                    let key = read_mqtt_string(bytes)?;
-                    let value = read_mqtt_string(bytes)?;
-                    cursor += 2 + key.len() + 2 + value.len();
-                    user_properties.push((key, value));
-                }
-                _ => return Err(Error::InvalidPropertyType(prop)),
-            }
-        }
-
-        Ok(Some(Self {
-            reason_string,
-            user_properties,
-        }))
+        super::read_ack_properties(bytes, crate::borrowed::Location::PubAck)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
+        super::encode::puback_properties(self, buffer)
     }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        let len = self.len();
-        write_remaining_length(buffer, len)?;
-
-        if let Some(reason) = &self.reason_string {
-            buffer.put_u8(PropertyType::ReasonString as u8);
-            write_mqtt_string(buffer, reason)?;
-        }
-
-        for (key, value) in &self.user_properties {
-            buffer.put_u8(PropertyType::UserProperty as u8);
-            write_mqtt_string(buffer, key)?;
-            write_mqtt_string(buffer, value)?;
-        }
-
-        Ok(())
-    }
-}
-
-/// Connection return code type
-fn reason(num: u8) -> Result<PubAckReason, Error> {
-    num.try_into()
-}
-
-const fn code(reason: PubAckReason) -> u8 {
-    reason as u8
 }
 
 impl TryFrom<u8> for PubAckReason {
@@ -304,15 +191,15 @@ mod test {
         ];
 
         for (raw, parsed) in values {
-            assert_eq!(reason(raw).unwrap(), parsed);
-            assert_eq!(code(parsed), raw);
+            assert_eq!(super::super::puback_reason(raw).unwrap(), parsed);
+            assert_eq!(parsed as u8, raw);
         }
     }
 
     #[test]
     fn reason_invalid_code_errors() {
         assert!(matches!(
-            reason(42),
+            super::super::puback_reason(42),
             Err(Error::InvalidConnectReturnCode(42))
         ));
     }

@@ -9,6 +9,8 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::{task, time};
 
+#[path = "support/authority.rs"]
+mod authority;
 mod broker;
 
 use broker::{Broker as TestBroker, ConnectBehavior};
@@ -1793,6 +1795,484 @@ async fn restored_version_two_checkpoint_replays_qos1_with_a_high_packet_identif
     assert!(publish.dup);
     assert_eq!(publish.payload.as_ref(), &[9, 1, 2, 3]);
     assert_eq!(store.current().unwrap().encode().unwrap(), bytes);
+}
+
+fn checkpoint_with_invalid_publish(
+    client_id: &str,
+    pkid: u16,
+    qos: PersistedQoS,
+) -> PersistedSession {
+    let mut checkpoint = persisted_qos1_session_with_pkid(client_id, pkid);
+    let PersistedRequest::Publish(publish) = &mut checkpoint.replay[0] else {
+        unreachable!()
+    };
+    publish.qos = qos;
+    publish.properties = Some(PersistedPublishProperties {
+        payload_format_indicator: Some(2),
+        message_expiry_interval: None,
+        response_topic: None,
+        correlation_data: None,
+        user_properties: Vec::new(),
+        subscription_identifiers: Vec::new(),
+        content_type: None,
+    });
+    checkpoint
+}
+
+#[tokio::test]
+async fn invalid_restored_qos1_and_control_requests_are_removed_before_resuming() {
+    let (listener, port) = reserve_listener().await;
+    let mut checkpoint =
+        checkpoint_with_invalid_publish("invalid-replay", 7, PersistedQoS::AtLeastOnce);
+    checkpoint.replay.extend([
+        PersistedRequest::Subscribe(PersistedSubscribe {
+            pkid: 10,
+            filters: vec![PersistedFilter {
+                path: "sensor/+".into(),
+                qos: PersistedQoS::AtLeastOnce,
+                nolocal: false,
+                preserve_retain: false,
+                retain_forward_rule: PersistedRetainForwardRule::OnEverySubscribe,
+            }],
+            properties: Some(PersistedSubscribeProperties {
+                id: Some(0),
+                user_properties: vec![],
+            }),
+        }),
+        PersistedRequest::Unsubscribe(PersistedUnsubscribe {
+            pkid: 11,
+            filters: vec!["sensor/+".into()],
+            properties: Some(PersistedUnsubscribeProperties {
+                user_properties: vec![("key".into(), "invalid\0value".into())],
+            }),
+        }),
+        PersistedRequest::Unsubscribe(PersistedUnsubscribe {
+            pkid: 12,
+            filters: vec!["$share//sensor".into()],
+            properties: None,
+        }),
+    ]);
+    let surviving = persisted_qos1_session_with_pkid("invalid-replay", 9);
+    checkpoint.replay.extend(surviving.replay.clone());
+    let store = FaultSessionStore::new(Some(checkpoint.clone()));
+    store.fail_next(StoreOperation::Save);
+
+    let mut options = MqttOptions::new("invalid-replay", ("127.0.0.1", port));
+    options
+        .set_clean_start(false)
+        .set_session_expiry_interval(Some(PERSISTENT_SESSION_EXPIRY))
+        .set_session_store(store.clone());
+    let builder = AsyncClient::builder(options).capacity(4);
+    #[cfg(feature = "bounded-publish")]
+    let builder = builder.publish_budget(PublishBudgetLimits {
+        max_outstanding: 1,
+        max_bytes: 1024,
+    });
+    let (_client, mut eventloop) = builder.build();
+
+    time::timeout(TEST_TIMEOUT, async {
+        assert_matches!(eventloop.poll().await, Err(ConnectionError::SessionStore(_)));
+        assert_eq!(store.current(), Some(checkpoint));
+        assert_eq!(store.calls(), vec![StoreOperation::Load, StoreOperation::Save]);
+        assert!(eventloop.pending_is_empty());
+        assert_eq!(eventloop.diagnostics().outbound.packet_identifiers_in_use, 0);
+
+        let broker = task::spawn(async move {
+            let mut broker = TestBroker::from_listener(listener, ConnectBehavior::Accept { session_saved: true }).await;
+            broker.read_publish().await.unwrap()
+        });
+        assert_matches!(eventloop.poll().await.unwrap(), Event::Incoming(Packet::ConnAck(ack)) if ack.session_present);
+        assert_eq!(eventloop.pending_len(), 1);
+        assert_eq!(eventloop.diagnostics().outbound.packet_identifiers_in_use, 1);
+        assert_eq!(store.current(), Some(surviving));
+
+        assert_matches!(eventloop.poll().await.unwrap(), Event::Outgoing(Outgoing::Publish(9)));
+        let publish = broker.await.unwrap();
+        assert_eq!(publish.pkid, 9);
+        assert!(publish.dup);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_qos2_replay_preserves_the_checkpoint_until_a_fresh_session() {
+    for (policy, reset) in [
+        (BrokerSessionResumePolicy::Strict, false),
+        (BrokerSessionResumePolicy::AllowBrokerOnly, false),
+        (BrokerSessionResumePolicy::Strict, true),
+    ] {
+        let (listener, port) = reserve_listener().await;
+        // A normally filtered entry and a valid entry must both survive an unsafe resume.
+        let mut checkpoint =
+            checkpoint_with_invalid_publish("unsafe-resume", 7, PersistedQoS::AtLeastOnce);
+        checkpoint
+            .replay
+            .extend(persisted_qos1_session_with_pkid("unsafe-resume", 9).replay);
+        checkpoint.replay.extend(
+            checkpoint_with_invalid_publish("unsafe-resume", 1, PersistedQoS::ExactlyOnce).replay,
+        );
+        let store = FaultSessionStore::new(Some(checkpoint.clone()));
+        let mut options = MqttOptions::new("unsafe-resume", ("127.0.0.1", port));
+        options
+            .set_clean_start(false)
+            .set_session_expiry_interval(Some(PERSISTENT_SESSION_EXPIRY))
+            .set_broker_session_resume_policy(policy)
+            .set_session_store(store.clone());
+        let build = || {
+            let builder = AsyncClient::builder(options.clone());
+            #[cfg(feature = "bounded-publish")]
+            let builder = builder.publish_budget(PublishBudgetLimits {
+                max_outstanding: 1,
+                max_bytes: 1024,
+            });
+            builder.build()
+        };
+        let broker = task::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut broker = TestBroker::from_socket(
+                    socket,
+                    ConnectBehavior::Accept {
+                        session_saved: true,
+                    },
+                )
+                .await;
+                assert!(
+                    broker.read_packet().await.is_none(),
+                    "client must close without sending a packet"
+                );
+            }
+            let mut broker = TestBroker::from_listener(
+                listener,
+                ConnectBehavior::Accept {
+                    session_saved: false,
+                },
+            )
+            .await;
+            broker.read_publish().await.unwrap()
+        });
+
+        time::timeout(TEST_TIMEOUT, async {
+            let (mut client, mut eventloop) = build();
+            for attempt in 1..=2 {
+                if attempt == 2 {
+                    // A new process has to see the original checkpoint, too.
+                    (client, eventloop) = build();
+                }
+                assert_matches!(eventloop.poll().await,
+                    Err(ConnectionError::SessionRestore(SessionRestoreError::UnreplayableQoS2Publish { pkid: 1 })));
+                assert_eq!(store.calls(), vec![StoreOperation::Load; attempt]);
+                assert_eq!(store.current().as_ref(), Some(&checkpoint));
+                assert!(eventloop.pending_is_empty());
+                assert!(!eventloop.diagnostics().session.session_store_loaded);
+                #[cfg(feature = "bounded-publish")]
+                {
+                    let budget = client.publish_budget_snapshot().unwrap();
+                    assert_eq!(budget.outstanding, 0);
+                    assert!(budget.recovery_pending);
+                }
+            }
+            if reset {
+                eventloop.reset_session_state();
+                eventloop.options.set_clean_start(true);
+            }
+            assert_matches!(eventloop.poll().await.unwrap(), Event::Incoming(Packet::ConnAck(ack)) if !ack.session_present);
+            assert!(store.current().is_none());
+            assert!(eventloop.pending_is_empty());
+            #[cfg(feature = "bounded-publish")]
+            assert!(!client.publish_budget_snapshot().unwrap().recovery_pending);
+            client.publish("fresh", "new", PublishOptions::new(QoS::ExactlyOnce)).await.unwrap();
+            assert_eq!(eventloop.poll().await.unwrap(), Event::Outgoing(Outgoing::Publish(1)));
+            let fresh = broker.await.unwrap();
+            assert_eq!(fresh.pkid, 1);
+            assert!(!fresh.dup);
+            assert_eq!(fresh.payload.as_ref(), b"new");
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rejected_qos2_resumes_fail_each_authentication_before_a_compatible_retry() {
+    use authority::Authority;
+    use std::sync::atomic::Ordering;
+
+    for asynchronous in [false, true] {
+        let (listener, port) = reserve_listener().await;
+        let mut checkpoint =
+            checkpoint_with_invalid_publish("auth-resume", 7, PersistedQoS::ExactlyOnce);
+        let store = FaultSessionStore::new(Some(checkpoint.clone()));
+        let mut options = MqttOptions::new("auth-resume", ("127.0.0.1", port));
+        options
+            .set_clean_start(false)
+            .set_session_expiry_interval(Some(PERSISTENT_SESSION_EXPIRY))
+            .set_session_store(store.clone())
+            .set_authentication_method(Some("test".into()));
+        let sync = Arc::new(Mutex::new(Authority::default()));
+        let async_auth = Arc::new(Authority::default());
+        if asynchronous {
+            options.set_async_authenticator(async_auth.clone());
+        } else {
+            options.set_authenticator(sync.clone());
+        }
+        let assert_callbacks = |failures, successes| {
+            let sync = sync.lock().unwrap();
+            let authority = if asynchronous { &*async_auth } else { &*sync };
+            assert_eq!(authority.successes.load(Ordering::Relaxed), successes);
+            assert_eq!(authority.failures.lock().unwrap().len(), failures);
+        };
+        let (_client, mut eventloop) = AsyncClient::builder(options).build();
+        let broker = task::spawn(async move {
+            let resumed = b"\x20\x0a\x01\x00\x07\x15\x00\x04test";
+            let qos1_only = b"\x20\x0c\x01\x00\x09\x15\x00\x04test\x24\x01";
+            for connack in [resumed.as_slice(), qos1_only.as_slice()] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut broker =
+                    TestBroker::from_socket(socket, ConnectBehavior::StallAfterConnect).await;
+                broker.framed.raw_connack(connack).await.unwrap();
+                assert!(broker.read_packet().await.is_none());
+            }
+            let mut broker =
+                TestBroker::from_listener(listener, ConnectBehavior::StallAfterConnect).await;
+            broker.framed.raw_connack(resumed).await.unwrap();
+            broker.read_publish().await.unwrap()
+        });
+
+        time::timeout(TEST_TIMEOUT, async {
+            assert_matches!(
+                eventloop.poll().await,
+                Err(ConnectionError::SessionRestore(
+                    SessionRestoreError::UnreplayableQoS2Publish { pkid: 7 }
+                ))
+            );
+            assert_callbacks(1, 0);
+            assert_eq!(store.current().as_ref(), Some(&checkpoint));
+
+            // Repair the entry externally. The next broker still cannot replay QoS 2.
+            let PersistedRequest::Publish(publish) = &mut checkpoint.replay[0] else {
+                unreachable!()
+            };
+            publish.properties = None;
+            store.state.lock().unwrap().session = Some(checkpoint.clone());
+            assert_matches!(
+                eventloop.poll().await,
+                Err(ConnectionError::MqttState(StateError::QoSNotSupported {
+                    requested: QoS::ExactlyOnce,
+                    maximum: QoS::AtLeastOnce
+                }))
+            );
+            assert_callbacks(2, 0);
+            assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Load]);
+            assert_eq!(store.current(), Some(checkpoint));
+            assert_eq!(
+                eventloop.diagnostics().outbound.packet_identifiers_in_use,
+                1
+            );
+
+            let mut failed = 0;
+            loop {
+                match eventloop.poll().await.unwrap() {
+                    Event::Auth(AuthEvent::Failed {
+                        kind: AuthExchangeKind::InitialConnect,
+                        reason: AuthFailureReason::ConnectionClosed,
+                        ..
+                    }) => failed += 1,
+                    Event::Auth(AuthEvent::Started { .. }) => {}
+                    Event::Incoming(Packet::ConnAck(ack)) if ack.session_present => break,
+                    event => panic!("unexpected connection event: {event:?}"),
+                }
+            }
+            assert_eq!(failed, 2);
+            assert_matches!(
+                eventloop.poll().await.unwrap(),
+                Event::Auth(AuthEvent::Succeeded {
+                    kind: AuthExchangeKind::InitialConnect,
+                    ..
+                })
+            );
+            assert_callbacks(2, 1);
+            assert_eq!(
+                eventloop.poll().await.unwrap(),
+                Event::Outgoing(Outgoing::Publish(7))
+            );
+            let replay = broker.await.unwrap();
+            assert_eq!(replay.pkid, 7);
+            assert!(replay.dup);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn incompatible_connack_keeps_qos2_replay_for_a_later_connection() {
+    let (listener, port) = reserve_listener().await;
+    let mut checkpoint = persisted_qos1_session("qos2-capabilities");
+    let PersistedRequest::Publish(publish) = &mut checkpoint.replay[0] else {
+        unreachable!()
+    };
+    publish.qos = PersistedQoS::ExactlyOnce;
+    publish.retain = true;
+    let store = FaultSessionStore::new(Some(checkpoint.clone()));
+    let mut options = MqttOptions::new("qos2-capabilities", ("127.0.0.1", port));
+    options
+        .set_clean_start(false)
+        .set_session_expiry_interval(Some(PERSISTENT_SESSION_EXPIRY))
+        .set_session_store(store.clone());
+    let (_client, mut eventloop) = AsyncClient::builder(options).build();
+    let broker = task::spawn(async move {
+        // Session Present with Maximum QoS 1, then Retain Available 0.
+        for (property, value) in [(0x24, 1), (0x25, 0)] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut broker =
+                TestBroker::from_socket(socket, ConnectBehavior::StallAfterConnect).await;
+            broker
+                .framed
+                .raw_connack(&[0x20, 5, 1, 0, 2, property, value])
+                .await
+                .unwrap();
+            assert!(broker.read_packet().await.is_none());
+        }
+        let mut broker = TestBroker::from_listener(
+            listener,
+            ConnectBehavior::Accept {
+                session_saved: true,
+            },
+        )
+        .await;
+        broker.read_publish().await.unwrap()
+    });
+
+    time::timeout(TEST_TIMEOUT, async {
+        assert_matches!(eventloop.poll().await, Err(ConnectionError::MqttState(StateError::QoSNotSupported {
+            requested: QoS::ExactlyOnce, maximum: QoS::AtLeastOnce
+        })));
+        assert_matches!(eventloop.poll().await, Err(ConnectionError::MqttState(StateError::RetainNotSupported)));
+        assert_eq!(eventloop.pending_len(), 1);
+        assert_eq!(eventloop.diagnostics().outbound.packet_identifiers_in_use, 1);
+        assert_eq!(store.current(), Some(checkpoint));
+        assert_matches!(eventloop.poll().await.unwrap(), Event::Incoming(Packet::ConnAck(ack)) if ack.session_present);
+        assert_eq!(eventloop.poll().await.unwrap(), Event::Outgoing(Outgoing::Publish(1)));
+        let replay = broker.await.unwrap();
+        assert_eq!(replay.pkid, 1);
+        assert!(replay.dup && replay.retain);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn replay_size_rejection_preserves_qos2_publish_and_packet_identifier() {
+    use bytes::BytesMut;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    async fn read_packet(peer: &mut DuplexStream) -> Packet {
+        let mut header = [0; 2];
+        peer.read_exact(&mut header).await.unwrap();
+        assert!(header[1] < 128);
+        let mut frame = BytesMut::from(header.as_slice());
+        frame.resize(2 + usize::from(header[1]), 0);
+        peer.read_exact(&mut frame[2..]).await.unwrap();
+        Packet::read(&mut frame, None).unwrap()
+    }
+
+    let mut checkpoint = persisted_qos1_session_with_pkid("replay-size", 6);
+    for pkid in [7, 8] {
+        checkpoint
+            .replay
+            .extend(persisted_qos1_session_with_pkid("replay-size", pkid).replay);
+    }
+    let PersistedRequest::Publish(publish) = &mut checkpoint.replay[1] else {
+        unreachable!("expected persisted PUBLISH");
+    };
+    publish.qos = PersistedQoS::ExactlyOnce;
+    publish.payload = vec![42; 32];
+
+    let store = MemorySessionStore::new(Some(checkpoint.clone()));
+    let (peer_tx, peer_rx) = flume::bounded(1);
+    let mut options = MqttOptions::new("replay-size", "localhost");
+    options
+        .set_clean_start(false)
+        .set_session_expiry_interval(Some(PERSISTENT_SESSION_EXPIRY))
+        .set_keep_alive(0)
+        .set_max_request_batch(1)
+        .set_session_store(store.clone())
+        .set_socket_connector(move |_, _| {
+            let peer_tx = peer_tx.clone();
+            async move {
+                let (client, peer) = tokio::io::duplex(1024);
+                peer_tx.send_async(peer).await.unwrap();
+                Ok(client)
+            }
+        });
+    let builder = AsyncClient::builder(options).capacity(4);
+    #[cfg(feature = "bounded-publish")]
+    let builder = builder.publish_budget(PublishBudgetLimits {
+        max_outstanding: 3,
+        max_bytes: 1024,
+    });
+    let (client, mut eventloop) = builder.build();
+    #[cfg(not(feature = "bounded-publish"))]
+    let _client = client;
+
+    let broker = async {
+        let mut peer = peer_rx.recv_async().await.unwrap();
+        assert_matches!(read_packet(&mut peer).await, Packet::Connect(..));
+        peer.write_all(b"\x20\x08\x01\0\x05\x27\0\0\0\x18")
+            .await
+            .unwrap();
+        assert_matches!(read_packet(&mut peer).await, Packet::Publish(publish) if publish.pkid == 6);
+        let mut remaining = Vec::new();
+        peer.read_to_end(&mut remaining).await.unwrap();
+        assert!(remaining.is_empty());
+
+        let mut peer = peer_rx.recv_async().await.unwrap();
+        assert_matches!(read_packet(&mut peer).await, Packet::Connect(..));
+        peer.write_all(b"\x20\x03\x01\0\0").await.unwrap();
+        for pkid in [6, 7, 8] {
+            assert_matches!(read_packet(&mut peer).await, Packet::Publish(publish) if publish.pkid == pkid && publish.dup);
+        }
+        peer.write_all(b"\x50\x02\0\x07").await.unwrap();
+        assert_matches!(read_packet(&mut peer).await, Packet::PubRel(rel) if rel.pkid == 7);
+        peer.write_all(b"\x70\x02\0\x07").await.unwrap();
+        peer
+    };
+    let client = async {
+        assert_matches!(eventloop.poll().await.unwrap(), Event::Incoming(Packet::ConnAck(ack)) if ack.session_present);
+        assert_matches!(
+            eventloop.poll().await.unwrap(),
+            Event::Outgoing(Outgoing::Publish(6))
+        );
+        assert_matches!(
+            eventloop.poll().await,
+            Err(ConnectionError::MqttState(StateError::Deserialization(
+                mqttbytes::Error::OutgoingPacketTooLarge { max: 24, .. }
+            )))
+        );
+        assert_eq!(eventloop.pending_len(), 3);
+        assert_eq!(
+            eventloop.diagnostics().outbound.packet_identifiers_in_use,
+            3
+        );
+        assert_eq!(store.current(), Some(checkpoint));
+        #[cfg(feature = "bounded-publish")]
+        assert_eq!(client.publish_budget_snapshot().unwrap().outstanding, 3);
+
+        assert_matches!(eventloop.poll().await.unwrap(), Event::Incoming(Packet::ConnAck(ack)) if ack.session_present);
+        loop {
+            if matches!(eventloop.poll().await.unwrap(), Event::Incoming(Packet::PubComp(comp)) if comp.pkid == 7)
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            eventloop.diagnostics().outbound.packet_identifiers_in_use,
+            2
+        );
+        #[cfg(feature = "bounded-publish")]
+        assert_eq!(client.publish_budget_snapshot().unwrap().outstanding, 2);
+    };
+    time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(broker, client);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -264,6 +264,44 @@ enum SessionStoreResetAction {
     Clear,
 }
 
+/// Reservations are released automatically if the checkpoint save fails or
+/// is cancelled. No replay request is visible until the save succeeds.
+struct PreparedReplay {
+    session: PersistedSession,
+    #[cfg(feature = "bounded-publish")]
+    reservations: Option<Vec<crate::publish_budget::PublishReservation>>,
+}
+
+impl PreparedReplay {
+    async fn save_filtered(
+        self,
+        store: &dyn SessionStore,
+        key: &crate::SessionStoreKey,
+    ) -> Result<Self, ConnectionError> {
+        #[cfg(feature = "owned-session-store")]
+        {
+            let mut prepared = self;
+            let session = Arc::new(prepared.session);
+            store
+                .save_shared(key, Arc::clone(&session))
+                .await
+                .map_err(ConnectionError::SessionStore)?;
+            // A backend that retains the snapshot may force a copy, but only
+            // after a successful save and never while preparing the checkpoint.
+            prepared.session = Arc::unwrap_or_clone(session);
+            Ok(prepared)
+        }
+        #[cfg(not(feature = "owned-session-store"))]
+        {
+            store
+                .save(key, &self.session)
+                .await
+                .map_err(ConnectionError::SessionStore)?;
+            Ok(self)
+        }
+    }
+}
+
 struct SessionSave(
     Option<(
         Arc<dyn SessionStore>,
@@ -1861,45 +1899,63 @@ impl EventLoop {
         }
     }
 
-    fn restore_publish_replay(
-        &mut self,
-        session: &crate::PersistedSession,
-    ) -> Result<(), crate::SessionRestoreError> {
+    fn prepare_publish_replay(
+        &self,
+        mut session: PersistedSession,
+    ) -> Result<PreparedReplay, SessionRestoreError> {
+        self.state
+            .validate_persisted_replay(&self.options, &mut session)?;
         #[cfg(feature = "bounded-publish")]
         let budget = self
             .publish_admission
             .as_ref()
             .and_then(|admission| admission.budget.as_ref());
         #[cfg(feature = "bounded-publish")]
-        let mut reservations = if let Some(budget) = budget {
+        let reservations = if let Some(budget) = budget {
             let costs = session
                 .replay
                 .iter()
                 .filter_map(crate::publish_budget::replay_charge)
                 .collect::<Result<Vec<_>, _>>()?;
-            budget.reserve_replay(&costs)?.into_iter()
+            Some(budget.reserve_replay(&costs)?)
         } else {
-            Vec::new().into_iter()
+            None
         };
-        let replay = self
-            .state
-            .restore_persisted_session(&self.options, session)?;
-        self.pending.extend(replay.into_iter().map(|request| {
+        Ok(PreparedReplay {
+            session,
+            #[cfg(feature = "bounded-publish")]
+            reservations,
+        })
+    }
+
+    fn restore_publish_replay(&mut self, prepared: PreparedReplay) {
+        let session = prepared.session;
+        #[cfg(feature = "bounded-publish")]
+        let mut reservations = prepared.reservations.map(Vec::into_iter);
+        let replay = MqttState::materialize_persisted_replay(session.replay).map(|request| {
             let envelope = RequestEnvelope::plain_replay(request);
             #[cfg(feature = "bounded-publish")]
             let mut envelope = envelope;
             #[cfg(feature = "bounded-publish")]
-            if budget.is_some()
+            if let Some(reservations) = &mut reservations
                 && matches!(envelope.request, Request::Publish(_) | Request::PubRel(_))
             {
+                let reservation = reservations
+                    .next()
+                    .expect("one reservation per restored publish");
                 let mut notice = PublishNoticeTx::internal();
-                notice.reserve(reservations.next());
+                notice.reserve(Some(reservation));
                 notice.mark_transmission_started();
                 envelope.notice = Some(TrackedNoticeTx::Publish(notice));
             }
             envelope
-        }));
-        Ok(())
+        });
+        let start = self.pending.len();
+        self.pending.extend(replay);
+        self.state.restore_persisted_state(
+            &session.incoming_qos2,
+            self.pending.range(start..).map(|entry| &entry.request),
+        );
     }
 
     async fn load_persisted_session_if_needed(&mut self) -> Result<(), ConnectionError> {
@@ -1942,12 +1998,15 @@ impl EventLoop {
             return Ok(());
         };
 
+        let original_replay_len = session.replay.len();
+        let mut prepared = self.prepare_publish_replay(session)?;
+        if prepared.session.replay.len() != original_replay_len {
+            prepared = prepared.save_filtered(store.as_ref(), &key).await?;
+        }
         #[cfg(feature = "tracing")]
-        let previous_pending = self.pending.len();
-        self.restore_publish_replay(&session)?;
+        let replay_count = prepared.session.replay.len();
+        self.restore_publish_replay(prepared);
         self.pending_redirect_origin_qos2 = None;
-        #[cfg(feature = "tracing")]
-        let replay_count = self.pending.len() - previous_pending;
         self.session_client_id = Some(client_id);
         self.session_store_key = Some(key);
         self.session_store.loaded = true;
@@ -2363,7 +2422,8 @@ impl EventLoop {
             .set_async_authenticator(self.options.async_authenticator());
         if let Some(origin) = active.origin_session {
             self.reset_session_state_for_redirect();
-            self.restore_publish_replay(&origin.checkpoint)?;
+            let replay = self.prepare_publish_replay(origin.checkpoint)?;
+            self.restore_publish_replay(replay);
             self.session_client_id = origin.session_client_id;
             self.session_store_key = origin.session_store_key;
             self.effective_session_expiry_interval = origin.effective_session_expiry_interval;
@@ -2929,7 +2989,15 @@ impl EventLoop {
     ) -> Result<Option<Event>, ConnectionError> {
         self.last_connect_failure_phase = None;
         self.reset_session_state_if_client_id_changed();
-        self.load_persisted_session_if_needed().await?;
+        // Only CONNACK can tell us whether the broker still owns the old
+        // exchange. Keep the store untouched and retry the load on failure.
+        let resume_error = match self.load_persisted_session_if_needed().await {
+            Ok(()) => None,
+            Err(ConnectionError::SessionRestore(
+                error @ SessionRestoreError::UnreplayableQoS2Publish { .. },
+            )) => Some(error),
+            Err(error) => return Err(error),
+        };
 
         #[cfg(feature = "tracing")]
         let attempt = {
@@ -2959,21 +3027,23 @@ impl EventLoop {
 
         self.apply_connack_session_expiry_interval(&connack);
 
-        #[cfg(feature = "tracing")]
-        let reconciliation = self
-            .reconcile_connack_session_and_persisted_state(connack.session_present)
+        let reconciliation = match self
+            .reconcile_connack_session_and_persisted_state(&connack, resume_error)
             .await
-            .inspect_err(|error| {
+        {
+            Ok(reconciliation) => reconciliation,
+            Err(error) => {
+                // The socket closes before CONNACK can complete initial authentication.
+                self.state.fail_auth_exchange_due_to_connection_closed();
+                #[cfg(feature = "tracing")]
                 crate::instrumentation::connection_attempt_failed(
                     attempt,
                     "session_reconciliation",
-                    error,
+                    &error,
                 );
-            })?;
-        #[cfg(not(feature = "tracing"))]
-        let reconciliation = self
-            .reconcile_connack_session_and_persisted_state(connack.session_present)
-            .await?;
+                return Err(error);
+            }
+        };
 
         let verification = self
             .verify_connack_authentication(&connack, connect_deadline)
@@ -3115,11 +3185,23 @@ impl EventLoop {
 
     async fn reconcile_connack_session_and_persisted_state(
         &mut self,
-        session_present: bool,
+        connack: &ConnAck,
+        resume_error: Option<SessionRestoreError>,
     ) -> Result<SessionReconciliation, ConnectionError> {
-        let reconciliation = self.reconcile_connack_session(session_present)?;
+        if connack.session_present
+            && let Some(error) = resume_error
+        {
+            return Err(error.into());
+        }
+        let reconciliation = self.reconcile_connack_session(connack.session_present)?;
         if reconciliation.is_fresh() {
             self.clear_persisted_session_or_block_reload().await?;
+            #[cfg(feature = "bounded-publish")]
+            if resume_error.is_some() {
+                self.finish_publish_recovery();
+            }
+        } else {
+            MqttState::validate_qos2_replay(connack, self.buffered_replay_requests())?;
         }
         Ok(reconciliation)
     }
@@ -5185,6 +5267,7 @@ async fn mqtt_connect(
     state.refresh_auth_client_id(&options.client_id);
     state.connection_failure_packet.clear();
     network.set_max_outgoing_size(None);
+    network.set_validate_incoming_publish_payload(options.validate_incoming_publish_payload());
     state.set_client_topic_alias_max(options.topic_alias_max());
     state.set_client_receive_maximum(options.receive_maximum());
     let authentication_method = options.authentication_method();
@@ -5241,7 +5324,18 @@ async fn mqtt_connect_inner(
 
     // validate connack
     loop {
-        match network.read().await? {
+        let incoming = network.read().await.map_err(|error| {
+            // Framing already sent the protocol DISCONNECT. A rejected AUTH
+            // still has a reason code, so apply the same pre-CONNACK rule.
+            if let Some(reason) = error.auth_protocol_error_reason()
+                && *reason != super::AuthReasonCode::Continue
+            {
+                state.fail_auth_exchange_due_to_protocol_error();
+                return ConnectionError::AuthProcessingError;
+            }
+            state.handle_auth_decode_error(error).into()
+        })?;
+        match incoming {
             Incoming::ConnAck(connack) => {
                 if connack.code != ConnectReturnCode::Success {
                     state
@@ -5318,7 +5412,11 @@ async fn mqtt_connect_inner(
                 }
                 return Ok(connack);
             }
+            // Only Continue is valid before CONNACK. Keep the authentication-specific
+            // connection error while notifying the authenticator and the broker.
             Incoming::Auth(auth) if auth.code != super::AuthReasonCode::Continue => {
+                state.fail_auth_exchange_due_to_protocol_error();
+                send_protocol_error_disconnect(network).await;
                 return Err(ConnectionError::AuthProcessingError);
             }
             Incoming::Auth(auth) => match state
@@ -8683,11 +8781,11 @@ mod tests {
     async fn mqtt_connect_failure_resets_initial_auth_exchange() {
         let mut options = MqttOptions::new("test-client", "localhost");
         options.set_authentication_method(Some("test-method".to_owned()));
-        let connack = ConnAck {
-            session_present: false,
-            code: ConnectReturnCode::BadAuthenticationMethod,
-            properties: None,
-        };
+        let mut connack = build_connack_with_authentication_method(None);
+        connack.code = ConnectReturnCode::BadAuthenticationMethod;
+        let properties = connack.properties.as_mut().unwrap();
+        properties.receive_max = None;
+        properties.authentication_data = Some(Bytes::from_static(b"failure data"));
 
         let (result, state) =
             run_mqtt_connect_with_connack_and_return_state(options, connack).await;
@@ -8708,6 +8806,23 @@ mod tests {
                 })
             )
         }));
+    }
+
+    #[tokio::test]
+    async fn mqtt_connect_rejects_success_with_data_without_an_authentication_method() {
+        let options = MqttOptions::new("test-client", "localhost");
+        let connack = b"\x20\x07\x00\x00\x04\x16\x00\x01x";
+        let (result, disconnect) = run_mqtt_connect_with_raw_connack(options, connack, true).await;
+        assert!(matches!(
+            result,
+            Err(ConnectionError::MqttState(StateError::Deserialization(
+                MqttError::ProtocolError
+            )))
+        ));
+        assert_eq!(
+            disconnect,
+            vec![0xE0, 0x02, DisconnectReasonCode::ProtocolError as u8, 0x00]
+        );
     }
 
     #[tokio::test]
@@ -16625,8 +16740,13 @@ mod tests {
                     Some("target.example"),
                 ))
                 .unwrap();
+            let connack = ConnAck {
+                session_present: false,
+                code: ConnectReturnCode::Success,
+                properties: None,
+            };
             let reconciliation = eventloop
-                .reconcile_connack_session_and_persisted_state(false)
+                .reconcile_connack_session_and_persisted_state(&connack, None)
                 .await
                 .unwrap();
             eventloop.record_established_redirect(reconciliation.resumed_local_session());

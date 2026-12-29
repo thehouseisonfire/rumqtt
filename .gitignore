@@ -64,6 +64,10 @@ native-wrappers/python/python/rumqttc/_native.*.dylib
 # BENCHMARKS
 # ================
 benchmarks/results/
+!benchmarks/results/
+benchmarks/results/*
+!benchmarks/results/todo12-codec/
+!benchmarks/results/todo12-codec/**
 benchmarks/__pycache__
 session-store-file/benchmarks/results/
 !session-store-file/benchmarks/results/

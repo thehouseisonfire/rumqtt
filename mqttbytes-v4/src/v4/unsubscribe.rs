@@ -1,9 +1,6 @@
-use super::{
-    BufMut, BytesMut, Error, FixedHeader, len_len, read_mqtt_string, read_u16, transactional_write,
-    write_mqtt_string, write_remaining_length,
-};
+use super::{BytesMut, Error, FixedHeader, len_len};
 use alloc::{string::String, vec, vec::Vec};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
 /// Unsubscribe packet
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,55 +30,15 @@ impl Unsubscribe {
         1 + remaining_len_size + len
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-
-        let pkid = read_u16(&mut bytes)?;
-
-        if pkid == 0 {
-            return Err(Error::PacketIdZero);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::Unsubscribe)? {
+            super::Packet::Unsubscribe(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-
-        let mut payload_bytes = fixed_header.remaining_len - 2;
-        let mut topics = Vec::with_capacity(1);
-
-        while payload_bytes > 0 {
-            let topic_filter = read_mqtt_string(&mut bytes)?;
-            payload_bytes -= topic_filter.len() + 2;
-            topics.push(topic_filter);
-        }
-
-        if topics.is_empty() {
-            return Err(Error::EmptyUnsubscription);
-        }
-
-        let unsubscribe = Self { pkid, topics };
-        Ok(unsubscribe)
     }
 
     pub fn write(&self, payload: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(payload, |payload| self.write_inner(payload))
-    }
-
-    fn write_inner(&self, payload: &mut BytesMut) -> Result<usize, Error> {
-        if self.pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-        if self.topics.is_empty() {
-            return Err(Error::EmptyUnsubscription);
-        }
-
-        let remaining_len = self.len();
-
-        payload.put_u8(0xA2);
-        let remaining_len_bytes = write_remaining_length(payload, remaining_len)?;
-        payload.put_u16(self.pkid);
-
-        for topic in &self.topics {
-            write_mqtt_string(payload, topic.as_str())?;
-        }
-        Ok(1 + remaining_len_bytes + remaining_len)
+        crate::borrowed::write_owned_unsubscribe(self.pkid, &self.topics, payload, usize::MAX)
     }
 }
 

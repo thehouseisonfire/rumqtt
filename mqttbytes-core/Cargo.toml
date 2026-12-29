@@ -15,6 +15,12 @@ readme = "README.md"
 [lib]
 name = "mqttbytes_core"
 
+[features]
+default = ["std"]
+alloc = ["dep:bytes", "dep:memchr"]
+std = ["alloc", "bytes/std", "memchr/std"]
+
 [dependencies]
-bytes = { version = "1.5", default-features = false }
 thiserror = { version = "2.0.8", default-features = false }
+memchr = { version = "2.7", default-features = false, optional = true }
+bytes = { version = "1.5", default-features = false, optional = true }

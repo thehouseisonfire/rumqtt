@@ -1026,6 +1026,15 @@ fn async_authentication_panic_payload_is_not_printed_by_the_host_hook() {
 
 #[test]
 fn initial_auth_success_is_rejected_before_notifying_the_async_authority() {
+    assert_unexpected_initial_auth(b"\xf0\x09\x00\x07\x15\x00\x04test");
+}
+
+#[test]
+fn initial_reauthenticate_without_method_preserves_authentication_diagnostic() {
+    assert_unexpected_initial_auth(b"\xf0\x02\x19\x00");
+}
+
+fn assert_unexpected_initial_auth(auth: &'static [u8]) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Authority(AtomicUsize);
@@ -1042,16 +1051,7 @@ fn initial_auth_success_is_rejected_before_notifying_the_async_authority() {
     let broker = support::Broker::spawn(move || {
         let mut socket = support::accept(&listener);
         read_packet(&mut socket);
-        let mut packets = BytesMut::new();
-        rumqttc_v5::Auth::new(
-            rumqttc_v5::AuthReasonCode::Success,
-            Some(rumqttc_v5::AuthProperties {
-                method: Some("test".into()),
-                ..Default::default()
-            }),
-        )
-        .write(&mut packets)
-        .unwrap();
+        let mut packets = BytesMut::from(auth);
         rumqttc_v5::ConnAck {
             session_present: false,
             code: rumqttc_v5::ConnectReturnCode::Success,
@@ -1063,6 +1063,11 @@ fn initial_auth_success_is_rejected_before_notifying_the_async_authority() {
         .write(&mut packets)
         .unwrap();
         socket.write_all(&packets).unwrap();
+        assert!(matches!(
+            read_packet(&mut socket),
+            rumqttc_v5::Packet::Disconnect(packet)
+                if packet.reason_code == rumqttc_v5::DisconnectReasonCode::ProtocolError
+        ));
         assert_eq!(socket.read(&mut [0]).unwrap(), 0);
     });
     let authority = Arc::new(Authority(AtomicUsize::new(0)));
@@ -1075,6 +1080,14 @@ fn initial_auth_success_is_rejected_before_notifying_the_async_authority() {
             WrapperEvent::Authentication(event) => assert_ne!(event.stage, AuthStage::Succeeded),
             WrapperEvent::Disconnected { error, .. } => {
                 assert_eq!(error.kind(), ErrorKind::Protocol);
+                let details = error.native_failure().unwrap();
+                assert_eq!(
+                    (details.domain, details.code),
+                    (
+                        NativeFailureDomain::Protocol,
+                        NativeFailureCode::Authentication
+                    )
+                );
                 break;
             }
             _ => {}

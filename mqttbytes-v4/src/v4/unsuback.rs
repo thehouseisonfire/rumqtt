@@ -1,6 +1,6 @@
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 
-use crate::{Error, FixedHeader, read_u16};
+use crate::{Error, FixedHeader};
 
 /// Acknowledgement to unsubscribe
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,32 +19,15 @@ impl UnsubAck {
         4
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        if fixed_header.remaining_len != 2 {
-            return Err(Error::PayloadSizeIncorrect);
-        }
-
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-        let pkid = read_u16(&mut bytes)?;
-
-        if pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-
-        let unsuback = Self { pkid };
-
-        Ok(unsuback)
+    #[inline]
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        let body = super::ack_body(fixed_header, bytes, 0xb0)?;
+        let pkid = super::read_ack_id(&body)?;
+        Ok(Self::new(pkid))
     }
 
     pub fn write(&self, payload: &mut BytesMut) -> Result<usize, Error> {
-        if self.pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-
-        payload.put_slice(&[0xB0, 0x02]);
-        payload.put_u16(self.pkid);
-        Ok(4)
+        super::EncodeRef::packet_ref(self)?.write_owned(payload, usize::MAX)
     }
 }
 

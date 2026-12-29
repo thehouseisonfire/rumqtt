@@ -1549,9 +1549,7 @@ impl MqttState {
         mut subscription: Subscribe,
         notice: Option<SubscribeNoticeTx>,
     ) -> Result<Option<Packet>, StateError> {
-        if subscription.filters.is_empty() {
-            return Err(StateError::EmptySubscription);
-        }
+        Self::validate_outgoing_subscribe(&subscription)?;
 
         if subscription.pkid == 0 {
             subscription.pkid = self.next_control_pkid()?;
@@ -1567,12 +1565,23 @@ impl MqttState {
         subscription: Subscribe,
         notice: Option<SubscribeNoticeTx>,
     ) -> Result<Option<Packet>, StateError> {
-        if subscription.filters.is_empty() {
-            return Err(StateError::EmptySubscription);
+        if let Err(error) = Self::validate_outgoing_subscribe(&subscription) {
+            self.release_outbound_pkid(subscription.pkid);
+            return Err(error);
         }
 
         self.accept_replayed_outbound_pkid(subscription.pkid)?;
         Ok(Some(self.save_outgoing_subscribe(subscription, notice)))
+    }
+
+    fn validate_outgoing_subscribe(subscription: &Subscribe) -> Result<(), StateError> {
+        if subscription.filters.is_empty() {
+            return Err(StateError::EmptySubscription);
+        }
+        for filter in &subscription.filters {
+            crate::client::validate_topic_filter(&filter.path)?;
+        }
+        Ok(())
     }
 
     fn save_outgoing_subscribe(
@@ -1603,9 +1612,7 @@ impl MqttState {
         mut unsub: Unsubscribe,
         notice: Option<UnsubscribeNoticeTx>,
     ) -> Result<Packet, StateError> {
-        if unsub.topics.is_empty() {
-            return Err(StateError::EmptyUnsubscription);
-        }
+        Self::validate_outgoing_unsubscribe(&unsub)?;
 
         if unsub.pkid == 0 {
             unsub.pkid = self.next_control_pkid()?;
@@ -1621,12 +1628,23 @@ impl MqttState {
         unsub: Unsubscribe,
         notice: Option<UnsubscribeNoticeTx>,
     ) -> Result<Packet, StateError> {
-        if unsub.topics.is_empty() {
-            return Err(StateError::EmptyUnsubscription);
+        if let Err(error) = Self::validate_outgoing_unsubscribe(&unsub) {
+            self.release_outbound_pkid(unsub.pkid);
+            return Err(error);
         }
 
         self.accept_replayed_outbound_pkid(unsub.pkid)?;
         Ok(self.save_outgoing_unsubscribe(unsub, notice))
+    }
+
+    fn validate_outgoing_unsubscribe(unsub: &Unsubscribe) -> Result<(), StateError> {
+        if unsub.topics.is_empty() {
+            return Err(StateError::EmptyUnsubscription);
+        }
+        for filter in &unsub.topics {
+            crate::client::validate_topic_filter(filter)?;
+        }
+        Ok(())
     }
 
     fn save_outgoing_unsubscribe(

@@ -754,7 +754,7 @@ async fn run_recovery(args: RecoveryArgs) -> anyhow::Result<()> {
                 load_samples.push(nanos_u64(started.elapsed().as_nanos()));
                 let started = Instant::now();
                 observed_replay =
-                    rumqttc_v5::bench_instrumentation::apply_persisted_session(&options, &loaded)?;
+                    rumqttc_v5::bench_instrumentation::apply_persisted_session(&options, loaded)?;
                 apply_samples.push(nanos_u64(started.elapsed().as_nanos()));
             }
             (checkpoint_size, observed_replay)

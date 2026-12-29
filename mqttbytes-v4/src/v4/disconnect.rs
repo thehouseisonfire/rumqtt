@@ -1,5 +1,5 @@
 use super::Error;
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Disconnect;
@@ -11,7 +11,6 @@ impl Disconnect {
     }
 
     pub fn write(&self, payload: &mut BytesMut) -> Result<usize, Error> {
-        payload.put_slice(&[0xE0, 0x00]);
-        Ok(2)
+        super::EncodeRef::packet_ref(self)?.write_owned(payload, usize::MAX)
     }
 }

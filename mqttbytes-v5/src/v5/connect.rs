@@ -1,10 +1,10 @@
 use super::{
-    BufMut, BytesMut, Error, FixedHeader, PropertyType, QoS, len_len, length, property, qos,
-    read_mqtt_bytes, read_mqtt_string, read_u8, read_u16, read_u32, transactional_write,
-    validate_mqtt_string, write_mqtt_bytes, write_mqtt_string, write_remaining_length,
+    BytesMut, Error, FixedHeader, QoS, len_len, qos, read_mqtt_bytes, read_mqtt_string,
+    transactional_write, validate_mqtt_string, write_mqtt_bytes, write_mqtt_string,
+    write_remaining_length,
 };
 use alloc::{string::String, vec::Vec};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
 type ConnectReadParts = (Connect, Option<LastWill>, ConnectAuth);
 
@@ -21,48 +21,15 @@ pub struct Connect {
 }
 
 impl Connect {
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<ConnectReadParts, Error> {
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-
-        // Variable header
-        let protocol_name = read_mqtt_string(&mut bytes)?;
-        let protocol_level = read_u8(&mut bytes)?;
-        if protocol_name != "MQTT" {
-            return Err(Error::InvalidProtocol);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<ConnectReadParts, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::Connect)? {
+            super::Packet::Connect(connect, will, auth) => Ok((connect, will, auth)),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-
-        if protocol_level != 5 {
-            return Err(Error::InvalidProtocolLevel(protocol_level));
-        }
-
-        let connect_flags = read_u8(&mut bytes)?;
-        validate_connect_flags(connect_flags)?;
-        let clean_start = (connect_flags & 0b10) != 0;
-        let keep_alive = read_u16(&mut bytes)?;
-
-        let properties = ConnectProperties::read(&mut bytes)?;
-
-        let client_id = read_mqtt_string(&mut bytes)?;
-        let will = LastWill::read(connect_flags, &mut bytes)?;
-        let auth = ConnectAuth::read(connect_flags, &mut bytes)?;
-
-        if bytes.has_remaining() {
-            return Err(Error::IncorrectPacketFormat);
-        }
-
-        let connect = Self {
-            keep_alive,
-            client_id,
-            clean_start,
-            properties,
-        };
-
-        Ok((connect, will, auth))
     }
 
     fn len(&self, will: Option<&LastWill>, auth: &ConnectAuth) -> usize {
-        let mut len = 2 + "MQTT".len() // protocol name
+        let mut len: usize = 2 + "MQTT".len() // protocol name
                         + 1            // protocol version
                         + 1            // connect flags
                         + 2; // keep alive
@@ -70,23 +37,21 @@ impl Connect {
         if let Some(p) = &self.properties {
             let properties_len = p.len();
             let properties_len_len = len_len(properties_len);
-            len += properties_len_len + properties_len;
+            len = len.saturating_add(properties_len.saturating_add(properties_len_len));
         } else {
             // just 1 byte representing 0 len
             len += 1;
         }
 
-        len += 2 + self.client_id.len();
+        len = len.saturating_add(2 + self.client_id.len());
 
         // last will len
         if let Some(w) = will {
-            len += w.len();
+            len = len.saturating_add(w.len());
         }
 
         // username and password len
-        len += auth.len();
-
-        len
+        len.saturating_add(auth.len())
     }
 
     pub fn write(
@@ -95,59 +60,14 @@ impl Connect {
         auth: &ConnectAuth,
         buffer: &mut BytesMut,
     ) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| {
-            self.write_inner(will.as_ref(), auth, buffer)
-        })
-    }
-
-    fn write_inner(
-        &self,
-        will: Option<&LastWill>,
-        auth: &ConnectAuth,
-        buffer: &mut BytesMut,
-    ) -> Result<usize, Error> {
-        let len = self.len(will, auth);
-
-        buffer.put_u8(0b0001_0000);
-        let count = write_remaining_length(buffer, len)?;
-        write_mqtt_string(buffer, "MQTT")?;
-
-        buffer.put_u8(0x05);
-
-        let mut connect_flags = 0;
-        if self.clean_start {
-            connect_flags |= 0x02;
-        }
-
-        let flags_index = buffer.len();
-        buffer.put_u8(connect_flags);
-        buffer.put_u16(self.keep_alive);
-
-        match &self.properties {
-            Some(p) => p.write(buffer)?,
-            None => {
-                write_remaining_length(buffer, 0)?;
-            }
-        }
-
-        write_mqtt_string(buffer, &self.client_id)?;
-
-        if let Some(w) = will {
-            connect_flags |= w.write(buffer)?;
-        }
-
-        connect_flags |= auth.write(buffer)?;
-
-        // update connect flags
-        buffer[flags_index] = connect_flags;
-        Ok(1 + count + len)
+        super::encode::connect(self, will.as_ref(), auth, buffer, None)
     }
 
     pub fn size(&self, will: &Option<LastWill>, auth: &ConnectAuth) -> usize {
         let len = self.len(will.as_ref(), auth);
         let remaining_len_size = len_len(len);
 
-        1 + remaining_len_size + len
+        len.saturating_add(1 + remaining_len_size)
     }
 }
 
@@ -188,105 +108,7 @@ impl ConnectProperties {
     }
 
     pub fn read(bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let mut session_expiry_interval = None;
-        let mut receive_maximum = None;
-        let mut max_packet_size = None;
-        let mut topic_alias_max = None;
-        let mut request_response_info = None;
-        let mut request_problem_info = None;
-        let mut user_properties = Vec::new();
-        let mut authentication_method = None;
-        let mut authentication_data = None;
-
-        let (properties_len_len, properties_len) = length(bytes.iter())?;
-        bytes.advance(properties_len_len);
-        if properties_len == 0 {
-            return Ok(None);
-        }
-
-        let mut cursor = 0;
-        // read until cursor reaches property length. properties_len = 0 will skip this loop
-        while cursor < properties_len {
-            let prop = read_u8(bytes)?;
-            cursor += 1;
-            match property(prop)? {
-                PropertyType::SessionExpiryInterval => {
-                    session_expiry_interval = Some(read_u32(bytes)?);
-                    cursor += 4;
-                }
-                PropertyType::ReceiveMaximum => {
-                    let receive_max = read_u16(bytes)?;
-                    if receive_max == 0 {
-                        return Err(Error::ProtocolError);
-                    }
-                    receive_maximum = Some(receive_max);
-                    cursor += 2;
-                }
-                PropertyType::MaximumPacketSize => {
-                    max_packet_size = Some(read_u32(bytes)?);
-                    cursor += 4;
-                }
-                PropertyType::TopicAliasMaximum => {
-                    topic_alias_max = Some(read_u16(bytes)?);
-                    cursor += 2;
-                }
-                PropertyType::RequestResponseInformation => {
-                    if request_response_info.is_some() {
-                        return Err(Error::ProtocolError);
-                    }
-                    let value = read_u8(bytes)?;
-                    // [MQTT-3.1.2-28] Request Response Information is a Byte
-                    // Identifier that MUST be 0 or 1.
-                    if value > 1 {
-                        return Err(Error::ProtocolError);
-                    }
-                    request_response_info = Some(value);
-                    cursor += 1;
-                }
-                PropertyType::RequestProblemInformation => {
-                    if request_problem_info.is_some() {
-                        return Err(Error::ProtocolError);
-                    }
-                    let value = read_u8(bytes)?;
-                    // [MQTT-3.1.2-29] Request Problem Information is a Byte
-                    // Identifier that MUST be 0 or 1.
-                    if value > 1 {
-                        return Err(Error::ProtocolError);
-                    }
-                    request_problem_info = Some(value);
-                    cursor += 1;
-                }
-                PropertyType::UserProperty => {
-                    let key = read_mqtt_string(bytes)?;
-                    let value = read_mqtt_string(bytes)?;
-                    cursor += 2 + key.len() + 2 + value.len();
-                    user_properties.push((key, value));
-                }
-                PropertyType::AuthenticationMethod => {
-                    let method = read_mqtt_string(bytes)?;
-                    cursor += 2 + method.len();
-                    authentication_method = Some(method);
-                }
-                PropertyType::AuthenticationData => {
-                    let data = read_mqtt_bytes(bytes)?;
-                    cursor += 2 + data.len();
-                    authentication_data = Some(data);
-                }
-                _ => return Err(Error::InvalidPropertyType(prop)),
-            }
-        }
-
-        Ok(Some(Self {
-            session_expiry_interval,
-            receive_maximum,
-            max_packet_size,
-            topic_alias_max,
-            request_response_info,
-            request_problem_info,
-            user_properties,
-            authentication_method,
-            authentication_data,
-        }))
+        super::read_properties(bytes, crate::borrowed::Location::Connect)
     }
 
     fn len(&self) -> usize {
@@ -332,70 +154,7 @@ impl ConnectProperties {
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        let len = self.len();
-        write_remaining_length(buffer, len)?;
-
-        if let Some(session_expiry_interval) = self.session_expiry_interval {
-            buffer.put_u8(PropertyType::SessionExpiryInterval as u8);
-            buffer.put_u32(session_expiry_interval);
-        }
-
-        if let Some(receive_maximum) = self.receive_maximum {
-            buffer.put_u8(PropertyType::ReceiveMaximum as u8);
-            buffer.put_u16(receive_maximum);
-        }
-
-        if let Some(max_packet_size) = self.max_packet_size {
-            buffer.put_u8(PropertyType::MaximumPacketSize as u8);
-            buffer.put_u32(max_packet_size);
-        }
-
-        if let Some(topic_alias_max) = self.topic_alias_max {
-            buffer.put_u8(PropertyType::TopicAliasMaximum as u8);
-            buffer.put_u16(topic_alias_max);
-        }
-
-        if let Some(request_response_info) = self.request_response_info {
-            // [MQTT-3.1.2-28] Request Response Information is a Byte
-            // Identifier that MUST be 0 or 1.
-            if request_response_info > 1 {
-                return Err(Error::ProtocolError);
-            }
-            buffer.put_u8(PropertyType::RequestResponseInformation as u8);
-            buffer.put_u8(request_response_info);
-        }
-
-        if let Some(request_problem_info) = self.request_problem_info {
-            // [MQTT-3.1.2-29] Request Problem Information is a Byte
-            // Identifier that MUST be 0 or 1.
-            if request_problem_info > 1 {
-                return Err(Error::ProtocolError);
-            }
-            buffer.put_u8(PropertyType::RequestProblemInformation as u8);
-            buffer.put_u8(request_problem_info);
-        }
-
-        for (key, value) in &self.user_properties {
-            buffer.put_u8(PropertyType::UserProperty as u8);
-            write_mqtt_string(buffer, key)?;
-            write_mqtt_string(buffer, value)?;
-        }
-
-        if let Some(authentication_method) = &self.authentication_method {
-            buffer.put_u8(PropertyType::AuthenticationMethod as u8);
-            write_mqtt_string(buffer, authentication_method)?;
-        }
-
-        if let Some(authentication_data) = &self.authentication_data {
-            buffer.put_u8(PropertyType::AuthenticationData as u8);
-            write_mqtt_bytes(buffer, authentication_data)?;
-        }
-
-        Ok(())
+        super::encode::connect_properties(self, buffer)
     }
 }
 
@@ -434,19 +193,15 @@ impl LastWill {
     }
 
     fn len(&self) -> usize {
-        let mut len = 0;
+        let properties_len = self.properties.as_ref().map_or(1, |properties| {
+            let len = properties.len();
+            len.saturating_add(len_len(len))
+        });
 
-        if let Some(p) = &self.properties {
-            let properties_len = p.len();
-            let properties_len_len = len_len(properties_len);
-            len += properties_len_len + properties_len;
-        } else {
-            // just 1 byte representing 0 len
-            len += 1;
-        }
-
-        len += 2 + self.topic.len() + 2 + self.message.len();
-        len
+        // All three binary fields can share backing storage.
+        properties_len
+            .saturating_add(4 + self.topic.len())
+            .saturating_add(self.message.len())
     }
 
     pub fn read(connect_flags: u8, bytes: &mut Bytes) -> Result<Option<Self>, Error> {
@@ -460,8 +215,13 @@ impl LastWill {
                 let properties = LastWillProperties::read(bytes)?;
 
                 let will_topic = read_mqtt_bytes(bytes)?;
-                validate_mqtt_string(&will_topic)?;
+                let topic = validate_mqtt_string(&will_topic)?;
                 let will_message = read_mqtt_bytes(bytes)?;
+                crate::borrowed::validate_will_content(
+                    topic,
+                    will_is_utf8(properties.as_ref()),
+                    &will_message,
+                )?;
                 let qos_num = (connect_flags & 0b11000) >> 3;
                 let will_qos = qos(qos_num)?;
                 Some(Self {
@@ -482,6 +242,12 @@ impl LastWill {
     }
 
     fn write_inner(&self, buffer: &mut BytesMut) -> Result<u8, Error> {
+        let topic = validate_mqtt_string(&self.topic)?;
+        crate::borrowed::validate_will_content(
+            topic,
+            will_is_utf8(self.properties.as_ref()),
+            &self.message,
+        )?;
         let mut connect_flags = 0;
 
         connect_flags |= 0x04 | ((self.qos as u8) << 3);
@@ -495,11 +261,14 @@ impl LastWill {
             write_remaining_length(buffer, 0)?;
         }
 
-        validate_mqtt_string(&self.topic)?;
         write_mqtt_bytes(buffer, &self.topic)?;
         write_mqtt_bytes(buffer, &self.message)?;
         Ok(connect_flags)
     }
+}
+
+fn will_is_utf8(properties: Option<&LastWillProperties>) -> bool {
+    properties.is_some_and(|properties| properties.payload_format_indicator == Some(1))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,120 +318,11 @@ impl LastWillProperties {
     }
 
     pub fn read(bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let mut delay_interval = None;
-        let mut payload_format_indicator = None;
-        let mut message_expiry_interval = None;
-        let mut content_type = None;
-        let mut response_topic = None;
-        let mut correlation_data = None;
-        let mut user_properties = Vec::new();
-
-        let (properties_len_len, properties_len) = length(bytes.iter())?;
-        bytes.advance(properties_len_len);
-        if properties_len == 0 {
-            return Ok(None);
-        }
-
-        let mut cursor = 0;
-        // read until cursor reaches property length. properties_len = 0 will skip this loop
-        while cursor < properties_len {
-            let prop = read_u8(bytes)?;
-            cursor += 1;
-
-            match property(prop)? {
-                PropertyType::WillDelayInterval => {
-                    delay_interval = Some(read_u32(bytes)?);
-                    cursor += 4;
-                }
-                PropertyType::PayloadFormatIndicator => {
-                    payload_format_indicator = Some(read_u8(bytes)?);
-                    cursor += 1;
-                }
-                PropertyType::MessageExpiryInterval => {
-                    message_expiry_interval = Some(read_u32(bytes)?);
-                    cursor += 4;
-                }
-                PropertyType::ContentType => {
-                    let typ = read_mqtt_string(bytes)?;
-                    cursor += 2 + typ.len();
-                    content_type = Some(typ);
-                }
-                PropertyType::ResponseTopic => {
-                    let topic = read_mqtt_string(bytes)?;
-                    cursor += 2 + topic.len();
-                    response_topic = Some(topic);
-                }
-                PropertyType::CorrelationData => {
-                    let data = read_mqtt_bytes(bytes)?;
-                    cursor += 2 + data.len();
-                    correlation_data = Some(data);
-                }
-                PropertyType::UserProperty => {
-                    let key = read_mqtt_string(bytes)?;
-                    let value = read_mqtt_string(bytes)?;
-                    cursor += 2 + key.len() + 2 + value.len();
-                    user_properties.push((key, value));
-                }
-                _ => return Err(Error::InvalidPropertyType(prop)),
-            }
-        }
-
-        Ok(Some(Self {
-            delay_interval,
-            payload_format_indicator,
-            message_expiry_interval,
-            content_type,
-            response_topic,
-            correlation_data,
-            user_properties,
-        }))
+        super::read_properties(bytes, crate::borrowed::Location::Will)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        let len = self.len();
-        write_remaining_length(buffer, len)?;
-
-        if let Some(delay_interval) = self.delay_interval {
-            buffer.put_u8(PropertyType::WillDelayInterval as u8);
-            buffer.put_u32(delay_interval);
-        }
-
-        if let Some(payload_format_indicator) = self.payload_format_indicator {
-            buffer.put_u8(PropertyType::PayloadFormatIndicator as u8);
-            buffer.put_u8(payload_format_indicator);
-        }
-
-        if let Some(message_expiry_interval) = self.message_expiry_interval {
-            buffer.put_u8(PropertyType::MessageExpiryInterval as u8);
-            buffer.put_u32(message_expiry_interval);
-        }
-
-        if let Some(typ) = &self.content_type {
-            buffer.put_u8(PropertyType::ContentType as u8);
-            write_mqtt_string(buffer, typ)?;
-        }
-
-        if let Some(topic) = &self.response_topic {
-            buffer.put_u8(PropertyType::ResponseTopic as u8);
-            write_mqtt_string(buffer, topic)?;
-        }
-
-        if let Some(data) = &self.correlation_data {
-            buffer.put_u8(PropertyType::CorrelationData as u8);
-            write_mqtt_bytes(buffer, data)?;
-        }
-
-        for (key, value) in &self.user_properties {
-            buffer.put_u8(PropertyType::UserProperty as u8);
-            write_mqtt_string(buffer, key)?;
-            write_mqtt_string(buffer, value)?;
-        }
-
-        Ok(())
+        super::encode::will_properties(self, buffer)
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -707,7 +367,7 @@ impl ConnectAuth {
             Self::Username { username } => 2 + username.len(),
             Self::Password { password } => 2 + password.len(),
             Self::UsernamePassword { username, password } => {
-                2 + username.len() + 2 + password.len()
+                (4 + username.len()).saturating_add(password.len())
             }
         }
     }
@@ -738,20 +398,14 @@ impl ConnectAuth {
     }
 }
 
-const fn validate_connect_flags(connect_flags: u8) -> Result<(), Error> {
-    if (connect_flags & 0x01) != 0 {
-        return Err(Error::IncorrectPacketFormat);
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod test {
+    use super::super::PropertyType;
     use super::super::test::{USER_PROP_KEY, USER_PROP_VAL};
     use super::*;
     use crate::parse_fixed_header;
     use alloc::{borrow::ToOwned, vec, vec::Vec};
+    use bytes::Buf;
     use bytes::Bytes;
     use bytes::BytesMut;
     use pretty_assertions::assert_eq;
@@ -1297,7 +951,10 @@ mod test {
         let decoded = LastWillProperties::read(&mut bytes).unwrap().unwrap();
 
         assert_eq!(decoded.delay_interval, Some(30));
-        assert!(decoded.user_properties.is_empty());
+        assert_eq!(
+            decoded.user_properties,
+            [] as [(alloc::string::String, alloc::string::String); 0]
+        );
     }
 
     #[test]

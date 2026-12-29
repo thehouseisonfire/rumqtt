@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::eventloop::{RequestChannelCapacity, RequestEnvelope};
 use crate::mqttbytes::{
-    QoS,
+    Error as MqttError, QoS,
     v4::{PubAck, PubRec, Publish, Subscribe, SubscribeFilter, Unsubscribe},
 };
 use crate::notice::{PublishNoticeTx, SubscribeNoticeTx, UnsubscribeNoticeTx};
@@ -2781,7 +2781,21 @@ fn valid_mqtt_string_value(value: &str) -> bool {
 
 #[must_use]
 fn valid_topic_filter(filter: &str) -> bool {
-    valid_filter(filter) && valid_mqtt_string_value(filter)
+    validate_topic_filter(filter).is_ok()
+}
+
+pub fn validate_topic_filter(filter: &str) -> Result<(), MqttError> {
+    if !valid_filter(filter) {
+        return Err(if filter.as_bytes().contains(&0) {
+            MqttError::MalformedPacket
+        } else {
+            MqttError::IncorrectPacketFormat
+        });
+    }
+    if u16::try_from(filter.len()).is_err() {
+        return Err(MqttError::PayloadTooLong);
+    }
+    Ok(())
 }
 
 fn subscribe_from_topic_filter<F: Into<TopicFilter>>(topic: F, qos: QoS) -> (Subscribe, bool) {

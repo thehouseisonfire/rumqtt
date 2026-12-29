@@ -423,7 +423,7 @@ impl Network {
         Ok(len)
     }
 
-    async fn raw_connack(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    pub(crate) async fn raw_connack(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.socket.write_all(bytes).await?;
         Ok(bytes.len())
     }

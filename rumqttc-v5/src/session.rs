@@ -115,6 +115,20 @@ pub trait SessionStore: std::fmt::Debug + Send + Sync + 'static {
         Box::pin(async move { self.save(key, &session).await })
     }
 
+    /// Saves a filtered checkpoint that the client will reuse for replay.
+    ///
+    /// The default borrows the snapshot for [`Self::save`]. A worker-backed
+    /// store can move the shared reference to its worker. Release it before
+    /// returning success so the client can recover the original buffers.
+    #[cfg(feature = "owned-session-store")]
+    fn save_shared<'a>(
+        &'a self,
+        key: &'a SessionStoreKey,
+        session: std::sync::Arc<PersistedSession>,
+    ) -> SessionStoreFuture<'a, ()> {
+        Box::pin(async move { self.save(key, &session).await })
+    }
+
     /// Clears any checkpoint associated with `key`.
     ///
     /// This should make a following `load(key)` return `None` once the
@@ -1169,6 +1183,9 @@ pub enum SessionRestoreError {
     InvalidOutgoingPublishQoS { pkid: u16 },
     #[error("persisted session contains too many outgoing packet identifiers: {count}")]
     OutgoingPacketIdentifierCountOutOfRange { count: usize },
+    /// A resumed broker session may still own this identifier while waiting for PUBREL.
+    #[error("cannot resume the session because persisted QoS 2 PUBLISH {pkid} cannot be replayed")]
+    UnreplayableQoS2Publish { pkid: u16 },
 }
 
 #[cfg(test)]

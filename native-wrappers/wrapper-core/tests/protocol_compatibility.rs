@@ -73,3 +73,72 @@ fn accepted_v4_mismatch_preserves_raw_connection_flags_and_reports_effective_fre
     client.closer().close(DEADLINE).unwrap();
     broker.join();
 }
+
+#[test]
+fn deferred_subscription_filters_follow_the_selected_protocol() {
+    const FILTER: &str = "$share/sensor";
+
+    for mqtt5 in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let broker = Broker::spawn(move || {
+            let mut socket = accept(&listener);
+            support::connect(&mut socket, mqtt5);
+            if !mqtt5 {
+                let subscribe = frame(&mut socket);
+                assert_eq!(subscribe[0], 0x82);
+                assert_eq!(&subscribe[4..], b"\0\x0d$share/sensor\0");
+                socket
+                    .write_all(&[0x90, 3, subscribe[2], subscribe[3], 0])
+                    .unwrap();
+
+                let unsubscribe = frame(&mut socket);
+                assert_eq!(unsubscribe[0], 0xa2);
+                assert_eq!(&unsubscribe[4..], b"\0\x0d$share/sensor");
+                socket
+                    .write_all(&[0xb0, 2, unsubscribe[2], unsubscribe[3]])
+                    .unwrap();
+            }
+            assert_eq!(frame(&mut socket)[0], 0xe0);
+        });
+        let mut client = support::start(support::config(mqtt5, port)).unwrap();
+        let _events = support::connected(&mut client);
+        let handle = client.handle();
+        let commands = [
+            (
+                Command::Subscribe(SubscribeCommand {
+                    filters: vec![Subscription {
+                        filter: FILTER.into(),
+                        qos: QoS::AtMostOnce,
+                        protocol: SubscriptionProtocolOptions::VersionNeutral,
+                    }],
+                    protocol: SubscribeProtocolOptions::VersionNeutral,
+                }),
+                size_of::<Subscription>() + FILTER.len(),
+            ),
+            (
+                Command::Unsubscribe(UnsubscribeCommand {
+                    filters: vec![FILTER.into()],
+                    protocol: UnsubscribeProtocolOptions::VersionNeutral,
+                }),
+                size_of::<String>() + FILTER.len(),
+            ),
+        ];
+        for (command, charge) in commands {
+            let reservation = handle.reserve_pending_admission(charge).unwrap();
+            let pending = handle.defer_admission(reservation, command);
+            if mqtt5 {
+                assert_eq!(pending.err().unwrap().code(), ErrorCode::CommandInvalid);
+            } else {
+                let PendingAdmissionOutcome::Admitted(admission) =
+                    pending.unwrap().wait_timeout(DEADLINE).unwrap()
+                else {
+                    panic!("expected deferred admission");
+                };
+                terminal(&admission).unwrap();
+            }
+        }
+        client.closer().close(DEADLINE).unwrap();
+        broker.join();
+    }
+}

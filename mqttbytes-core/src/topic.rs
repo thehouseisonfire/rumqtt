@@ -10,49 +10,65 @@ pub fn valid_topic(topic: &str) -> bool {
     !has_wildcards(topic)
 }
 
+/// Checks whether a topic name contains a NUL or wildcard character.
+#[must_use]
+#[inline]
+pub fn has_invalid_topic_bytes(topic: &str) -> bool {
+    let bytes = topic.as_bytes();
+    #[cfg(feature = "alloc")]
+    if bytes.len() >= 16 {
+        return memchr::memchr3(0, b'+', b'#', bytes).is_some();
+    }
+    bytes.iter().any(|&byte| matches!(byte, 0 | b'+' | b'#'))
+}
+
 /// Checks if the filter is valid
 ///
 /// <https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html#_Toc398718106>
 ///
 #[must_use]
+#[inline]
 pub fn valid_filter(filter: &str) -> bool {
-    if filter.is_empty() {
+    let bytes = filter.as_bytes();
+    if bytes.is_empty() {
         return false;
     }
-
-    // rev() is used so we can easily get the last entry
-    let mut hirerarchy = filter.split('/').rev();
-
-    // `split` always yields at least the original string. Keep the fallback so
-    // this validator remains total even if its iteration strategy changes.
-    let Some(last) = hirerarchy.next() else {
-        return false;
-    };
-
-    // only single '#" or '+' is allowed in last entry
-    // invalid: sport/tennis#
-    // invalid: sport/++
-    if last.len() != 1 && (last.contains('#') || last.contains('+')) {
-        return false;
+    #[cfg(feature = "alloc")]
+    if bytes.len() >= 16 {
+        return valid_long_filter(bytes);
     }
-
-    // remaining entries
-    for entry in hirerarchy {
-        // # is not allowed in filter except as a last entry
-        // invalid: sport/tennis#/player
-        // invalid: sport/tennis/#/ranking
-        if entry.contains('#') {
-            return false;
-        }
-
-        // + must occupy an entire level of the filter
-        // invalid: sport+
-        if entry.len() > 1 && entry.contains('+') {
-            return false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'#' => return (index == 0 || bytes[index - 1] == b'/') && index + 1 == bytes.len(),
+            0 => return false,
+            b'+' if (index != 0 && bytes[index - 1] != b'/')
+                || bytes.get(index + 1).is_some_and(|next| *next != b'/') =>
+            {
+                return false;
+            }
+            _ => {}
         }
     }
-
     true
+}
+
+#[cfg(feature = "alloc")]
+fn valid_long_filter(bytes: &[u8]) -> bool {
+    let mut offset = 0;
+    loop {
+        let Some(relative) = memchr::memchr3(0, b'+', b'#', &bytes[offset..]) else {
+            return true;
+        };
+        let index = offset + relative;
+        let starts_level = index == 0 || bytes[index - 1] == b'/';
+        match bytes[index] {
+            b'+' if starts_level && bytes.get(index + 1).is_none_or(|next| *next == b'/') => {
+                offset = index + 1;
+            }
+            b'#' => return starts_level && index + 1 == bytes.len(),
+            _ => return false,
+        }
+    }
 }
 
 /// Checks if topic matches a filter. topic and filter validation isn't done here.
@@ -90,6 +106,7 @@ pub fn matches(topic: &str, filter: &str) -> bool {
 
 #[cfg(test)]
 mod test {
+    extern crate std;
     #[test]
     fn wildcards_are_detected_correctly() {
         assert!(!super::has_wildcards("a/b/c"));
@@ -106,6 +123,25 @@ mod test {
     }
 
     #[test]
+    fn topic_scan_checks_every_position_across_word_and_vector_boundaries() {
+        for len in 1..=65 {
+            let mut topic = std::vec![b'a'; len];
+            assert!(!super::has_invalid_topic_bytes(
+                core::str::from_utf8(&topic).unwrap()
+            ));
+            for index in 0..len {
+                for invalid in [0, b'+', b'#'] {
+                    topic[index] = invalid;
+                    assert!(super::has_invalid_topic_bytes(
+                        core::str::from_utf8(&topic).unwrap()
+                    ));
+                }
+                topic[index] = b'a';
+            }
+        }
+    }
+
+    #[test]
     fn filters_are_validated_correctly() {
         assert!(!super::valid_filter("wrong/#/filter"));
         assert!(!super::valid_filter("wrong/wr#ng/filter"));
@@ -115,6 +151,26 @@ mod test {
         assert!(!super::valid_filter("wr/+o+/ng"));
         assert!(!super::valid_filter("wron/+g"));
         assert!(super::valid_filter("cor/+/rect/+"));
+    }
+
+    #[test]
+    fn long_filters_still_validate_nul_and_wildcard_placement() {
+        for len in [15, 16, 512] {
+            let level = "a".repeat(len);
+            assert!(super::valid_filter(&level));
+            assert!(super::valid_filter(&std::format!("{level}/+/終")));
+            assert!(super::valid_filter(&std::format!("{level}/#")));
+            assert!(!super::valid_filter(&std::format!("{level}\0/x")));
+            assert!(!super::valid_filter(&std::format!("{level}+/x")));
+            assert!(!super::valid_filter(&std::format!("{level}/#/x")));
+        }
+    }
+
+    #[test]
+    fn maximum_length_filter_with_single_level_wildcards_is_valid() {
+        let filter = std::format!("{}+", "+/".repeat(32_767));
+        assert_eq!(filter.len(), usize::from(u16::MAX));
+        assert!(super::valid_filter(&filter));
     }
 
     #[test]

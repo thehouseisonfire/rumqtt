@@ -6,6 +6,8 @@ use super::mqttbytes::v5::{
 };
 use super::mqttbytes::{self, Error as MqttError, PacketType, QoS};
 use crate::auth::{AuthLifecycle, IncomingAuthEffect};
+use crate::client;
+use crate::mqttbytes::borrowed::{PropertyRef, publish_minimum_encoded_len};
 use crate::notice::{
     AuthNoticeError, DeferredNotice, PublishNoticeTx, PublishResult, SubscribeNoticeTx,
     TrackedNoticeTx, UnsubscribeNoticeTx,
@@ -258,6 +260,19 @@ pub enum UnsupportedBrokerCapability {
 }
 
 impl UnsupportedBrokerCapability {
+    fn for_publish(publish: &Publish, retain_available: bool, maximum_qos: QoS) -> Option<Self> {
+        if publish.retain && !retain_available {
+            return Some(Self::RetainedPublish);
+        }
+        if publish.qos > maximum_qos {
+            return Some(Self::PublishQoS {
+                requested: publish.qos,
+                maximum: maximum_qos,
+            });
+        }
+        None
+    }
+
     const fn state_error(self) -> StateError {
         match self {
             Self::RetainedPublish => StateError::RetainNotSupported,
@@ -295,6 +310,18 @@ pub enum ProtocolViolation {
         expected: usize,
         actual: usize,
     },
+}
+
+impl StateError {
+    pub(crate) const fn auth_protocol_error_reason(&self) -> Option<&crate::AuthReasonCode> {
+        match self {
+            Self::Deserialization(
+                MqttError::MissingAuthenticationMethod(reason)
+                | MqttError::AuthProtocolError(reason),
+            ) => Some(reason),
+            _ => None,
+        }
+    }
 }
 
 impl From<mqttbytes::Error> for StateError {
@@ -604,6 +631,7 @@ pub struct MqttState {
     retain_available: bool,
     /// Highest outgoing PUBLISH `QoS` accepted by the broker on the current connection.
     maximum_qos: QoS,
+    max_outgoing_packet_size: Option<u32>,
     /// Whether the broker supports wildcard subscriptions on the current connection.
     wildcard_subscription_available: bool,
     /// Whether the broker supports subscription identifiers on the current connection.
@@ -867,6 +895,7 @@ impl MqttState {
             connack_received: false,
             retain_available: true,
             maximum_qos: QoS::ExactlyOnce,
+            max_outgoing_packet_size: None,
             wildcard_subscription_available: true,
             subscription_identifiers_available: true,
             shared_subscription_available: true,
@@ -1109,6 +1138,7 @@ impl MqttState {
         self.topic_aliases.reset_connection_scoped();
         self.retain_available = true;
         self.maximum_qos = QoS::ExactlyOnce;
+        self.max_outgoing_packet_size = None;
         self.wildcard_subscription_available = true;
         self.subscription_identifiers_available = true;
         self.shared_subscription_available = true;
@@ -1536,6 +1566,21 @@ impl MqttState {
     pub(crate) fn fail_auth_exchange_due_to_connection_closed(&mut self) {
         self.fail_auth_exchange(AuthNoticeError::ConnectionClosed, || {
             AuthError::Failed("connection closed before authentication completed".to_owned())
+        });
+    }
+
+    pub(crate) fn handle_auth_decode_error(&mut self, error: StateError) -> StateError {
+        if error.auth_protocol_error_reason().is_some() {
+            self.fail_auth_exchange_due_to_protocol_error();
+            StateError::Deserialization(mqttbytes::Error::ProtocolError)
+        } else {
+            error
+        }
+    }
+
+    pub(crate) fn fail_auth_exchange_due_to_protocol_error(&mut self) {
+        self.fail_auth_exchange(AuthNoticeError::ProtocolError, || {
+            AuthError::Failed("authentication protocol error".to_owned())
         });
     }
 
@@ -2196,6 +2241,7 @@ impl MqttState {
         self.auth.complete_initial_connack(&mut self.events);
 
         if let Some(props) = &connack.properties {
+            self.max_outgoing_packet_size = props.max_packet_size;
             if let Some(topic_alias_max) = props.topic_alias_max {
                 self.topic_aliases.broker_max = topic_alias_max;
             }
@@ -2207,11 +2253,7 @@ impl MqttState {
                 self.retain_available = retain_available == 1;
             }
             if let Some(maximum_qos) = props.max_qos {
-                self.maximum_qos = if maximum_qos == 0 {
-                    QoS::AtMostOnce
-                } else {
-                    QoS::AtLeastOnce
-                };
+                self.maximum_qos = mqttbytes::qos(maximum_qos)?;
             }
             if let Some(available) = props.wildcard_subscription_available {
                 self.wildcard_subscription_available = available == 1;
@@ -2562,9 +2604,7 @@ impl MqttState {
         let effect = match self.auth.incoming_auth(auth, &mut self.events) {
             Ok(effect) => effect,
             Err(err @ StateError::Deserialization(mqttbytes::Error::ProtocolError)) => {
-                self.fail_auth_exchange(AuthNoticeError::ProtocolError, || {
-                    AuthError::Failed("authentication protocol error".to_owned())
-                });
+                self.fail_auth_exchange_due_to_protocol_error();
                 return Err(err);
             }
             Err(err) => return Err(err),
@@ -2756,6 +2796,22 @@ impl MqttState {
             let pkid = publish.pkid;
             if replay {
                 self.accept_replayed_outbound_pkid(pkid)?;
+                if let Err(error) = self.check_replayed_publish_size(&publish) {
+                    if matches!(
+                        error,
+                        MqttError::OutgoingPacketTooLarge { .. } | MqttError::PayloadTooLong
+                    ) {
+                        // The old exchange still owns this ID. Keep it in replay order
+                        // for connection cleanup without consuming send quota or an alias.
+                        if let Some(action) = auto_topic_alias_action {
+                            action.restore_for_replay(&mut publish);
+                        }
+                        self.track_outgoing_publish(publish, notice.take());
+                    } else {
+                        self.release_outbound_pkid(pkid);
+                    }
+                    return Err(StateError::Deserialization(error));
+                }
             } else {
                 self.reserve_outbound_pkid(pkid)?;
             }
@@ -2801,6 +2857,20 @@ impl MqttState {
         } else {
             Ok((Some(Packet::Publish(publish)), None))
         }
+    }
+
+    fn check_replayed_publish_size(&self, publish: &Publish) -> Result<(), MqttError> {
+        if let Some(max) = self.max_outgoing_packet_size {
+            let pkt_size = publish.size();
+            if pkt_size > max as usize {
+                return Err(MqttError::OutgoingPacketTooLarge {
+                    pkt_size: u32::try_from(pkt_size).unwrap_or(u32::MAX),
+                    max,
+                });
+            }
+        }
+        publish.encoded_len()?;
+        Ok(())
     }
 
     fn outgoing_pubrel_with_notice(
@@ -2952,15 +3022,24 @@ impl MqttState {
         subscription: Subscribe,
         notice: Option<SubscribeNoticeTx>,
     ) -> Result<Option<Packet>, StateError> {
-        self.validate_outgoing_subscribe(&subscription)?;
+        if let Err(error) = self.validate_outgoing_subscribe(&subscription) {
+            self.release_outbound_pkid(subscription.pkid);
+            return Err(error);
+        }
 
         self.accept_replayed_outbound_pkid(subscription.pkid)?;
         Ok(Some(self.save_outgoing_subscribe(subscription, notice)))
     }
 
     fn validate_outgoing_subscribe(&self, subscription: &Subscribe) -> Result<(), StateError> {
-        if subscription.filters.is_empty() {
-            return Err(StateError::EmptySubscription);
+        validate_subscribe_filters(
+            subscription
+                .filters
+                .iter()
+                .map(|f| (f.path.as_str(), f.nolocal)),
+        )?;
+        if let Some(properties) = &subscription.properties {
+            client::validate_subscribe_properties(properties.id, &properties.user_properties)?;
         }
         if let Some(unsupported) = self.unsupported_subscribe_capability(subscription) {
             return Err(unsupported.state_error());
@@ -2973,16 +3052,33 @@ impl MqttState {
         &self,
         publish: &Publish,
     ) -> Option<UnsupportedBrokerCapability> {
-        if publish.retain && !self.retain_available {
-            return Some(UnsupportedBrokerCapability::RetainedPublish);
+        UnsupportedBrokerCapability::for_publish(publish, self.retain_available, self.maximum_qos)
+    }
+
+    // A later connection may support the exchange. Reject this connection
+    // before a capability failure can dequeue a replay and release its ID.
+    pub(crate) fn validate_qos2_replay<'a>(
+        connack: &ConnAck,
+        replay: impl Iterator<Item = &'a Request>,
+    ) -> Result<(), StateError> {
+        let Some(props) = &connack.properties else {
+            return Ok(());
+        };
+        let retain_available = props.retain_available != Some(0);
+        let maximum_qos = props.max_qos.map_or(Ok(QoS::ExactlyOnce), mqttbytes::qos)?;
+        if retain_available && maximum_qos == QoS::ExactlyOnce {
+            return Ok(());
         }
-        if publish.qos > self.maximum_qos {
-            return Some(UnsupportedBrokerCapability::PublishQoS {
-                requested: publish.qos,
-                maximum: self.maximum_qos,
-            });
+        for request in replay {
+            if let Request::Publish(publish) = request
+                && publish.qos == QoS::ExactlyOnce
+                && let Some(unsupported) =
+                    UnsupportedBrokerCapability::for_publish(publish, retain_available, maximum_qos)
+            {
+                return Err(unsupported.state_error());
+            }
         }
-        None
+        Ok(())
     }
 
     fn unsupported_subscribe_capability(
@@ -3056,9 +3152,7 @@ impl MqttState {
         mut unsub: Unsubscribe,
         notice: Option<UnsubscribeNoticeTx>,
     ) -> Result<Packet, StateError> {
-        if unsub.filters.is_empty() {
-            return Err(StateError::EmptyUnsubscription);
-        }
+        Self::validate_outgoing_unsubscribe(&unsub)?;
 
         if unsub.pkid == 0 {
             unsub.pkid = self.next_control_pkid()?;
@@ -3073,12 +3167,21 @@ impl MqttState {
         unsub: Unsubscribe,
         notice: Option<UnsubscribeNoticeTx>,
     ) -> Result<Packet, StateError> {
-        if unsub.filters.is_empty() {
-            return Err(StateError::EmptyUnsubscription);
+        if let Err(error) = Self::validate_outgoing_unsubscribe(&unsub) {
+            self.release_outbound_pkid(unsub.pkid);
+            return Err(error);
         }
 
         self.accept_replayed_outbound_pkid(unsub.pkid)?;
         Ok(self.save_outgoing_unsubscribe(unsub, notice))
+    }
+
+    fn validate_outgoing_unsubscribe(unsub: &Unsubscribe) -> Result<(), StateError> {
+        validate_unsubscribe_filters(&unsub.filters)?;
+        if let Some(properties) = &unsub.properties {
+            client::validate_user_properties(&properties.user_properties)?;
+        }
+        Ok(())
     }
 
     fn save_outgoing_unsubscribe(
@@ -3716,30 +3819,71 @@ impl MqttState {
         }
     }
 
-    pub(crate) fn restore_persisted_session(
-        &mut self,
+    pub(crate) fn validate_persisted_replay(
+        &self,
         options: &MqttOptions,
-        session: &PersistedSession,
-    ) -> Result<Vec<Request>, SessionRestoreError> {
+        session: &mut PersistedSession,
+    ) -> Result<(), SessionRestoreError> {
         validate_persisted_session_signature(options, session)?;
-        self.validate_persisted_session_packet_ids(session)?;
+        Self::validate_persisted_session_packet_ids(session)?;
 
+        let mut publish_count = 0;
+        let invalid = session.replay.extract_if(.., |persisted| {
+            if let Err(error) = validate_persisted_fields(persisted) {
+                warn!("Invalid restored request: {error}");
+                return true;
+            }
+            if matches!(persisted, PersistedRequest::Publish(_)) {
+                publish_count += 1;
+            }
+            false
+        });
+        for request in invalid {
+            // A lost PUBREC leaves the broker waiting for PUBREL. Saving a
+            // filtered checkpoint would allow reuse of the ID (MQTT-4.3.3-10).
+            if let PersistedRequest::Publish(publish) = request
+                && publish.qos == PersistedQoS::ExactlyOnce
+            {
+                return Err(SessionRestoreError::UnreplayableQoS2Publish { pkid: publish.pkid });
+            }
+        }
+        if publish_count > usize::from(self.max_outgoing_inflight_upper_limit) {
+            return Err(SessionRestoreError::OutgoingPublishWindowExceeded {
+                count: publish_count,
+                max_inflight: self.max_outgoing_inflight_upper_limit,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn materialize_persisted_replay(
+        replay: Vec<PersistedRequest>,
+    ) -> impl ExactSizeIterator<Item = Request> {
+        replay.into_iter().map(request_from_persisted_request)
+    }
+
+    pub(crate) fn restore_persisted_state<'a>(
+        &mut self,
+        incoming_qos2: &[PersistedIncomingQos2],
+        replay: impl IntoIterator<Item = &'a Request>,
+    ) {
         self.reset_session_state();
 
-        for incoming in &session.incoming_qos2 {
+        for incoming in incoming_qos2 {
             self.incoming_pub.insert(usize::from(incoming.pkid));
             self.incoming_pubrec.insert(usize::from(incoming.pkid));
         }
 
-        for request in &session.replay {
+        for request in replay {
             let pkid = match request {
-                PersistedRequest::Publish(publish) => publish.pkid,
-                PersistedRequest::PubRel(pubrel) => {
+                Request::Publish(publish) => publish.pkid,
+                Request::PubRel(pubrel) => {
                     self.insert_pending_pubrel_replay(pubrel.pkid);
                     pubrel.pkid
                 }
-                PersistedRequest::Subscribe(subscribe) => subscribe.pkid,
-                PersistedRequest::Unsubscribe(unsubscribe) => unsubscribe.pkid,
+                Request::Subscribe(subscribe) => subscribe.pkid,
+                Request::Unsubscribe(unsubscribe) => unsubscribe.pkid,
+                _ => unreachable!("checkpoint replay contains only persisted request types"),
             };
             self.outbound_pkid_in_use.insert(usize::from(pkid));
         }
@@ -3750,16 +3894,22 @@ impl MqttState {
             .outbound_pkid_in_use
             .ones()
             .fold(0_u16, |count, _| count + 1);
+    }
 
-        session
-            .replay
-            .iter()
-            .map(request_from_persisted_request)
-            .collect()
+    #[cfg(test)]
+    pub(crate) fn restore_persisted_session(
+        &mut self,
+        options: &MqttOptions,
+        session: &PersistedSession,
+    ) -> Result<Vec<Request>, SessionRestoreError> {
+        let mut session = session.clone();
+        self.validate_persisted_replay(options, &mut session)?;
+        let replay: Vec<_> = Self::materialize_persisted_replay(session.replay).collect();
+        self.restore_persisted_state(&session.incoming_qos2, &replay);
+        Ok(replay)
     }
 
     fn validate_persisted_session_packet_ids(
-        &self,
         session: &PersistedSession,
     ) -> Result<(), SessionRestoreError> {
         for incoming in &session.incoming_qos2 {
@@ -3767,22 +3917,12 @@ impl MqttState {
         }
 
         let mut packet_ids = FixedBitSet::with_capacity(Self::full_packet_identifier_len());
-        let mut publish_count = 0usize;
         for request in &session.replay {
             let pkid = validate_persisted_replay_request(request)?;
             if packet_ids.contains(usize::from(pkid)) {
                 return Err(SessionRestoreError::DuplicateOutgoingPacketIdentifier(pkid));
             }
             packet_ids.insert(usize::from(pkid));
-            if matches!(request, PersistedRequest::Publish(_)) {
-                publish_count += 1;
-            }
-        }
-        if publish_count > usize::from(self.max_outgoing_inflight_upper_limit) {
-            return Err(SessionRestoreError::OutgoingPublishWindowExceeded {
-                count: publish_count,
-                max_inflight: self.max_outgoing_inflight_upper_limit,
-            });
         }
 
         Ok(())
@@ -3962,80 +4102,173 @@ fn persisted_unsubscribe(unsubscribe: &Unsubscribe) -> PersistedUnsubscribe {
     }
 }
 
-fn request_from_persisted_request(
-    request: &PersistedRequest,
-) -> Result<Request, SessionRestoreError> {
+// Only check connection-independent fields here. Negotiated limits and
+// capabilities are applied when the resumed connection chooses its wire form.
+fn validate_persisted_fields(request: &PersistedRequest) -> Result<(), StateError> {
+    match request {
+        PersistedRequest::Publish(publish) => validate_persisted_publish(publish)?,
+        PersistedRequest::PubRel(_) => {}
+        PersistedRequest::Subscribe(sub) => {
+            validate_subscribe_filters(sub.filters.iter().map(|f| (f.path.as_str(), f.nolocal)))?;
+            if let Some(properties) = &sub.properties {
+                client::validate_subscribe_properties(properties.id, &properties.user_properties)?;
+            }
+        }
+        PersistedRequest::Unsubscribe(unsub) => {
+            validate_unsubscribe_filters(&unsub.filters)?;
+            if let Some(properties) = &unsub.properties {
+                client::validate_user_properties(&properties.user_properties)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_subscribe_filters<'a>(
+    filters: impl ExactSizeIterator<Item = (&'a str, bool)>,
+) -> Result<(), StateError> {
+    if filters.len() == 0 {
+        return Err(StateError::EmptySubscription);
+    }
+    for (path, nolocal) in filters {
+        if !client::valid_topic_filter(path) {
+            return Err(StateError::Deserialization(
+                MqttError::IncorrectPacketFormat,
+            ));
+        }
+        if nolocal && path.starts_with("$share/") {
+            return Err(StateError::Deserialization(MqttError::ProtocolError));
+        }
+    }
+    Ok(())
+}
+
+fn validate_unsubscribe_filters(filters: &[String]) -> Result<(), StateError> {
+    if filters.is_empty() {
+        return Err(StateError::EmptyUnsubscription);
+    }
+    if filters.iter().any(|path| !client::valid_topic_filter(path)) {
+        return Err(StateError::Deserialization(
+            MqttError::IncorrectPacketFormat,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_persisted_publish(publish: &PersistedPublish) -> Result<(), MqttError> {
+    let topic =
+        std::str::from_utf8(&publish.topic).map_err(|source| MqttError::TopicNotUtf8 { source })?;
+    let properties = publish
+        .properties
+        .iter()
+        .flat_map(persisted_publish_property_refs);
+    publish_minimum_encoded_len(
+        topic,
+        qos_from_persisted(publish.qos),
+        true,
+        Some(publish.pkid),
+        publish.payload.len(),
+        properties,
+    )?;
+    Ok(())
+}
+
+fn persisted_publish_property_refs(
+    properties: &PersistedPublishProperties,
+) -> impl Iterator<Item = PropertyRef<'_>> {
+    [
+        properties
+            .payload_format_indicator
+            .map(PropertyRef::PayloadFormatIndicator),
+        properties
+            .message_expiry_interval
+            .map(PropertyRef::MessageExpiryInterval),
+        properties
+            .response_topic
+            .as_deref()
+            .map(PropertyRef::ResponseTopic),
+        properties
+            .correlation_data
+            .as_deref()
+            .map(PropertyRef::CorrelationData),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        properties
+            .user_properties
+            .iter()
+            .map(|(key, value)| PropertyRef::UserProperty(key, value)),
+    )
+    .chain(
+        properties
+            .subscription_identifiers
+            .iter()
+            .copied()
+            .map(PropertyRef::SubscriptionIdentifier),
+    )
+    .chain(
+        properties
+            .content_type
+            .as_deref()
+            .map(PropertyRef::ContentType),
+    )
+}
+
+fn request_from_persisted_request(request: PersistedRequest) -> Request {
     match request {
         PersistedRequest::Publish(publish) => {
-            validate_pkid(publish.pkid)?;
-            Ok(Request::Publish(Publish {
+            Request::Publish(Publish {
                 delivery_id: None,
                 // Normalize to the conservative recovery representation, not
                 // the live first-send packet. See docs/design.md.
                 dup: true,
                 qos: qos_from_persisted(publish.qos),
                 retain: publish.retain,
-                topic: Bytes::from(publish.topic.clone()),
+                topic: Bytes::from(publish.topic),
                 pkid: publish.pkid,
-                payload: Bytes::from(publish.payload.clone()),
-                properties: publish
-                    .properties
-                    .as_ref()
-                    .map(publish_properties_from_persisted),
-            }))
+                payload: Bytes::from(publish.payload),
+                properties: publish.properties.map(publish_properties_from_persisted),
+            })
         }
-        PersistedRequest::PubRel(pubrel) => {
-            validate_pkid(pubrel.pkid)?;
-            Ok(Request::PubRel(PubRel::new(pubrel.pkid, None)))
-        }
-        PersistedRequest::Subscribe(subscribe) => {
-            validate_pkid(subscribe.pkid)?;
-            Ok(Request::Subscribe(Subscribe {
-                pkid: subscribe.pkid,
-                filters: subscribe
-                    .filters
-                    .iter()
-                    .map(filter_from_persisted)
-                    .collect(),
-                properties: subscribe
-                    .properties
-                    .as_ref()
-                    .map(subscribe_properties_from_persisted),
-            }))
-        }
-        PersistedRequest::Unsubscribe(unsubscribe) => {
-            validate_pkid(unsubscribe.pkid)?;
-            Ok(Request::Unsubscribe(Unsubscribe {
-                pkid: unsubscribe.pkid,
-                filters: unsubscribe.filters.clone(),
-                properties: unsubscribe
-                    .properties
-                    .as_ref()
-                    .map(unsubscribe_properties_from_persisted),
-            }))
-        }
+        PersistedRequest::PubRel(pubrel) => Request::PubRel(PubRel::new(pubrel.pkid, None)),
+        PersistedRequest::Subscribe(subscribe) => Request::Subscribe(Subscribe {
+            pkid: subscribe.pkid,
+            filters: subscribe
+                .filters
+                .into_iter()
+                .map(filter_from_persisted)
+                .collect(),
+            properties: subscribe
+                .properties
+                .map(subscribe_properties_from_persisted),
+        }),
+        PersistedRequest::Unsubscribe(unsubscribe) => Request::Unsubscribe(Unsubscribe {
+            pkid: unsubscribe.pkid,
+            filters: unsubscribe.filters,
+            properties: unsubscribe
+                .properties
+                .map(unsubscribe_properties_from_persisted),
+        }),
     }
 }
 
-fn publish_properties_from_persisted(properties: &PersistedPublishProperties) -> PublishProperties {
+fn publish_properties_from_persisted(properties: PersistedPublishProperties) -> PublishProperties {
     PublishProperties {
         payload_format_indicator: properties.payload_format_indicator,
         message_expiry_interval: properties.message_expiry_interval,
         topic_alias: None,
-        response_topic: properties.response_topic.clone(),
-        correlation_data: properties
-            .correlation_data
-            .as_ref()
-            .map(|data| Bytes::from(data.clone())),
-        user_properties: properties.user_properties.clone(),
-        subscription_identifiers: properties.subscription_identifiers.clone(),
-        content_type: properties.content_type.clone(),
+        response_topic: properties.response_topic,
+        correlation_data: properties.correlation_data.map(Bytes::from),
+        user_properties: properties.user_properties,
+        subscription_identifiers: properties.subscription_identifiers,
+        content_type: properties.content_type,
     }
 }
 
-fn filter_from_persisted(filter: &PersistedFilter) -> SubscribeFilter {
+fn filter_from_persisted(filter: PersistedFilter) -> SubscribeFilter {
     SubscribeFilter {
-        path: filter.path.clone(),
+        path: filter.path,
         qos: qos_from_persisted(filter.qos),
         nolocal: filter.nolocal,
         preserve_retain: filter.preserve_retain,
@@ -4048,19 +4281,19 @@ fn filter_from_persisted(filter: &PersistedFilter) -> SubscribeFilter {
 }
 
 fn subscribe_properties_from_persisted(
-    properties: &PersistedSubscribeProperties,
+    properties: PersistedSubscribeProperties,
 ) -> SubscribeProperties {
     SubscribeProperties {
         id: properties.id,
-        user_properties: properties.user_properties.clone(),
+        user_properties: properties.user_properties,
     }
 }
 
 fn unsubscribe_properties_from_persisted(
-    properties: &PersistedUnsubscribeProperties,
+    properties: PersistedUnsubscribeProperties,
 ) -> UnsubscribeProperties {
     UnsubscribeProperties {
-        user_properties: properties.user_properties.clone(),
+        user_properties: properties.user_properties,
     }
 }
 
@@ -4130,6 +4363,7 @@ impl Clone for MqttState {
             connack_received: self.connack_received,
             retain_available: self.retain_available,
             maximum_qos: self.maximum_qos,
+            max_outgoing_packet_size: self.max_outgoing_packet_size,
             wildcard_subscription_available: self.wildcard_subscription_available,
             subscription_identifiers_available: self.subscription_identifiers_available,
             shared_subscription_available: self.shared_subscription_available,
@@ -4149,7 +4383,10 @@ mod test {
     use super::mqttbytes::v5::*;
     use super::mqttbytes::*;
     use super::{AckSource, Event, Incoming, Outgoing, Request};
-    use super::{MqttState, PendingSubscribe, PendingUnsubscribe, ProtocolViolation, StateError};
+    use super::{
+        MqttState, PendingSubscribe, PendingUnsubscribe, ProtocolViolation, StateError,
+        qos_from_persisted,
+    };
     use crate::notice::{
         AuthNoticeError, AuthNoticeTx, PublishNotice, PublishNoticeError, PublishNoticeTx,
         PublishResult, SubscribeNoticeError, SubscribeNoticeTx, TrackedNoticeTx,
@@ -4238,6 +4475,30 @@ mod test {
             Err(StateError::EmptyUnsubscription)
         ));
         assert!(mqtt.pending_unsubscribe.is_empty());
+    }
+
+    #[test]
+    fn invalid_shared_unsubscribe_never_enters_reconnect_replay() {
+        let mut mqtt = build_mqttstate();
+        let mut unsubscribe = Unsubscribe::new("$share//sensor", None);
+        assert!(matches!(
+            mqtt.outgoing_unsubscribe(unsubscribe.clone(), None),
+            Err(StateError::Deserialization(
+                super::MqttError::IncorrectPacketFormat
+            ))
+        ));
+        assert!(!mqtt.packet_identifier_in_use(1));
+
+        unsubscribe.pkid = 1;
+        mqtt.reserve_control_pkid(unsubscribe.pkid).unwrap();
+        assert!(matches!(
+            mqtt.replay_outgoing_unsubscribe(unsubscribe, None),
+            Err(StateError::Deserialization(
+                super::MqttError::IncorrectPacketFormat
+            ))
+        ));
+        assert!(!mqtt.packet_identifier_in_use(1));
+        assert!(mqtt.clean().is_empty());
     }
 
     fn persistent_options() -> MqttOptions {
@@ -8579,6 +8840,100 @@ mod test {
                 );
             }
             packet => panic!("expected publish, got {packet:?}"),
+        }
+    }
+
+    #[test]
+    fn restored_publish_uses_fresh_topic_alias_before_checking_packet_size() {
+        const MAX_REMAINING_LENGTH: usize = 268_435_455;
+        const TOPIC: &[u8] = b"hello/world";
+
+        let options = persistent_options();
+        let mut mqtt = MqttState::builder(10)
+            .topic_alias_policy(TopicAliasPolicy::Monotonic)
+            .build();
+        let mut session = mqtt.persisted_session(&options, Some(60), std::iter::empty());
+        let first = build_persisted_publish(1, PersistedQoS::AtLeastOnce);
+        let mut second = build_persisted_publish(2, PersistedQoS::ExactlyOnce);
+        // The full-topic Remaining Length includes two length bytes, the topic,
+        // the packet ID, and one Property Length byte. Exceed it by one byte.
+        second.payload = vec![0; MAX_REMAINING_LENGTH - TOPIC.len() - 4];
+        let alias_only_size = second.payload.len() + 13;
+        session.replay.extend([
+            PersistedRequest::Publish(first),
+            PersistedRequest::Publish(second),
+        ]);
+        mqtt.validate_persisted_replay(&options, &mut session)
+            .unwrap();
+        assert_eq!(session.replay.len(), 2);
+
+        // Transfer the test payloads into Bytes without making another large buffer.
+        let replay: Vec<_> = session
+            .replay
+            .drain(..)
+            .map(|request| {
+                let PersistedRequest::Publish(saved) = request else {
+                    unreachable!("the checkpoint contains only publishes");
+                };
+                Request::Publish(Publish {
+                    dup: true,
+                    qos: qos_from_persisted(saved.qos),
+                    topic: Bytes::from(saved.topic),
+                    pkid: saved.pkid,
+                    payload: Bytes::from(saved.payload),
+                    ..Publish::default()
+                })
+            })
+            .collect();
+
+        for (alias, limit) in [
+            (Some(1), Some(alias_only_size)),
+            (None, None),
+            (Some(1), Some(alias_only_size - 1)),
+        ] {
+            mqtt.restore_persisted_state(&[], &replay);
+            let mut connack = build_connack(None, None);
+            let properties = connack.properties.as_mut().unwrap();
+            properties.topic_alias_max = alias;
+            properties.max_packet_size = limit.map(|len| u32::try_from(len).unwrap());
+            mqtt.handle_incoming_packet(Incoming::ConnAck(connack))
+                .unwrap();
+            let first = mqtt
+                .handle_replayed_outgoing_packet_with_notice(replay[0].clone(), None)
+                .unwrap()
+                .0
+                .unwrap();
+            assert_publish(first, TOPIC, alias);
+
+            let result = mqtt.handle_replayed_outgoing_packet_with_notice(replay[1].clone(), None);
+            if limit == Some(alias_only_size) {
+                let (Some(Packet::Publish(publish)), _) = result.unwrap() else {
+                    panic!("expected the second publish to use the newly mapped alias");
+                };
+                assert!(publish.topic.is_empty());
+                assert_eq!(
+                    publish.properties.as_ref().and_then(|p| p.topic_alias),
+                    Some(1)
+                );
+                assert_eq!(publish.encoded_len().unwrap(), alias_only_size);
+                assert_eq!(mqtt.outbound_diagnostics().inflight, 2);
+            } else {
+                assert!(matches!(
+                    (limit, result),
+                    (
+                        None,
+                        Err(StateError::Deserialization(Error::PayloadTooLong))
+                    ) | (
+                        Some(_),
+                        Err(StateError::Deserialization(
+                            Error::OutgoingPacketTooLarge { .. }
+                        ))
+                    )
+                ));
+                assert!(mqtt.packet_identifier_in_use(2));
+                assert_eq!(&mqtt.outgoing_pub.get(2).unwrap().publish.topic[..], TOPIC);
+                assert_eq!(mqtt.outbound_diagnostics().inflight, 1);
+            }
         }
     }
 

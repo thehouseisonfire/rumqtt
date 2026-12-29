@@ -1,42 +1,7 @@
 use alloc::{string::String, vec::Vec};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 
-use super::{
-    Error, FixedHeader, PropertyType, len_len, length, property, read_mqtt_bytes, read_mqtt_string,
-    read_u8, transactional_write, write_mqtt_bytes, write_mqtt_string, write_remaining_length,
-};
-
-/// Auth packet reason code
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthReasonCode {
-    Success,
-    Continue,
-    ReAuthenticate,
-}
-
-impl AuthReasonCode {
-    fn read(bytes: &mut Bytes) -> Result<Self, Error> {
-        let reason_code = read_u8(bytes)?;
-        let code = match reason_code {
-            0x00 => Self::Success,
-            0x18 => Self::Continue,
-            0x19 => Self::ReAuthenticate,
-            _ => return Err(Error::MalformedPacket),
-        };
-
-        Ok(code)
-    }
-
-    fn write(&self, buffer: &mut BytesMut) {
-        let reason_code = match self {
-            Self::Success => 0x00,
-            Self::Continue => 0x18,
-            Self::ReAuthenticate => 0x19,
-        };
-
-        buffer.put_u8(reason_code);
-    }
-}
+use super::{AuthReasonCode, Error, FixedHeader, len_len};
 
 /// Used to perform extended authentication exchange
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,19 +15,22 @@ impl Auth {
         Self { code, properties }
     }
 
+    pub(super) fn is_compact_success(&self) -> bool {
+        matches!(self.code, AuthReasonCode::Success)
+            && self.properties.as_ref().is_none_or(|properties| {
+                properties.method.is_none()
+                    && properties.data.is_none()
+                    && properties.reason.is_none()
+                    && properties.user_properties.is_empty()
+            })
+    }
+
     fn len(&self) -> usize {
-        let mut len = 1;
-
-        if let Some(p) = &self.properties {
-            let properties_len = p.len();
-            let properties_len_len = len_len(properties_len);
-            len += properties_len_len + properties_len;
-        } else {
-            // just 1 byte representing 0 len
-            len += 1;
+        if self.is_compact_success() {
+            return 0;
         }
-
-        len
+        let properties_len = self.properties.as_ref().map_or(0, AuthProperties::len);
+        1 + len_len(properties_len) + properties_len
     }
 
     pub fn size(&self) -> usize {
@@ -72,38 +40,15 @@ impl Auth {
         1 + remaining_len_size + len
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-
-        let code = AuthReasonCode::read(&mut bytes)?;
-        let properties = AuthProperties::read(&mut bytes)?;
-        if bytes.has_remaining() {
-            return Err(Error::MalformedPacket);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::Auth)? {
+            super::Packet::Auth(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-        let auth = Self { code, properties };
-
-        Ok(auth)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        buffer.put_u8(0xF0);
-
-        let len = self.len();
-        let count = write_remaining_length(buffer, len)?;
-
-        self.code.write(buffer);
-        if let Some(p) = &self.properties {
-            p.write(buffer)?;
-        } else {
-            write_remaining_length(buffer, 0)?;
-        }
-
-        Ok(1 + count + len)
+        super::Encode::encode(self, buffer, None)
     }
 }
 
@@ -143,82 +88,16 @@ impl AuthProperties {
     }
 
     pub fn read(bytes: &mut Bytes) -> Result<Option<Self>, Error> {
-        let (properties_len_len, properties_len) = length(bytes.iter())?;
-        bytes.advance(properties_len_len);
-        if properties_len > bytes.remaining() {
-            return Err(Error::MalformedPacket);
-        }
-        if properties_len == 0 {
-            return Ok(None);
-        }
-
-        let mut bytes = bytes.split_to(properties_len);
-        let mut props = Self::default();
-
-        while bytes.has_remaining() {
-            let prop = read_u8(&mut bytes)?;
-
-            match property(prop)? {
-                PropertyType::AuthenticationMethod => {
-                    if props.method.is_some() {
-                        return Err(Error::MalformedPacket);
-                    }
-                    props.method = Some(read_mqtt_string(&mut bytes)?);
-                }
-                PropertyType::AuthenticationData => {
-                    if props.data.is_some() {
-                        return Err(Error::MalformedPacket);
-                    }
-                    props.data = Some(read_mqtt_bytes(&mut bytes)?);
-                }
-                PropertyType::ReasonString => {
-                    if props.reason.is_some() {
-                        return Err(Error::MalformedPacket);
-                    }
-                    props.reason = Some(read_mqtt_string(&mut bytes)?);
-                }
-                PropertyType::UserProperty => {
-                    let key = read_mqtt_string(&mut bytes)?;
-                    let value = read_mqtt_string(&mut bytes)?;
-                    props.user_properties.push((key, value));
-                }
-                _ => return Err(Error::InvalidPropertyType(prop)),
-            }
-        }
-
-        Ok(Some(props))
+        super::read_properties(bytes, crate::borrowed::Location::Auth).map_err(
+            |error| match error {
+                Error::ProtocolError => Error::MalformedPacket,
+                error => error,
+            },
+        )
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<(), Error> {
-        let len = self.len();
-        write_remaining_length(buffer, len)?;
-
-        if let Some(authentication_method) = &self.method {
-            buffer.put_u8(PropertyType::AuthenticationMethod as u8);
-            write_mqtt_string(buffer, authentication_method)?;
-        }
-
-        if let Some(authentication_data) = &self.data {
-            buffer.put_u8(PropertyType::AuthenticationData as u8);
-            write_mqtt_bytes(buffer, authentication_data)?;
-        }
-
-        if let Some(reason) = &self.reason {
-            buffer.put_u8(PropertyType::ReasonString as u8);
-            write_mqtt_string(buffer, reason)?;
-        }
-
-        for (key, value) in &self.user_properties {
-            buffer.put_u8(PropertyType::UserProperty as u8);
-            write_mqtt_string(buffer, key)?;
-            write_mqtt_string(buffer, value)?;
-        }
-
-        Ok(())
+        super::encode::auth_properties(self, buffer)
     }
 }
 
@@ -227,6 +106,7 @@ mod test {
     use super::super::test::{USER_PROP_KEY, USER_PROP_VAL};
     use super::*;
     use alloc::vec;
+    use bytes::Buf;
     use bytes::BytesMut;
     use pretty_assertions::assert_eq;
 
@@ -267,7 +147,7 @@ mod test {
         let decoded = AuthProperties::read(&mut properties).unwrap().unwrap();
         assert_eq!(
             decoded.user_properties,
-            vec![("k".into(), "".into()), ("k".into(), "".into())]
+            vec![("k".into(), String::new()), ("k".into(), String::new())]
         );
         assert!(!properties.has_remaining());
     }
@@ -292,5 +172,33 @@ mod test {
 
         assert_eq!(size_from_write, size_from_bytes);
         assert_eq!(size_from_size, size_from_bytes);
+    }
+
+    #[test]
+    fn auth_requires_method_and_preserves_success_shorthand() {
+        for auth in [
+            Auth::new(AuthReasonCode::Continue, None),
+            Auth::new(
+                AuthReasonCode::ReAuthenticate,
+                Some(AuthProperties::default()),
+            ),
+            Auth::new(
+                AuthReasonCode::Success,
+                Some(AuthProperties {
+                    data: Some(Bytes::new()),
+                    ..AuthProperties::default()
+                }),
+            ),
+        ] {
+            let mut bytes = BytesMut::from(&b"prefix"[..]);
+            assert!(matches!(auth.write(&mut bytes), Err(Error::ProtocolError)));
+            assert_eq!(&bytes[..], b"prefix");
+        }
+
+        let success = Auth::new(AuthReasonCode::Success, None);
+        let mut bytes = BytesMut::new();
+        assert_eq!(success.size(), 2);
+        assert_eq!(success.write(&mut bytes).unwrap(), 2);
+        assert_eq!(&bytes[..], &[0xf0, 0x00]);
     }
 }

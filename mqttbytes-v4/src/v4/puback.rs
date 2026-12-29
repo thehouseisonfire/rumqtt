@@ -1,5 +1,5 @@
-use super::{Error, FixedHeader, len_len, read_u16, write_remaining_length};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use super::{Error, FixedHeader, len_len};
+use bytes::{Bytes, BytesMut};
 
 /// Acknowledgement to `QoS1` publish
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,32 +26,15 @@ impl PubAck {
         1 + remaining_len_size + len
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        if fixed_header.remaining_len != Self::len() {
-            return Err(Error::PayloadSizeIncorrect);
-        }
-
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-        let pkid = read_u16(&mut bytes)?;
-
-        if pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-
-        Ok(Self { pkid })
+    #[inline]
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        let body = super::ack_body(fixed_header, bytes, 0x40)?;
+        let pkid = super::read_ack_id(&body)?;
+        Ok(Self::new(pkid))
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        if self.pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-
-        let len = Self::len();
-        buffer.put_u8(0x40);
-        let count = write_remaining_length(buffer, len)?;
-        buffer.put_u16(self.pkid);
-        Ok(1 + count + len)
+        super::EncodeRef::packet_ref(self)?.write_owned(buffer, usize::MAX)
     }
 }
 

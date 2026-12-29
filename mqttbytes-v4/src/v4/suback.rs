@@ -1,9 +1,7 @@
-use super::{
-    Error, FixedHeader, QoS, len_len, read_u8, read_u16, transactional_write,
-    write_remaining_length,
-};
+use super::{Error, FixedHeader, QoS, len_len};
+use crate::borrowed::SubscribeReasonCodeRef;
 use alloc::vec::Vec;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use core::convert::TryFrom;
 
 /// Acknowledgement to subscribe
@@ -30,56 +28,15 @@ impl SubAck {
         1 + remaining_len_size + len
     }
 
-    pub fn read(fixed_header: FixedHeader, mut bytes: Bytes) -> Result<Self, Error> {
-        let variable_header_index = fixed_header.header_len;
-        bytes.advance(variable_header_index);
-        let pkid = read_u16(&mut bytes)?;
-
-        if pkid == 0 {
-            return Err(Error::PacketIdZero);
+    pub fn read(fixed_header: FixedHeader, bytes: Bytes) -> Result<Self, Error> {
+        match super::Packet::read_frame(fixed_header, bytes, crate::PacketType::SubAck)? {
+            super::Packet::SubAck(value) => Ok(value),
+            _ => Err(Error::IncorrectPacketFormat),
         }
-
-        if !bytes.has_remaining() {
-            return Err(Error::MalformedPacket);
-        }
-
-        let mut return_codes = Vec::new();
-        while bytes.has_remaining() {
-            let return_code = read_u8(&mut bytes)?;
-            return_codes.push(SubscribeReasonCode::try_from(return_code)?);
-        }
-
-        let suback = Self { pkid, return_codes };
-        Ok(suback)
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        transactional_write(buffer, |buffer| self.write_inner(buffer))
-    }
-
-    fn write_inner(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        if self.pkid == 0 {
-            return Err(Error::PacketIdZero);
-        }
-        if self.return_codes.is_empty() {
-            return Err(Error::PayloadRequired);
-        }
-
-        buffer.put_u8(0x90);
-        let remaining_len = self.len();
-        let remaining_len_bytes = write_remaining_length(buffer, remaining_len)?;
-
-        buffer.put_u16(self.pkid);
-        let p: Vec<u8> = self
-            .return_codes
-            .iter()
-            .map(|&code| match code {
-                SubscribeReasonCode::Success(qos) => qos as u8,
-                SubscribeReasonCode::Failure => 0x80,
-            })
-            .collect();
-        buffer.extend_from_slice(&p);
-        Ok(1 + remaining_len_bytes + remaining_len)
+        crate::borrowed::write_owned_suback(self.pkid, &self.return_codes, buffer, usize::MAX)
     }
 }
 
@@ -89,19 +46,20 @@ pub enum SubscribeReasonCode {
     Failure,
 }
 
+impl SubscribeReasonCode {
+    pub(super) const fn from_ref(reason: SubscribeReasonCodeRef) -> Self {
+        match reason {
+            SubscribeReasonCodeRef::Success(qos) => Self::Success(qos),
+            SubscribeReasonCodeRef::Failure => Self::Failure,
+        }
+    }
+}
+
 impl TryFrom<u8> for SubscribeReasonCode {
     type Error = super::Error;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        let v = match value {
-            0 => Self::Success(QoS::AtMostOnce),
-            1 => Self::Success(QoS::AtLeastOnce),
-            2 => Self::Success(QoS::ExactlyOnce),
-            128 => Self::Failure,
-            v => return Err(super::Error::InvalidSubscribeReasonCode(v)),
-        };
-
-        Ok(v)
+        Ok(Self::from_ref(crate::borrowed::suback_reason(value)?))
     }
 }
 

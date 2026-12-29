@@ -467,6 +467,32 @@ for complete examples.
   checkpoint, even if cancellation leaves `save` or `clear` completion status
   indeterminate.
 
+- An invalid persisted `QoS` 2 PUBLISH can still have an outstanding exchange at
+  the broker. If CONNACK reports `Session Present = 1`, the client closes the
+  connection and returns `ConnectionError::SessionRestore` with
+  `SessionRestoreError::UnreplayableQoS2Publish { pkid }`. The checkpoint stays
+  intact, including other pending work. This also applies with `AllowBrokerOnly`.
+  A fresh session (`Session Present = 0`) clears the old checkpoint. To explicitly
+  abandon the old session, reconnect with Clean Start enabled. Resetting only
+  the local state cannot release identifiers held by the broker.
+
+- If the broker lowers `Maximum QoS` or disables retained publishes and this
+  prevents `QoS` 2 replay, the client rejects the resumed connection and keeps
+  the exchange for a later compatible connection.
+
+- If session reconciliation fails after CONNACK, the client calls the active
+  authenticator's `failure` callback once and queues an authentication failure
+  with `AuthFailureReason::ConnectionClosed`. The call to `poll()` returns the
+  original session error.
+
+- When recovery filters invalid `QoS` 1 publishes or subscription requests,
+  the client checks replay limits and reserves the publish budget before
+  saving the filtered checkpoint. It queues replay only after the save
+  succeeds, reusing the loaded payload buffers.
+  With `owned-session-store`, worker-backed stores can override
+  `SessionStore::save_shared` to serialize the checkpoint off-thread. Releasing
+  the shared snapshot before returning lets the client reuse its buffers.
+
 - Applications that intentionally rely on broker-retained messages after local
   state loss can opt into non-strict MQTT 5 compatibility mode with
   `options.protocol_compatibility_mut().set_broker_session_resume_policy(BrokerSessionResumePolicy::AllowBrokerOnly)`.
