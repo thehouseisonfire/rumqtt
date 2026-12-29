@@ -30,7 +30,7 @@ two-current-thread shard comparator saves slightly more memory but has no
 consistent performance advantage sufficient to justify its fixed assignment
 and another supported architecture; no public shard API is shipped.
 
-[Execution measurements](native-wrappers/wrapper-core/benches/execution.md)
+[Execution measurements](../native-wrappers/wrapper-core/benches/execution.md)
 record raw samples, artifact hashes, methodology, regressions, ownership and
 teardown contracts. Release-build TCP scaling runs completed on Linux, macOS,
 and Windows through real C and asyncio consumers. Linux also has matched
@@ -83,7 +83,7 @@ Begin this investigation only after:
 - one consumer exercises an asynchronous host runtime, preferably the
   JavaScript wrapper from `TODO6.md` or a Python asyncio wrapper;
 - one consumer exercises explicit native ownership and teardown, preferably
-  the [C wrapper](native-wrappers/c/README.md#ownership-and-threading);
+  the [C wrapper](../native-wrappers/c/README.md#ownership-and-threading);
 - both wrappers test connect, reconnect, event consumption, graceful close,
   immediate close, forgotten clients, and host finalization; and
 - the dedicated-thread implementation has a repeatable benchmark and resource

@@ -308,7 +308,7 @@ The macOS and Windows CI jobs at `a33db31c` passed the readiness-enabled native
 consumer, host-loop example, and ABI checks.
 [Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)
 
-[TODO42](../../../TODO42.md#verification-and-completion) still tracks native
+[TODO42](../../../todos/TODO42.md#verification-and-completion) still tracks native
 stalled-reactor coverage and measurements for event bursts, long-lived retained
 results, host wake latency, and peer tail latency under a hot source. Readiness
 remains experimental and opt-in.

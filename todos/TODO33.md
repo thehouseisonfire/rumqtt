@@ -24,7 +24,7 @@ The measured Linux resource benefit justifies opt-in shared execution for
 many-client workloads. Dedicated execution remains available for its simpler
 ownership and scheduling isolation. The decision, latency tradeoffs, and
 cross-platform TCP results are documented in the
-[execution comparison](native-wrappers/wrapper-core/benches/execution.md).
+[execution comparison](../native-wrappers/wrapper-core/benches/execution.md).
 
 ## Implementation requirements
 
@@ -141,13 +141,13 @@ The C API and wrapper-core context implementation, lifecycle regressions,
 shared-placement behavioral suites, native ownership/unload consumers and
 mixed-protocol example are implemented. Dedicated execution remains the default.
 The Python shared selector exists only in `benchmark-testing` builds.
-[Execution measurements](native-wrappers/wrapper-core/benches/execution.md)
+[Execution measurements](../native-wrappers/wrapper-core/benches/execution.md)
 record the Linux architecture comparison, including the private shard prototype.
 CI retains raw TCP samples for dedicated and shared execution on Linux, macOS,
 and Windows. The runs cover both MQTT versions at 1, 10, 100, and 1,000 clients.
 [CI run and artifacts](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)
 
-The [matched-endpoint Linux measurements](native-wrappers/wrapper-core/benches/execution.md#matched-endpoint-linux-measurements)
+The [matched-endpoint results](../native-wrappers/wrapper-core/benches/execution.md#matched-endpoint-linux-measurements)
 cover TCP/WS/WSS through 100 clients and TCP/WS at 1,000 clients. The paired DNS
 measurements cover retained workers after startup and peak threads during a
 reconnect burst. WSS at 1,000 clients and WS/WSS runs outside Linux remain open.

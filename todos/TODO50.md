@@ -3,7 +3,7 @@
 Both stages are implemented. Linux, macOS, and Windows passed native restart,
 Rust/C interoperability, example, and unload tests. Both stages share the same
 ownership, admission, and joined-teardown contracts. See
-[`native-wrappers/file-session-stores.md`](native-wrappers/file-session-stores.md)
+[`native-wrappers/file-session-stores.md`](../native-wrappers/file-session-stores.md)
 for the supported API contract and deployment limits.
 
 ## Goal
@@ -221,4 +221,4 @@ cargo hack clippy --each-feature --exclude-all-features --no-dev-deps \
 Keep the lint and test matrix runs sequential: `--no-dev-deps` temporarily
 changes manifests while running. The checkpoint cost harness and its raw evidence
 are documented in
-[`native-wrappers/wrapper-core/benches/file_store.md`](native-wrappers/wrapper-core/benches/file_store.md).
+[`native-wrappers/wrapper-core/benches/file_store.md`](../native-wrappers/wrapper-core/benches/file_store.md).

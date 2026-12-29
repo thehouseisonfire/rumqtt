@@ -100,7 +100,7 @@ and inspect their safe scalar evidence without depending on formatted messages.
 
 - Core `Error::native_failure()` and C `rumqttc_error_native_failure_details()`
   expose the owned scalar record. See the
-  [mapping and ownership inventory](native-wrappers/native-failures.md).
+  [mapping and ownership inventory](../native-wrappers/native-failures.md).
 - Wrapper workspace tests passed, including retained provenance across a credential
   revision/reconnection and scalar evidence retained after client destruction.
 - All 19 configurations in the wrapper-core `cargo hack test --each-feature

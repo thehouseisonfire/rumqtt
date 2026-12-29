@@ -1,6 +1,6 @@
 # Controlled reconnect lifecycle audit
 
-Audit date: 2026-10-09. Scope: the deferred extension in [TODO35](../TODO35.md),
+Audit date: 2026-10-09. Scope: the deferred extension in [TODO35](../todos/TODO35.md),
 both native protocols, and wrapper-core. This is a feasibility audit, not an
 implementation or a formal verification of a future API.
 

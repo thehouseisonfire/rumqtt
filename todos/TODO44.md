@@ -139,8 +139,8 @@ C adds selection flags, event kind 12, a size-versioned metadata record, and
 borrowed reason/property/filter/AUTH accessors. Existing constants, records,
 completion classification, and public Python/JavaScript formats are preserved.
 Language encoders filter the new internal variant. The
-[availability and ownership contract](native-wrappers/protocol-observations.md)
-and [C example](native-wrappers/c/examples/protocol_observations.c) document use.
+[availability and ownership contract](../native-wrappers/protocol-observations.md)
+and [C example](../native-wrappers/c/examples/protocol_observations.c) document use.
 
 Selected delivery services ready operation notices before and during queue waits
 without polling MQTT again. It retains the existing overflow and shutdown
@@ -184,7 +184,7 @@ Validation completed with:
   cases, which run in the separate broker fixture.
 - Formatting and `git diff --check` passed.
 
-The release [allocation/retention harness and results](native-wrappers/wrapper-core/benches/protocol-observations.md)
+The release [allocation/retention harness and results](../native-wrappers/wrapper-core/benches/protocol-observations.md)
 compare disabled and enabled behavior against pre-change HEAD, including 8 KiB
 MQTT 5 properties, bounded caller retention, slow consumers, and final-owner
 release. No unbounded history or disabled-path property cloning was introduced.

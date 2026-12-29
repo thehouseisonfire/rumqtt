@@ -141,10 +141,10 @@ capture preserves the broker's raw session flag separately from resumed state.
 
 ## Implementation and validation evidence
 
-The [C logging contract](native-wrappers/c/README.md#structured-logging) documents
+The [C logging contract](../native-wrappers/c/README.md#structured-logging) documents
 the supported record inventory, filters, bounds, ownership, callback behavior,
 host coexistence, and independent logging teardown. The runnable
-[logging example](native-wrappers/c/examples/logging.c) demonstrates the API.
+[logging example](../native-wrappers/c/examples/logging.c) demonstrates the API.
 Source-local routing preserves tracing's global callsite registry and legacy-log
 fallback; per-poll placement also covers cancellation and explicitly carried TLS
 blocking work. Unsupported dependency/legacy sources remain outside capture.

@@ -36,7 +36,7 @@ The initial implementation uses OS wake primitives with no host callbacks,
 notification delivery threads, additional runtime, or polling supervisor. It
 does not add caller-driven MQTT pumping, callback scheduling, deadlines, or a
 replacement Python/JavaScript bridge. The rejected
-[explicit Python bridge ADR](native-wrappers/python/experiments/explicit_python_bridge/ADR.md)
+[explicit Python bridge ADR](../native-wrappers/python/experiments/explicit_python_bridge/ADR.md)
 is relevant evidence for keeping scheduling and lifecycle machinery small.
 
 ## Implementation requirements
@@ -107,7 +107,7 @@ is relevant evidence for keeping scheduling and lifecycle machinery small.
   MQTT client. Peer clients must continue under shared execution. Readiness neither
   supplies MQTT scheduling nor changes admission or delivery guarantees.
 - [x] Add versioned C APIs and capability discovery without changing existing
-  record layouts, following [the C ABI policy](docs/c-abi-compatibility.md).
+  record layouts, following [the C ABI policy](../docs/c-abi-compatibility.md).
   Expose borrowed versus duplicated OS resources explicitly and preserve existing
   output initialization and forbidden-blocking-context rules.
 
@@ -155,8 +155,8 @@ Connection-observer readiness completes alongside TODO46 and is recorded separat
 
 The core and C implementations provide bounded registrations, revision-based
 acknowledgement, non-consuming source observation, and explicit close/quiescence.
-The complete [C example](native-wrappers/c/examples/readiness.c) and
-[host protocol](native-wrappers/c/README.md#host-event-loop-readiness-optional) cover the
+The complete [C example](../native-wrappers/c/examples/readiness.c) and
+[host protocol](../native-wrappers/c/README.md#host-event-loop-readiness-optional) cover the
 observation/rearm and teardown sequences.
 
 Linux passed the core feature matrix, C default/minimal/composed suites, native
@@ -165,7 +165,7 @@ package-consumer profiles. The macOS and Windows jobs at `a33db31c` also passed
 the feature-enabled native consumer, example, and readiness ABI checks.
 [Native-wrapper CI](https://github.com/thehouseisonfire/rumqtt/actions/runs/49071795976)
 
-The [stalled-reactor case](native-wrappers/c/tests/native/native_readiness.c)
+The [stalled-reactor case](../native-wrappers/c/tests/native/native_readiness.c)
 passed five consecutive Linux runs for both MQTT versions. The host leaves the
 stalled client's one-slot event queue full. The broker waits for a peer QoS 1
 PUBLISH before sending the overflow packet. It releases the peer's PUBACK only
@@ -197,7 +197,7 @@ During the original Linux validation, the broader native package suite hit a
 `native-auth-invalid` assertion that also reproduced against the pre-change
 baseline.
 
-[Measurements and raw datasets](native-wrappers/wrapper-core/benches/readiness.md)
+[Measurements and raw datasets](../native-wrappers/wrapper-core/benches/readiness.md)
 record two 80-run Linux comparisons. Active readiness replaced roughly 482–493
 idle polling waits per 500 ms with one OS wait and added two descriptors per
 context without adding threads. The follow-up throughput losses against busy
@@ -206,7 +206,7 @@ predefined 5% gate; p99 evidence is also noisy and crosses the predefined gate
 in some cases. Event bursts, hot-peer latency, retained memory, and host wake
 latency still need measurement.
 
-The [December 2026 release rerun](native-wrappers/wrapper-core/benches/readiness.md#linux-release-rerun-2026-12-13)
+The [December 2026 release rerun](../native-wrappers/wrapper-core/benches/readiness.md#linux-release-rerun-2026-12-13)
 verified 506,880 QoS 1 completions. The readiness reactor exceeded the 5%
 throughput loss limit at both client counts for both protocols. Idle waits fell
 from a median of 462–471 timed waits to one OS wait per 500 ms interval.

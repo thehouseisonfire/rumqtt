@@ -190,7 +190,7 @@ check and broker behavior suite with unified ordered core support. No new public
 Python or JavaScript ordered API was introduced.
 
 Performance evidence and reproduction commands are in
-[`wrapper-core/benches/README.md`](native-wrappers/wrapper-core/benches/README.md).
+[`wrapper-core/benches/README.md`](../native-wrappers/wrapper-core/benches/README.md).
 The 48-configuration release matrix uses seven interleaved timing repetitions
 and separate allocation samples per profile. Enabled-unused median completion
 throughput is 9.9% lower across configurations, with 16–27% lower QoS 1/2 rates in

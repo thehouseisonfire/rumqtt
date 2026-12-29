@@ -13,14 +13,14 @@ did not describe the resulting scope.
 
 Use these sources together:
 
-- [Core parity inventory](native-wrappers/wrapper-core/PARITY.md), public core
-  contracts, and [core documentation](native-wrappers/wrapper-core/README.md).
-- [C contracts](native-wrappers/c/README.md), [native fixtures](native-wrappers/c/tests/native/),
-  and [package profiles](native-wrappers/c/tests/package_feature_matrix.py).
+- [Core parity inventory](../native-wrappers/wrapper-core/PARITY.md), public core
+  contracts, and [core documentation](../native-wrappers/wrapper-core/README.md).
+- [C contracts](../native-wrappers/c/README.md), [native fixtures](../native-wrappers/c/tests/native/),
+  and [package profiles](../native-wrappers/c/tests/package_feature_matrix.py).
   Inspect these at `7c16d43e` for historical scope; current files include later
   additions. `git show 7c16d43e^:TODO16.md` retains the final validation record.
-- [Python contract](native-wrappers/python/README.md), facade/extension/tests,
-  and [wrapper CI](.github/workflows/native-wrappers-ci.yml).
+- [Python contract](../native-wrappers/python/README.md), facade/extension/tests,
+  and [wrapper CI](../.github/workflows/native-wrappers-ci.yml).
 
 Milestone A comprises PY-BASE and PY-WC-01 through PY-WC-13: equivalent behavior
 and validation for that C range. Milestone B tracks current-core additions below.
@@ -41,7 +41,7 @@ omissions must not become claims that supported core features are unavailable.
   encoding, aliases, IDs, deadlines, admission and close remain core/native-owned.
   Reuse the core/codec fixes already delivered by the C work.
 - Keep `pyo3-async-runtimes` and the production bounded blocking-work design.
-  Follow the [rejected custom-bridge ADR](native-wrappers/python/experiments/explicit_python_bridge/ADR.md).
+  Follow the [rejected custom-bridge ADR](../native-wrappers/python/experiments/explicit_python_bridge/ADR.md).
   Host callback dispatch is an adapter to the owning loop, not a new executor,
   per-operation thread, polling loop, or global client-registry redesign.
 - Share Rust helpers where semantics and ownership are language-neutral. Python
@@ -346,7 +346,7 @@ staging/activation receipts, and tracked explicit session abandonment/recovery.
 Preserve fixed identity, discarded-work ambiguity, checkpoint-clear failures,
 supersession and shutdown. Use typed update variants or a private unchanged
 sentinel so `None` does not conflate unchanged and clear.
-Sources: [runtime applicability](native-wrappers/wrapper-core/runtime-configuration.md),
+Sources: [runtime applicability](../native-wrappers/wrapper-core/runtime-configuration.md),
 [TODO34](TODO34.md), [TODO35](TODO35.md), [TODO36](TODO36.md).
 
 ### PY-WC-17: Observations and acknowledgements
@@ -357,7 +357,7 @@ structured native failures. Preserve default behavior, single-use authority and
 retained outcomes without callback ownership. Python integers preserve wide IDs
 without floating-point conversion.
 Sources: [TODO28](TODO28.md), [TODO29](TODO29.md), [TODO37](TODO37.md),
-[TODO43](TODO43.md), [TODO44](TODO44.md), [native failures](native-wrappers/native-failures.md).
+[TODO43](TODO43.md), [TODO44](TODO44.md), [native failures](../native-wrappers/native-failures.md).
 
 ### PY-WC-18: Admission and ordered shutdown
 
@@ -368,7 +368,7 @@ Prove which existing async admissions/ACK values satisfy C deferred/detached-han
 behavior rather than add redundant handles. Keep payload copies unless safe
 immutable native storage has a measured use case; a read-only `memoryview` alone
 does not prove its backing allocation cannot change.
-Sources: [publish admission](native-wrappers/wrapper-core/publish-admission.md),
+Sources: [publish admission](../native-wrappers/wrapper-core/publish-admission.md),
 [TODO30](TODO30.md), [TODO32](TODO32.md), [TODO41](TODO41.md), [TODO46](TODO46.md),
 [TODO47](TODO47.md), [TODO48](TODO48.md), [TODO51](TODO51.md).
 
@@ -386,7 +386,7 @@ Sources: [TODO33](TODO33.md), [TODO40](TODO40.md), [TODO42](TODO42.md), Python b
 Expose optional native store/context values alongside the generic protocol,
 bounded async inspect/quarantine/clear, leases, codec/allocation limits, cancellation
 versus commit and joined teardown. Test C/Rust/Python checkpoint interoperability,
-restart and failure. Sources: [file-store contract](native-wrappers/file-session-stores.md),
+restart and failure. Sources: [file-store contract](../native-wrappers/file-session-stores.md),
 [TODO50](TODO50.md).
 
 Application-owned TLS-layer injection remains the parked [TODO49](TODO49.md)

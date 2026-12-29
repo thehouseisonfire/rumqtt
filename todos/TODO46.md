@@ -61,7 +61,7 @@ changes connection attempts, reconnection, session recovery, or shutdown.
   blocked/failed delivery of its Connected event cannot erase that success.
   Independent observation does not promise progress through a stalled event queue.
 - [x] Preserve public C layouts and error-output conventions with additive APIs,
-  following [the C ABI policy](docs/c-abi-compatibility.md). Initialize all supplied
+  following [the C ABI policy](../docs/c-abi-compatibility.md). Initialize all supplied
   outputs before validation and document their validity on observation errors.
   Retained observers do not authorize library unload: release them and finish
   concurrent API calls before unloading.

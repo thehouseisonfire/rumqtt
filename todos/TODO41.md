@@ -87,7 +87,7 @@ or their publication storage. Existing immediate/event-based ACK APIs are unchan
   outside its admitted prefix and must fail without admission. Do not drain the
   pending set into that prefix or silently resubmit across a recovery boundary.
 - [x] Add opaque C handles, retain/release, poll, timed observation, and explicit
-  cancellation using [the C ABI policy](docs/c-abi-compatibility.md), with additive
+  cancellation using [the C ABI policy](../docs/c-abi-compatibility.md), with additive
   APIs and versioned configuration records. Reject blocking waits on
   execution workers and in host callbacks; initialize failure outputs consistently.
 - [x] Document that hosts must continue draining events during admission waits.

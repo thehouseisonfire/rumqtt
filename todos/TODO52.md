@@ -151,7 +151,7 @@ nonzero v4, v5, core and C inventories, 407 boundary decisions, and 28 reviewed
 macro supplements. Exact supported fields and broader partial managed-interface
 projections are distinguished. These counts prove work and review coverage within
 the declared scope; they do not prove semantic equivalence or platform support.
-See [the tool workflow and limits](native-wrappers/parity-audit/README.md).
+See [the tool workflow and limits](../native-wrappers/parity-audit/README.md).
 
 Local Linux verification during implementation passed:
 

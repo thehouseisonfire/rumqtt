@@ -127,7 +127,7 @@ mutation as a safe C capability.
 
 The supported updates are implemented in wrapper-core and the additive C API.
 The field applicability, ownership, activation and snapshot contract is documented in
-[native-wrappers/wrapper-core/runtime-configuration.md](native-wrappers/wrapper-core/runtime-configuration.md).
+[native-wrappers/wrapper-core/runtime-configuration.md](../native-wrappers/wrapper-core/runtime-configuration.md).
 
 Linux verification:
 

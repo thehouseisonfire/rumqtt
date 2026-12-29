@@ -27,7 +27,7 @@ remain stale indefinitely on an idle connection with keepalive disabled.
 
 Publish an immutable cache at safe native capture boundaries and provide an owned
 C snapshot handle readable independently of event delivery. Retain the existing
-public record layouts under [the ABI policy](docs/c-abi-compatibility.md); add
+public record layouts under [the ABI policy](../docs/c-abi-compatibility.md); add
 handles, functions, or separately named records. Keep legacy tracked diagnostics
 admission, completion, field meanings, and close behavior intact.
 
@@ -151,11 +151,11 @@ failure handling or event delivery can block. Cancelled pending polls retain the
 previous native sample. Driver termination records wrapper status independently.
 Legacy tracked diagnostics, C layouts, and Python/JavaScript outputs are preserved.
 
-The [field inventory](native-wrappers/wrapper-core/PARITY.md#structured-diagnostics-todo37),
-[C contract](native-wrappers/c/README.md#structured-diagnostic-snapshots), and
-[retained-snapshot example](native-wrappers/c/examples/diagnostics.c) document
+The [field inventory](../native-wrappers/wrapper-core/PARITY.md#structured-diagnostics-todo37),
+[C contract](../native-wrappers/c/README.md#structured-diagnostic-snapshots), and
+[retained-snapshot example](../native-wrappers/c/examples/diagnostics.c) document
 absence, overlapping counts, independently dated sources, borrowed views,
-redaction, and ownership. [Release measurements and raw results](native-wrappers/wrapper-core/benches/diagnostics.md)
+redaction, and ownership. [Release measurements and raw results](../native-wrappers/wrapper-core/benches/diagnostics.md)
 record capture/publication, repeated acquisition, fixture limits, and retention.
 In the measured no-default-features fixture, Rust acquisition averaged 140 ns
 at both 16 and 4,096 inflight messages for both protocols. The library retains

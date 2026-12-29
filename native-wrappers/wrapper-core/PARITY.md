@@ -797,7 +797,7 @@ status without broker reasons, and unrelated valid operations continue.
 
 Linux execution passed the native C suite and examples (63 tests), C ABI/header/
 export and C/C++ consumer checks, including the expanded admission fixture.
-See [TODO32](../../TODO32.md) for feature-matrix and lint evidence.
+See [TODO32](../../todos/TODO32.md) for feature-matrix and lint evidence.
 macOS/Windows native execution remains in platform CI.
 
 ## Core reconnect policy (TODO34)
@@ -1115,7 +1115,7 @@ profiles cover the store contract. The native restart, Rust/C interoperability,
 example, and unload tests passed on Linux, macOS, and Windows. Inspection is
 metadata only. The staging cleanup API performs cleanup on Windows and returns
 the engine's unsupported classification on Unix. See the
-[validation record](../../TODO50.md#validation-record).
+[validation record](../../todos/TODO50.md#validation-record).
 
 Concurrent process writers, generic session editing and universal filesystem
 exclusion remain outside this contract.

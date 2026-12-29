@@ -13,14 +13,14 @@ did not describe the resulting scope.
 
 Use these sources together:
 
-- [Core parity inventory](native-wrappers/wrapper-core/PARITY.md), public core
-  contracts, and [core documentation](native-wrappers/wrapper-core/README.md).
-- [C contracts](native-wrappers/c/README.md), [native fixtures](native-wrappers/c/tests/native/),
-  and [package profiles](native-wrappers/c/tests/package_feature_matrix.py).
+- [Core parity inventory](../native-wrappers/wrapper-core/PARITY.md), public core
+  contracts, and [core documentation](../native-wrappers/wrapper-core/README.md).
+- [C contracts](../native-wrappers/c/README.md), [native fixtures](../native-wrappers/c/tests/native/),
+  and [package profiles](../native-wrappers/c/tests/package_feature_matrix.py).
   Inspect these at `7c16d43e` for historical scope; current files include later
   additions. `git show 7c16d43e^:TODO16.md` retains the final validation record.
-- [JavaScript contract](native-wrappers/js/README.md), facade/addon/declarations/tests,
-  and [wrapper CI](.github/workflows/native-wrappers-ci.yml).
+- [JavaScript contract](../native-wrappers/js/README.md), facade/addon/declarations/tests,
+  and [wrapper CI](../.github/workflows/native-wrappers-ci.yml).
 
 Milestone A comprises JS-BASE and JS-WC-01 through JS-WC-13: equivalent behavior
 and validation for that C range. Milestone B tracks current-core additions below.
@@ -359,7 +359,7 @@ Bind typed reconnect/backoff/budgets, atomic unchanged/replace/clear updates wit
 staging/activation receipts, and tracked explicit session abandonment/recovery.
 Preserve fixed identity, discarded-work ambiguity, clearing failures, supersession
 and shutdown. Distinguish omitted fields from explicit clear without weakening
-runtime validation. Sources: [runtime applicability](native-wrappers/wrapper-core/runtime-configuration.md),
+runtime validation. Sources: [runtime applicability](../native-wrappers/wrapper-core/runtime-configuration.md),
 [TODO34](TODO34.md), [TODO35](TODO35.md), [TODO36](TODO36.md).
 
 ### JS-WC-17: Observations and acknowledgements
@@ -369,7 +369,7 @@ packet ID/generation, opt-in protocol/AUTH observations, diagnostic freshness an
 structured native failures. Keep default behavior, single-use authority and
 retained outcomes without callback ownership. Use bigint for wide observations.
 Sources: [TODO28](TODO28.md), [TODO29](TODO29.md), [TODO37](TODO37.md),
-[TODO43](TODO43.md), [TODO44](TODO44.md), [native failures](native-wrappers/native-failures.md).
+[TODO43](TODO43.md), [TODO44](TODO44.md), [native failures](../native-wrappers/native-failures.md).
 
 ### JS-WC-18: Admission and ordered shutdown
 
@@ -379,7 +379,7 @@ pre-admission cancellation rollback and independent first-connect observation.
 Prove where existing async admission/ACK methods satisfy C deferred/detached-handle
 behavior rather than add redundant handles. JS buffers remain copied unless safe
 immutable native storage has a measured use case; `Readonly<Uint8Array>` does not
-make caller memory immutable. Sources: [publish admission](native-wrappers/wrapper-core/publish-admission.md),
+make caller memory immutable. Sources: [publish admission](../native-wrappers/wrapper-core/publish-admission.md),
 [TODO30](TODO30.md), [TODO32](TODO32.md), [TODO41](TODO41.md), [TODO46](TODO46.md),
 [TODO47](TODO47.md), [TODO48](TODO48.md), [TODO51](TODO51.md).
 
@@ -397,7 +397,7 @@ does not promise arbitrary runtime injection. Sources: [TODO33](TODO33.md),
 Expose optional native store/context values alongside the generic interface,
 bounded async inspect/quarantine/clear, leases, codec/allocation limits, cancellation
 versus commit and joined teardown. Test C/Rust/JS checkpoint interoperability,
-restart, errors and worker exit. Sources: [file-store contract](native-wrappers/file-session-stores.md),
+restart, errors and worker exit. Sources: [file-store contract](../native-wrappers/file-session-stores.md),
 [TODO50](TODO50.md).
 
 Application-owned TLS-layer injection remains the parked [TODO49](TODO49.md)

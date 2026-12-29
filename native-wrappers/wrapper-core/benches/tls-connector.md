@@ -6,7 +6,7 @@ measurements still fail the agreed gate, and bounded profiling has not establish
 a small change that would close every failing case. Keep the private experiment
 and its correctness coverage; reopen only for a confirmed need and justified cost.
 
-This is the private delivery gate for [TODO49](../../../TODO49.md). The reference
+This is the private delivery gate for [TODO49](../../../todos/TODO49.md). The reference
 consumer owns its OpenSSL TLS context, trust and negotiation policy while retaining
 native socket creation, HTTPS CONNECT, WebSocket framing and MQTT. It is a reference
 workload selected for this task, not evidence of an existing production deployment.

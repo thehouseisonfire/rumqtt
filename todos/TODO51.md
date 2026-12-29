@@ -63,7 +63,7 @@ never sufficient.
 Stage 1 starts only after Stage 0 establishes both sound ownership and useful
 measured benefit. Preserve existing ABI layouts, admission semantics,
 error/delivery classification and ordinary publish completion behavior through
-additive C APIs using [the C ABI policy](docs/c-abi-compatibility.md).
+additive C APIs using [the C ABI policy](../docs/c-abi-compatibility.md).
 
 - [x] Add an opaque immutable buffer handle with retain/release and transactional
   creation from application-owned bytes, a required release callback and opaque
@@ -206,7 +206,7 @@ Callback code remains loaded through return; any host reclamation queue has its
 own bounded lifetime and unload boundary. Independent checkpoint/encoding copies
 need not pin the original application allocation.
 
-The [measurement report](native-wrappers/c/benches/publish-buffer.md) records the
+The [measurement report](../native-wrappers/c/benches/publish-buffer.md) records the
 private proof, final public API results, raw samples, environment and artifact
 hashes. Both protocols avoid the payload-sized FFI allocation in successful,
 rejected and deferred large/reused workloads. The isolated external C comparison

@@ -339,7 +339,7 @@ versions, 1/10/100/1,000 clients, and the six workload scenarios. The
 `execution-measurements-*` artifacts contain raw samples from one repetition
 and five rounds per case. The multi-repetition Linux results and private shard
 comparison above provide the evidence used for the architecture decision.
-[TODO33](../../../TODO33.md#verification-and-completion) tracks the remaining
+[TODO33](../../../todos/TODO33.md#verification-and-completion) tracks the remaining
 platform and workload coverage.
 
 Local validation also passed workspace Rust tests, all 19 wrapper-core feature

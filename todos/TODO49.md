@@ -144,7 +144,7 @@ The private `tls-connector-proof` development feature compiles a C/OpenSSL
 memory-BIO engine and Rust host-reactor glue. It exercises the native connector
 boundary, independently polled owned lower I/O, and returned plaintext streams.
 It exposes no new C ABI or external-TLS capability bit. See the
-[method, coverage and retained evidence](native-wrappers/wrapper-core/benches/tls-connector.md).
+[method, coverage and retained evidence](../native-wrappers/wrapper-core/benches/tls-connector.md).
 
 The corrected baseline includes the buffered-stream flush fix and retains
 seven interleaved repetitions of 10,000 tracked QoS 1 publications for every

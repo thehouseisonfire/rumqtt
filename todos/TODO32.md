@@ -129,7 +129,7 @@ failed preflight leaves the checkpoint intact. Separate progress notification
 avoids cleanup lock recursion, and channel rollback does not wake its own retry.
 Conservative native transmission history separates fresh local rejection from
 ambiguous replay rejection. See
-[`publish-admission.md`](native-wrappers/wrapper-core/publish-admission.md)
+[`publish-admission.md`](../native-wrappers/wrapper-core/publish-admission.md)
 for the public accounting and retry contract.
 
 Contract coverage now includes:
