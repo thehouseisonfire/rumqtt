@@ -554,6 +554,10 @@
 
 ### Fixed
 
+- Rust MQTT 3.1.1 and MQTT 5 clients now release the transport on successful
+  ordered, graceful, and immediate disconnects, even when the application
+  retains the event loop. Diagnostics clear the active connection and its
+  CONNACK details before an ordered shutdown notice reports success.
 - Rust MQTT 5 builds with `auth-scram` no longer pull in `scram-rs` as an
   unused library dependency. The feature still enables both SCRAM examples.
 - Rust MQTT 3.1.1 and MQTT 5 clients now treat an omitted `client_id` in

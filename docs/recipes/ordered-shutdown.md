@@ -46,10 +46,12 @@ async fn finish_burst(client: &AsyncClient) -> Result<(), Box<dyn std::error::Er
 }
 ```
 
-Method success means the fence entered the request stream. Notice success means
-every preceding publish completed and DISCONNECT was flushed successfully, with
-required terminal persistence completed. An outgoing DISCONNECT event represents
-the packet's outgoing state transition; it is not a substitute for the notice.
+Method success means the fence entered the request stream. Before the notice
+reports success, the client completes every preceding publish, flushes
+DISCONNECT, finishes required terminal persistence, and releases the transport.
+Keeping the event loop alive after success does not keep the socket open.
+Use the notice to confirm completion. The outgoing DISCONNECT event alone
+only records the packet's outgoing state transition.
 
 QoS 0 completion proves only transport flush. QoS 1 completes on successful
 PUBACK; QoS 2 completes through successful PUBCOMP, following the tracked-publish

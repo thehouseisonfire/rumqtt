@@ -621,8 +621,8 @@ pub struct EventLoopDiagnostics {
 
     /// Whether an MQTT transport has been established and its initial `CONNACK` accepted.
     ///
-    /// This remains `true` while a graceful disconnect is draining and until a transport failure
-    /// is detected. It does not probe the broker or guarantee that the transport is still usable.
+    /// This remains `true` while a graceful disconnect drains and becomes `false` when
+    /// the transport is released. It does not probe the broker or guarantee transport health.
     pub connected: bool,
     /// Whether a graceful disconnect has been requested and is waiting for outbound work to drain.
     pub disconnecting: bool,
@@ -1597,10 +1597,7 @@ impl EventLoop {
         self.finish_deferred_control_snapshot();
         #[cfg(feature = "tracing")]
         self.telemetry.finish_established_connection();
-        self.network = None;
-        self.connack_session = None;
-        self.keepalive_timeout = None;
-        self.keepalive_scan_deadline = None;
+        self.close_transport();
         self.pending_disconnect = None;
         let older_pending = self.take_pending_for_alias_repair();
         let pending_len = self.pending.len();
@@ -4362,7 +4359,7 @@ impl EventLoop {
             .unwrap_or_else(|| time::sleep(Duration::MAX).deadline())
     }
 
-    fn close_timed_out_transport(&mut self) {
+    fn close_transport(&mut self) {
         self.network = None;
         self.keepalive_timeout = None;
         self.keepalive_scan_deadline = None;
@@ -4380,7 +4377,7 @@ impl EventLoop {
         if matches!(&error, ConnectionError::MqttState(StateError::Io(source)) if source.kind() == io::ErrorKind::TimedOut)
             || matches!(&error, ConnectionError::DisconnectTimeout)
         {
-            self.close_timed_out_transport();
+            self.close_transport();
         }
         if let Some(event) = self.state.events.pop_front() {
             self.pending_connection_error = Some(Box::new(error));
@@ -4409,12 +4406,12 @@ impl EventLoop {
             .await;
         if matches!(&batch, Err(error) if matches!(&error.source, StateError::Io(source) if source.kind() == io::ErrorKind::TimedOut))
         {
-            eventloop.close_timed_out_transport();
+            eventloop.close_transport();
         }
         let result = eventloop.complete_network_read(batch).await;
         if matches!(&result, Err(ConnectionError::MqttState(StateError::Io(source))) if source.kind() == io::ErrorKind::TimedOut)
         {
-            eventloop.close_timed_out_transport();
+            eventloop.close_transport();
         }
         result
     }
@@ -5054,6 +5051,10 @@ impl EventLoop {
             .await
         {
             Ok(()) => {
+                // An immediate DISCONNECT can also arrive in a normal batch.
+                if self.disconnect_complete {
+                    self.close_transport();
+                }
                 for notice in qos0_notices {
                     notice.success(PublishResult::Qos0Flushed);
                 }
@@ -5211,6 +5212,9 @@ impl EventLoop {
         self.requests_rx.gate().terminate();
         self.drop_unprocessed_requests();
         self.checkpoint_after_connection_loss().await?;
+        // Release the transport before waking the ordered waiter, even if
+        // the caller keeps the event loop alive and never polls again.
+        self.close_transport();
         self.disconnect_complete = true;
         #[cfg(feature = "ordered-shutdown")]
         if self.ordered_packet.is_some() {

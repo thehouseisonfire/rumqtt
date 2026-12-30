@@ -149,9 +149,7 @@ impl EventLoop {
         } else {
             crate::ShutdownPhase::Failed
         };
-        self.network = None;
-        self.keepalive_timeout = None;
-        self.keepalive_scan_deadline = None;
+        self.close_transport();
         self.pending_disconnect = None;
         self.discard_shutdown_work(false);
         self.disconnect_complete = true;

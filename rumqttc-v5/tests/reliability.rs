@@ -3108,6 +3108,7 @@ async fn check_ordered_shutdown_after_cancelled_connect(clean: bool) {
             Ok(Event::Outgoing(Outgoing::Disconnect))
         );
         notice.wait_async().await.unwrap();
+        assert!(!driver.diagnostics().connected);
         assert!(store.current().unwrap().replay.is_empty());
     })
     .await
@@ -5178,6 +5179,69 @@ async fn reconnection_replays_pubrel_with_original_packet_identifier() {
         eventloop_task.await.is_err(),
         "eventloop task should be aborted"
     );
+}
+
+#[tokio::test]
+async fn disconnect_closes_transport_before_the_next_poll() {
+    #[derive(Debug)]
+    enum Mode {
+        #[cfg(feature = "ordered-shutdown")]
+        Ordered,
+        Graceful,
+        Immediate,
+    }
+
+    for mode in [
+        #[cfg(feature = "ordered-shutdown")]
+        Mode::Ordered,
+        Mode::Graceful,
+        Mode::Immediate,
+    ] {
+        time::timeout(TEST_TIMEOUT, async {
+            let (listener, port) = reserve_listener().await;
+            let options = MqttOptions::new("disconnect-eof", ("127.0.0.1", port));
+            let (client, mut eventloop) = AsyncClient::builder(options).build();
+            let accept = TestBroker::from_listener(
+                listener,
+                ConnectBehavior::Accept {
+                    session_saved: false,
+                },
+            );
+            let (connected, mut broker) = tokio::join!(eventloop.poll(), accept);
+            assert_matches!(connected, Ok(Event::Incoming(Packet::ConnAck(_))));
+
+            #[cfg(feature = "ordered-shutdown")]
+            let mut notice = None;
+            match mode {
+                #[cfg(feature = "ordered-shutdown")]
+                Mode::Ordered => notice = Some(client.try_disconnect_after_queued().unwrap()),
+                Mode::Graceful => client.try_disconnect().unwrap(),
+                Mode::Immediate => client.try_disconnect_now().unwrap(),
+            }
+            assert_matches!(
+                eventloop.poll().await,
+                Ok(Event::Outgoing(Outgoing::Disconnect))
+            );
+            #[cfg(feature = "ordered-shutdown")]
+            if let Some(notice) = notice {
+                notice.wait_async().await.unwrap();
+            }
+
+            assert_matches!(broker.read_packet().await, Some(Packet::Disconnect(_)));
+            assert!(broker.incoming.is_empty());
+            // The broker maps EOF on a packet boundary to ConnectionAborted.
+            let eof = broker.framed.readb(&mut broker.incoming).await.unwrap_err();
+            assert_eq!(eof.kind(), ErrorKind::ConnectionAborted);
+
+            let diagnostics = eventloop.diagnostics();
+            assert!(diagnostics.disconnect_complete);
+            assert!(!diagnostics.connected);
+            assert!(diagnostics.session.connack.is_none());
+            assert_matches!(eventloop.poll().await, Err(ConnectionError::RequestsDone));
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode:?} disconnect did not close the transport"));
+    }
 }
 
 #[tokio::test]

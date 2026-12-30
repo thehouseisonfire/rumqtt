@@ -375,8 +375,8 @@ pub struct EventLoopDiagnostics {
 
     /// Whether an MQTT transport has been established and its initial `CONNACK` accepted.
     ///
-    /// This remains `true` while a graceful disconnect is draining and until a transport failure
-    /// is detected. It does not probe the broker or guarantee that the transport is still usable.
+    /// This remains `true` while a graceful disconnect drains and becomes `false` when
+    /// the transport is released. It does not probe the broker or guarantee transport health.
     pub connected: bool,
     /// Whether a graceful disconnect has been requested and is waiting for outbound work to drain.
     pub disconnecting: bool,
@@ -855,10 +855,7 @@ impl EventLoop {
         );
         #[cfg(feature = "tracing")]
         self.telemetry.finish_established_connection();
-        self.network = None;
-        self.connack_session = None;
-        self.keepalive_timeout = None;
-        self.keepalive_scan_deadline = None;
+        self.close_transport();
         self.pending_disconnect = None;
         self.pending.retain_mut(|envelope| {
             if envelope.replay_delay == ReplayDelay::Apply {
@@ -1552,10 +1549,7 @@ impl EventLoop {
                     self.requests_rx.len(),
                     self.control_requests_rx.len()
                 );
-                self.network = None;
-                self.connack_session = None;
-                self.keepalive_timeout = None;
-                self.keepalive_scan_deadline = None;
+                self.close_transport();
                 self.pending_disconnect = None;
                 self.drop_unprocessed_requests();
                 self.disconnect_complete = true;
@@ -1603,10 +1597,7 @@ impl EventLoop {
                     self.requests_rx.len(),
                     self.control_requests_rx.len()
                 );
-                self.network = None;
-                self.connack_session = None;
-                self.keepalive_timeout = None;
-                self.keepalive_scan_deadline = None;
+                self.close_transport();
                 self.pending_disconnect = None;
                 self.drop_unprocessed_requests();
                 self.disconnect_complete = true;
@@ -1908,7 +1899,7 @@ impl EventLoop {
             .unwrap_or_else(|| time::sleep(Duration::MAX).deadline())
     }
 
-    fn close_timed_out_transport(&mut self) {
+    fn close_transport(&mut self) {
         self.network = None;
         self.keepalive_timeout = None;
         self.keepalive_scan_deadline = None;
@@ -1922,7 +1913,7 @@ impl EventLoop {
                 ConnectionError::DisconnectTimeout | ConnectionError::FlushTimeout
             )
         {
-            self.close_timed_out_transport();
+            self.close_transport();
         }
         if let Some(event) = self.state.events.pop_front() {
             self.pending_connection_error = Some(Box::new(error));
@@ -1951,12 +1942,12 @@ impl EventLoop {
             .await;
         if matches!(&batch, Err(error) if matches!(&error.source, StateError::Io(source) if source.kind() == io::ErrorKind::TimedOut))
         {
-            eventloop.close_timed_out_transport();
+            eventloop.close_transport();
         }
         let result = eventloop.complete_network_read(batch).await;
         if matches!(&result, Err(ConnectionError::MqttState(StateError::Io(source))) if source.kind() == io::ErrorKind::TimedOut)
         {
-            eventloop.close_timed_out_transport();
+            eventloop.close_transport();
         }
         result
     }
@@ -2462,6 +2453,10 @@ impl EventLoop {
 
         match self.flush_network().await {
             Ok(()) => {
+                // An immediate DISCONNECT can also arrive in a normal batch.
+                if self.disconnect_complete {
+                    self.close_transport();
+                }
                 for notice in qos0_notices {
                     notice.success(PublishResult::Qos0Flushed);
                 }
@@ -2581,6 +2576,9 @@ impl EventLoop {
         self.requests_rx.gate().terminate();
         self.drop_unprocessed_requests();
         self.save_persisted_session().await?;
+        // Release the transport before waking the ordered waiter, even if
+        // the caller keeps the event loop alive and never polls again.
+        self.close_transport();
         self.disconnect_complete = true;
         #[cfg(feature = "ordered-shutdown")]
         if self.ordered_packet.is_some() {
