@@ -267,6 +267,21 @@
 
 ### Added
 
+- MQTT 5 clients and native wrappers can now defer redirect approval. Rust
+  applications enable the optional `async-redirect` feature to use
+  `RedirectPolicy::new_async`. Wrapper-core enables this feature and adds
+  `RedirectPolicy::Deferred`, and C applications can retain a callback
+  completion and submit a decision from a worker. Pending decisions have
+  individual deadlines and are cancelled on shutdown. Immediate shutdown
+  supersedes ordered shutdown and releases unestablished redirect targets.
+  Session recovery retains its pinned route and identity. These guarantees
+  also apply if the caller drops the poll during approval. With panic unwinding
+  enabled, the Rust client preserves the cancellation outcome even if the
+  decision future panics during cleanup. The wrapper stops counting connection
+  stability when it receives a redirecting DISCONNECT.
+  Existing synchronous registrations and C layouts are unchanged. Exhaustive
+  wrapper-core policy matches need an arm for the new variant.
+
 - Rust v4/v5: Add Postcard and Serde publish/subscribe examples.
 - Rust v4/v5 clients and the MQTT 5 facade: Add `use-rustls-graviola` for
   [Graviola as the Rustls crypto provider](docs/recipes/tls.md#graviola-as-the-rustls-crypto-provider).
@@ -455,7 +470,7 @@
   session reconciliation, temporary restoration and permanent-move ownership.
   Add redacted typed policy failures, selected-reference observations, a finite
   decision budget and a runnable C example. Synchronous callbacks cannot be
-  preempted; deferred decisions and chain-wide deadlines remain outside this API.
+  preempted. There is no chain-wide deadline.
   Native authentication contexts now include effective/broker-assigned client IDs;
   exhaustive Rust context/event/diagnostic literals and error matches need updating.
 - Native wrappers: Complete advanced TLS profiles with ordered Rustls cipher

@@ -1,15 +1,15 @@
-//! Synchronous application redirect decisions with retained credential-free snapshots.
+//! Synchronous and deferred application redirect decisions with retained credential-free snapshots.
 use super::{
-    Arc, ErrorHandle, Mutex, OK, boundary, bytes_from_view, c_void, config_ref, destroy_box,
-    event_ref, ptr, rumqttc_bytes_view_t, rumqttc_config, rumqttc_error, rumqttc_event,
-    rumqttc_string_view_t, rumqttc_tls_profile, string_from_view, struct_size, view_string,
-    write_optional,
+    Arc, CallbackCompletion, ErrorHandle, Mutex, OK, boundary, bytes_from_view, c_void, config_ref,
+    destroy_box, event_ref, ptr, rumqttc_bytes_view_t, rumqttc_callback_completion, rumqttc_config,
+    rumqttc_error, rumqttc_event, rumqttc_string_view_t, rumqttc_tls_profile, string_from_view,
+    struct_size, view_string, write_optional,
 };
 use rumqttc_wrapper_core::{
-    RedirectAuthority, RedirectAuthorityConfig, RedirectClientId,
-    RedirectDecisionFailure as Failure, RedirectPolicy, RedirectRequest, RedirectResponse,
-    RedirectScheme, RedirectSession, RedirectTargetConfig, SecretBytes, TransportConfig,
-    WrapperEvent,
+    AsyncRedirectAuthority, AsyncRedirectAuthorityConfig, RedirectAuthority,
+    RedirectAuthorityConfig, RedirectClientId, RedirectDecisionFailure as Failure, RedirectFuture,
+    RedirectPolicy, RedirectRequest, RedirectResponse, RedirectScheme, RedirectSession,
+    RedirectTargetConfig, SecretBytes, TransportConfig, WrapperEvent,
 };
 use std::time::Duration;
 
@@ -23,6 +23,21 @@ pub struct rumqttc_redirect_vtable_t {
             *const rumqttc_redirect_request,
             *mut rumqttc_redirect_response,
         ) -> u32,
+    >,
+    pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub reserved: [u64; 2],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rumqttc_async_redirect_vtable_t {
+    pub struct_size: u32,
+    pub decide: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const rumqttc_redirect_request,
+            *mut rumqttc_redirect_response,
+            *mut rumqttc_callback_completion,
+        ),
     >,
     pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
     pub reserved: [u64; 2],
@@ -52,16 +67,38 @@ pub struct rumqttc_redirect_reference_t {
     pub reserved: [u64; 2],
 }
 pub struct rumqttc_redirect_registration {
-    config: RedirectAuthorityConfig,
+    policy: RedirectPolicy,
 }
 pub struct rumqttc_redirect_request {
     inner: Arc<RedirectRequest>,
 }
+enum Delivery {
+    Synchronous,
+    Pending(tokio::sync::oneshot::Sender<Result<RedirectResponse, Failure>>),
+    Completed,
+}
+
 struct ResponseState {
+    delivery: Delivery,
     response: RedirectResponse,
     failure: Option<Failure>,
 }
-/// Borrowed only while the callback is active. No retain or deferred completion operation.
+impl ResponseState {
+    fn ensure_active(&self) -> Result<(), ErrorHandle> {
+        match &self.delivery {
+            Delivery::Synchronous => Ok(()),
+            Delivery::Pending(sender)
+                if !sender.is_closed()
+                    && std::time::Instant::now() < self.response.request().deadline =>
+            {
+                Ok(())
+            }
+            _ => Err(ErrorHandle::state("redirect decision is no longer pending")),
+        }
+    }
+}
+
+/// Borrowed from the synchronous invocation or the deferred completion handle.
 pub struct rumqttc_redirect_response {
     inner: Mutex<ResponseState>,
 }
@@ -69,18 +106,38 @@ struct Owner {
     vtable: rumqttc_redirect_vtable_t,
     data: usize,
 }
-// Only the host dereferences its pointer; registrations require thread-safe callbacks/destruction.
-unsafe impl Send for Owner {}
-unsafe impl Sync for Owner {}
+
 impl Drop for Owner {
     fn drop(&mut self) {
         unsafe { self.vtable.destroy.expect("validated destructor")(self.data as *mut c_void) };
     }
 }
+
+fn validate_registration(
+    callbacks_present: bool,
+    reserved: [u64; 2],
+    max_attempts: u32,
+    decision_timeout_ms: u64,
+) -> Result<Duration, ErrorHandle> {
+    let timeout = Duration::from_millis(decision_timeout_ms);
+    if !callbacks_present
+        || reserved != [0; 2]
+        || max_attempts == 0
+        || timeout.is_zero()
+        || std::time::Instant::now().checked_add(timeout).is_none()
+    {
+        return Err(ErrorHandle::argument(
+            "invalid redirect registration or bounds",
+        ));
+    }
+    Ok(timeout)
+}
+
 impl RedirectAuthority for Owner {
     fn decide(&self, request: Arc<RedirectRequest>) -> Result<RedirectResponse, Failure> {
         let mut response = rumqttc_redirect_response {
             inner: Mutex::new(ResponseState {
+                delivery: Delivery::Synchronous,
                 response: RedirectResponse::reject(request.clone()),
                 failure: None,
             }),
@@ -121,18 +178,12 @@ pub unsafe extern "C" fn rumqttc_redirect_registration_new(
             return Err(ErrorHandle::argument("redirect vtable is too small"));
         }
         let vtable = unsafe { *vtable };
-        let timeout = Duration::from_millis(decision_timeout_ms);
-        if vtable.reserved != [0; 2]
-            || vtable.decide.is_none()
-            || vtable.destroy.is_none()
-            || max_attempts == 0
-            || timeout.is_zero()
-            || std::time::Instant::now().checked_add(timeout).is_none()
-        {
-            return Err(ErrorHandle::argument(
-                "invalid redirect registration or bounds",
-            ));
-        }
+        let timeout = validate_registration(
+            vtable.decide.is_some() && vtable.destroy.is_some(),
+            vtable.reserved,
+            max_attempts,
+            decision_timeout_ms,
+        )?;
         // Ownership transfers only after all fallible input validation succeeds.
         let config = RedirectAuthorityConfig {
             authority: Arc::new(Owner {
@@ -142,7 +193,143 @@ pub unsafe extern "C" fn rumqttc_redirect_registration_new(
             max_attempts: max_attempts as usize,
             decision_timeout: timeout,
         };
-        unsafe { *out = Box::into_raw(Box::new(rumqttc_redirect_registration { config })) };
+        unsafe {
+            *out = Box::into_raw(Box::new(rumqttc_redirect_registration {
+                policy: RedirectPolicy::Application(config),
+            }));
+        }
+        Ok(())
+    })
+}
+
+struct AsyncOwner {
+    vtable: rumqttc_async_redirect_vtable_t,
+    data: usize,
+}
+
+impl Drop for AsyncOwner {
+    fn drop(&mut self) {
+        unsafe { self.vtable.destroy.expect("validated destructor")(self.data as *mut c_void) };
+    }
+}
+
+struct Deferred(Arc<AsyncOwner>);
+
+// Only host handles own the sender. Releasing the last outstanding handle
+// abandons the decision immediately. Dropping the native future closes the receiver.
+pub(super) struct RedirectCompletion {
+    _owner: Arc<AsyncOwner>,
+    request: rumqttc_redirect_request,
+    response: rumqttc_redirect_response,
+}
+
+impl AsyncRedirectAuthority for Deferred {
+    fn decide(&self, request: Arc<RedirectRequest>) -> RedirectFuture {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let operation = Arc::new(RedirectCompletion {
+            _owner: Arc::clone(&self.0),
+            request: rumqttc_redirect_request {
+                inner: Arc::clone(&request),
+            },
+            response: rumqttc_redirect_response {
+                inner: Mutex::new(ResponseState {
+                    delivery: Delivery::Pending(sender),
+                    response: RedirectResponse::reject(request),
+                    failure: None,
+                }),
+            },
+        });
+        let mut completion = rumqttc_callback_completion {
+            inner: CallbackCompletion::Redirect(Arc::clone(&operation)),
+        };
+        let decide = self.0.vtable.decide.expect("validated callback");
+        unsafe {
+            decide(
+                self.0.data as *mut c_void,
+                &raw const operation.request,
+                (&raw const operation.response).cast_mut(),
+                &raw mut completion,
+            );
+        }
+        Box::pin(async move { receiver.await.unwrap_or(Err(Failure::Callback)) })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rumqttc_callback_redirect_complete(
+    completion: *mut rumqttc_callback_completion,
+    status: u32,
+) -> u32 {
+    boundary(ptr::null_mut(), ptr::null_mut(), || {
+        if completion.is_null() {
+            return Err(ErrorHandle::argument("redirect completion is NULL"));
+        }
+        let CallbackCompletion::Redirect(operation) = (unsafe { &(*completion).inner }) else {
+            return Err(ErrorHandle::state("expected a redirect completion"));
+        };
+        let mut state = operation
+            .response
+            .inner
+            .lock()
+            .map_err(|_| ErrorHandle::state("redirect response lock is poisoned"))?;
+        state.ensure_active()?;
+        let Delivery::Pending(sender) = std::mem::replace(&mut state.delivery, Delivery::Completed)
+        else {
+            return Err(ErrorHandle::state("redirect decision already completed"));
+        };
+        let empty = RedirectResponse::reject(Arc::clone(state.response.request()));
+        let response = std::mem::replace(&mut state.response, empty);
+        let failure = state.failure;
+        drop(state);
+        let result = match failure {
+            Some(failure) => Err(failure),
+            None if status == OK => Ok(response),
+            None => Err(Failure::Callback),
+        };
+        sender
+            .send(result)
+            .map_err(|_| ErrorHandle::state("redirect decision cancelled"))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rumqttc_async_redirect_registration_new(
+    vtable: *const rumqttc_async_redirect_vtable_t,
+    data: *mut c_void,
+    max_attempts: u32,
+    decision_timeout_ms: u64,
+    out: *mut *mut rumqttc_redirect_registration,
+    error_out: *mut *mut rumqttc_error,
+) -> u32 {
+    unsafe { write_optional(out, ptr::null_mut()) };
+    boundary(error_out, ptr::null_mut(), || {
+        if vtable.is_null() || out.is_null() {
+            return Err(ErrorHandle::argument("redirect vtable or output is NULL"));
+        }
+        if unsafe { (*vtable).struct_size } < struct_size::<rumqttc_async_redirect_vtable_t>() {
+            return Err(ErrorHandle::argument("redirect vtable is too small"));
+        }
+        let vtable = unsafe { *vtable };
+        let timeout = validate_registration(
+            vtable.decide.is_some() && vtable.destroy.is_some(),
+            vtable.reserved,
+            max_attempts,
+            decision_timeout_ms,
+        )?;
+        // Ownership transfers only after all fallible input validation succeeds.
+        let config = AsyncRedirectAuthorityConfig {
+            authority: Arc::new(Deferred(Arc::new(AsyncOwner {
+                vtable,
+                data: data as usize,
+            }))),
+            max_attempts: max_attempts as usize,
+            decision_timeout: timeout,
+        };
+        unsafe {
+            *out = Box::into_raw(Box::new(rumqttc_redirect_registration {
+                policy: RedirectPolicy::Deferred(config),
+            }));
+        }
         Ok(())
     })
 }
@@ -162,7 +349,7 @@ pub unsafe extern "C" fn rumqttc_config_set_v5_redirect_authority(
         if registration.is_null() {
             return Err(ErrorHandle::argument("redirect registration is NULL"));
         }
-        let policy = RedirectPolicy::Application(unsafe { (*registration).config.clone() });
+        let policy = unsafe { (*registration).policy.clone() };
         unsafe { config_ref(config) }?.update_with_error(
             |config| {
                 let rumqttc_wrapper_core::ProtocolConfig::V5(v5) = &mut config.protocol else {
@@ -302,14 +489,16 @@ fn update_response(
         let mut state = unsafe { &(*response).inner }
             .lock()
             .map_err(|_| ErrorHandle::state("redirect response lock is poisoned"))?;
+        state.ensure_active()?;
         let mut proposed = state.response.clone();
         let result = update(&mut proposed);
         if let Err(error) = result {
             state.failure = Some(Failure::InvalidResponse);
             return Err(error);
         }
-        state.response = proposed;
+        let previous = std::mem::replace(&mut state.response, proposed);
         drop(state);
+        drop(previous);
         Ok(())
     })
 }

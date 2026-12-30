@@ -663,6 +663,9 @@ enum PendingServerRedirect {
     HandshakeEvents(RedirectOutcome),
     DrainEvents(RedirectOutcome),
     Checkpoint(RedirectOutcome),
+    // A dropped poll must never restart the callback or dial through a lost decision.
+    #[cfg(feature = "async-redirect")]
+    Interrupted(RedirectOutcome),
 }
 
 /// Eventloop with all the state of a connection
@@ -753,6 +756,11 @@ pub struct EventLoop {
     /// Connection error retained until queued broker and authentication events are delivered.
     pending_connection_error: Option<Box<ConnectionError>>,
     pending_redirect_shutdown: bool,
+    // Wake deferred policies without draining unrelated controls or freeing queue capacity.
+    #[cfg(feature = "async-redirect")]
+    pub(crate) redirect_shutdown: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "async-redirect")]
+    redirect_disconnect_observer: Option<Box<dyn Fn() + Send + Sync>>,
     redirect_attempts: usize,
     redirect_selected_reference: Option<String>,
     redirect_visited: Vec<String>,
@@ -881,6 +889,18 @@ impl EventLoop {
     pub fn set_connection_observation(&mut self, observation: crate::ConnectionObservation) {
         self.connection_observation = Some(observation);
         self.observe_configuration_route();
+    }
+
+    /// Notify a managed driver of a redirecting DISCONNECT before persistence,
+    /// queued event delivery or policy approval can suspend the native poll.
+    /// The observer must return promptly and must not reenter the event loop.
+    #[cfg(feature = "async-redirect")]
+    #[doc(hidden)]
+    pub fn set_redirect_disconnect_observer(
+        &mut self,
+        observer: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.redirect_disconnect_observer = Some(Box::new(observer));
     }
 
     fn observe_configuration_route(&self) {
@@ -1204,6 +1224,10 @@ impl EventLoop {
             pending_server_redirect: None,
             pending_connection_error: None,
             pending_redirect_shutdown: false,
+            #[cfg(feature = "async-redirect")]
+            redirect_shutdown: Arc::default(),
+            #[cfg(feature = "async-redirect")]
+            redirect_disconnect_observer: None,
             redirect_attempts: 0,
             redirect_selected_reference: None,
             redirect_visited: Vec::new(),
@@ -2230,6 +2254,12 @@ impl EventLoop {
 
     async fn complete_failed_read_batch(&mut self, error: ReadBatchError) -> ConnectionError {
         let ReadBatchError { source, notices } = error;
+        #[cfg(feature = "async-redirect")]
+        if matches!(source, StateError::ServerRedirect(_))
+            && let Some(observer) = &self.redirect_disconnect_observer
+        {
+            observer();
+        }
         if notices.is_empty() {
             return ConnectionError::MqttState(source);
         }
@@ -2307,7 +2337,7 @@ impl EventLoop {
         requested
     }
 
-    fn immediate_disconnect_requested(&self) -> bool {
+    fn drain_immediate_disconnects(&self) -> bool {
         let mut requested = false;
         for envelope in self.immediate_disconnect_rx.drain() {
             debug_assert!(matches!(envelope.request, Request::DisconnectNow(_)));
@@ -2318,9 +2348,8 @@ impl EventLoop {
 
     fn redirect_shutdown_requested(&mut self) -> bool {
         self.finish_deferred_control_snapshot();
-        let graceful = self.graceful_disconnect_requested();
-        let immediate = self.immediate_disconnect_requested();
-        graceful || immediate
+        // Ordered cleanup must still be able to identify an immediate override.
+        self.graceful_disconnect_requested() || !self.immediate_disconnect_rx.is_empty()
     }
 
     fn finish_redirect_controls(&mut self, session_resumed: bool) {
@@ -2341,8 +2370,30 @@ impl EventLoop {
     }
 
     fn finish_redirected_shutdown(&mut self) -> ConnectionError {
+        #[cfg(feature = "ordered-shutdown")]
+        {
+            // Close the admission race before draining the priority lane.
+            self.requests_rx.gate().terminate();
+            if self.requests_rx.gate().has_fence() {
+                return crate::DisconnectNoticeError::Redirected.into();
+            }
+        }
+        self.drain_immediate_disconnects();
         self.pending_redirect_shutdown = false;
         self.pending_disconnect = None;
+        // This path also handles a queued handshake redirect outside establish_connection.
+        // Release an unestablished target before discarding the restored origin's work.
+        if self
+            .active_redirect
+            .as_ref()
+            .is_some_and(|active| !active.established)
+        {
+            if let Err(error) = self.rollback_redirect() {
+                log::warn!("failed to restore the redirect origin during shutdown: {error}");
+            }
+        } else {
+            self.observe_configuration_route();
+        }
         self.drop_unprocessed_requests();
         self.disconnect_complete = true;
         ConnectionError::RequestsDone
@@ -2641,10 +2692,95 @@ impl EventLoop {
         Ok(endpoint)
     }
 
+    // Existing synchronous policy tests also assert that this path never yields.
+    #[cfg(all(test, feature = "async-redirect"))]
     fn handle_redirect_outcome(
         &mut self,
         outcome: RedirectOutcome,
     ) -> Result<Event, ConnectionError> {
+        self.decide_redirect(outcome)
+            .now_or_never()
+            .expect("synchronous redirect")
+    }
+
+    #[cfg(feature = "async-redirect")]
+    async fn wait_for_redirect(
+        &mut self,
+        deadline: std::time::Instant,
+        mut future: crate::redirect::RedirectFuture,
+    ) -> crate::RedirectPolicyResult {
+        use crate::RedirectPolicyFailure as Failure;
+        // The public deadline and the C ABI use the monotonic system clock. Tokio
+        // can have a different epoch when its clock is paused or advanced.
+        let timeout = time::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        tokio::pin!(timeout);
+        #[cfg(feature = "session-recovery")]
+        let recovery = Self::redirect_recovery_requested(Arc::clone(&self.recovery));
+        #[cfg(not(feature = "session-recovery"))]
+        let recovery = std::future::pending::<()>();
+        tokio::pin!(recovery);
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(Failure::Timeout.into());
+            }
+            select! {
+                biased;
+                () = &mut timeout => return Err(Failure::Timeout.into()),
+                // Wake without consuming the immediate request. The ordered fence
+                // must see it when resolving the notice and tracked operations.
+                () = self.redirect_shutdown.notified() => {
+                    #[cfg(feature = "ordered-shutdown")]
+                    if self.requests_rx.gate().has_fence() {
+                        return Err(Failure::Callback.into());
+                    }
+                    if self.redirect_shutdown_requested() {
+                        self.pending_redirect_shutdown = true;
+                        return Err(Failure::Callback.into());
+                    }
+                }
+                () = &mut recovery => return Err(Failure::Callback.into()),
+                result = &mut future => {
+                    if std::time::Instant::now() >= deadline || Instant::now() >= timeout.deadline() {
+                        return Err(Failure::Timeout.into());
+                    }
+                    let mut decision = result?;
+                    if let RedirectDecision::Follow(profile) = &mut decision {
+                        profile.limit_deadline(deadline);
+                    }
+                    return Ok(decision);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "session-recovery", feature = "async-redirect"))]
+    async fn redirect_recovery_requested(
+        gate: Arc<rumqttc_core::session_recovery::SessionRecoveryGate>,
+    ) {
+        // Register before checking the gate so admission cannot race the wait.
+        let changed = gate.changed();
+        tokio::pin!(changed);
+        poll_fn(|cx| {
+            if changed.as_mut().poll(cx).is_ready() || gate.requested() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    fn begin_redirect(
+        &mut self,
+        outcome: RedirectOutcome,
+    ) -> Result<
+        (
+            RedirectOutcome,
+            Vec<crate::RedirectReference>,
+            crate::redirect::PolicyWork,
+        ),
+        ConnectionError,
+    > {
         self.observe_redirect_transition();
         self.last_redirect_diagnostics = None;
         self.redirect_selected_reference = None;
@@ -2683,7 +2819,59 @@ impl EventLoop {
             clean_start: self.options.clean_start(),
             session_expiry_interval: self.options.session_expiry_interval(),
         };
-        let decision = policy.decide(&context);
+        let work = policy.decide(&context);
+        Ok((outcome, references, work))
+    }
+
+    #[cfg(not(feature = "async-redirect"))]
+    fn handle_redirect_outcome(
+        &mut self,
+        outcome: RedirectOutcome,
+    ) -> Result<Event, ConnectionError> {
+        let (outcome, references, crate::redirect::PolicyWork::Ready(decision)) =
+            self.begin_redirect(outcome)?;
+        self.finish_redirect_decision(outcome, &references, decision)
+    }
+
+    #[cfg(feature = "async-redirect")]
+    async fn decide_redirect(
+        &mut self,
+        outcome: RedirectOutcome,
+    ) -> Result<Event, ConnectionError> {
+        let (outcome, references, work) = self.begin_redirect(outcome)?;
+        let decision = match work {
+            crate::redirect::PolicyWork::Ready(result) => result,
+            crate::redirect::PolicyWork::Pending { deadline, future } => {
+                self.pending_server_redirect =
+                    Some(PendingServerRedirect::Interrupted(outcome.clone()));
+                let result = self.wait_for_redirect(deadline, future).await;
+                self.pending_server_redirect = None;
+                result
+            }
+        };
+        self.finish_redirect_decision(outcome, &references, decision)
+    }
+
+    #[cfg(all(
+        feature = "async-redirect",
+        any(feature = "ordered-shutdown", feature = "session-recovery")
+    ))]
+    const fn redirect_approval_interrupted(&self) -> bool {
+        matches!(
+            self.pending_server_redirect,
+            Some(PendingServerRedirect::Interrupted(_))
+        )
+    }
+
+    // Admission can outlive the poll waiting for approval. Resolve it before
+    // applying a decision or rolling back a cancelled callback.
+    fn check_redirect_completion(&mut self) -> Result<(), ConnectionError> {
+        #[cfg(all(feature = "async-redirect", feature = "session-recovery"))]
+        if self.recovery.requested() {
+            // Recovery has pinned the current identity, including a temporary target.
+            self.observe_configuration_route();
+            return Err(ConnectionError::SessionRecoveryPending);
+        }
         #[cfg(feature = "ordered-shutdown")]
         if self.requests_rx.gate().has_fence() {
             return Err(crate::DisconnectNoticeError::Redirected.into());
@@ -2691,6 +2879,16 @@ impl EventLoop {
         if self.pending_redirect_shutdown || self.redirect_shutdown_requested() {
             return Err(self.finish_redirected_shutdown());
         }
+        Ok(())
+    }
+
+    fn finish_redirect_decision(
+        &mut self,
+        outcome: RedirectOutcome,
+        references: &[crate::RedirectReference],
+        decision: crate::RedirectPolicyResult,
+    ) -> Result<Event, ConnectionError> {
+        self.check_redirect_completion()?;
         let decision = match decision {
             Ok(decision) => decision,
             Err(error) => {
@@ -2700,13 +2898,13 @@ impl EventLoop {
         let RedirectDecision::Follow(profile) = decision else {
             return Err(self.redirect_failure(outcome, RedirectFailure::Rejected));
         };
-        let endpoint = self.prepare_redirect_target(&outcome, &references, &profile)?;
+        let endpoint = self.prepare_redirect_target(&outcome, references, &profile)?;
         let current_origin_session = self.redirect_origin_session();
         let previous_origin = self
             .active_redirect
             .as_ref()
             .map_or(self.configuration_origin, |active| active.previous_origin);
-        // Snapshotting pending session state is part of the synchronous decision budget.
+        // Snapshotting pending session state is part of the decision budget.
         if let Err(error) = profile.validate(&self.options) {
             return Err(self.redirect_failure(outcome, RedirectFailure::Target(error)));
         }
@@ -2932,6 +3130,13 @@ impl EventLoop {
             }
 
             let error = result.expect_err("an unsuccessful redirect attempt has an error");
+            #[cfg(feature = "session-recovery")]
+            if matches!(&error, ConnectionError::SessionRecoveryPending) {
+                return Err(error);
+            }
+            if matches!(&error, ConnectionError::RequestsDone) {
+                return Err(error);
+            }
             #[cfg(feature = "ordered-shutdown")]
             if matches!(&error, ConnectionError::OrderedDisconnect(_)) {
                 return Err(error);
@@ -3022,11 +3227,21 @@ impl EventLoop {
             match connect(&mut self.options, &mut self.state, connect_deadline).await {
                 Ok(connection) => connection,
                 Err(failure) => {
-                    return self.handle_connect_failure(
+                    let outcome = self.connect_redirect(
                         failure,
                         #[cfg(feature = "tracing")]
                         attempt,
-                    );
+                    )?;
+                    if let Some(event) = self.state.events.pop_front() {
+                        self.observe_redirect_transition();
+                        self.pending_server_redirect =
+                            Some(PendingServerRedirect::HandshakeEvents(outcome));
+                        return Ok(Some(event));
+                    }
+                    #[cfg(feature = "async-redirect")]
+                    return self.decide_redirect(outcome).await.map(Some);
+                    #[cfg(not(feature = "async-redirect"))]
+                    return self.handle_redirect_outcome(outcome).map(Some);
                 }
             };
         self.last_connect_failure_phase = Some(ConnectFailurePhase::MqttHandshake);
@@ -3064,10 +3279,31 @@ impl EventLoop {
             crate::instrumentation::connection_attempt_failed(attempt, "mqtt_handshake", error);
         });
         verification?;
-        if let Some(admission) = &self.publish_admission {
-            admission.install_connack(&connack);
+        self.install_connection(network, &connack, reconciliation);
+
+        #[cfg(feature = "tracing")]
+        {
+            self.telemetry.mark_connection_established();
+            crate::instrumentation::connection_established(
+                attempt,
+                reconciliation.diagnostics(connack.session_present),
+            );
         }
-        self.apply_connack_keep_alive(&connack);
+
+        self.last_connect_failure_phase = None;
+        Ok(None)
+    }
+
+    fn install_connection(
+        &mut self,
+        network: Network,
+        connack: &ConnAck,
+        reconciliation: SessionReconciliation,
+    ) {
+        if let Some(admission) = &self.publish_admission {
+            admission.install_connack(connack);
+        }
+        self.apply_connack_keep_alive(connack);
 
         if !self.broker_only_session_resume {
             self.session_client_id = Some(self.options.client_id());
@@ -3083,30 +3319,20 @@ impl EventLoop {
             self.options.client_id(),
             self.options.session_store_scope().to_owned(),
         );
-        let session_diagnostics = reconciliation.diagnostics(connack.session_present);
-        self.connack_session = Some(session_diagnostics);
+        self.connack_session = Some(reconciliation.diagnostics(connack.session_present));
 
         self.record_established_redirect(reconciliation.resumed_local_session());
 
         if self.keepalive_timeout.is_none() && !self.effective_keep_alive.is_zero() {
             self.keepalive_timeout = Some(Box::pin(time::sleep(self.effective_keep_alive)));
         }
-
-        #[cfg(feature = "tracing")]
-        {
-            self.telemetry.mark_connection_established();
-            crate::instrumentation::connection_established(attempt, session_diagnostics);
-        }
-
-        self.last_connect_failure_phase = None;
-        Ok(None)
     }
 
-    fn handle_connect_failure(
+    fn connect_redirect(
         &mut self,
         failure: ConnectFailure,
         #[cfg(feature = "tracing")] attempt: crate::instrumentation::AttemptContext,
-    ) -> Result<Option<Event>, ConnectionError> {
+    ) -> Result<RedirectOutcome, ConnectionError> {
         self.last_connect_failure_phase = Some(failure.phase);
         #[cfg(feature = "tracing")]
         crate::instrumentation::connection_attempt_failed(
@@ -3121,13 +3347,7 @@ impl EventLoop {
             if self.recovery.requested() {
                 return Err(ConnectionError::SessionRecoveryInvalid);
             }
-            if let Some(event) = self.state.events.pop_front() {
-                self.observe_redirect_transition();
-                self.pending_server_redirect =
-                    Some(PendingServerRedirect::HandshakeEvents(redirect.outcome));
-                return Ok(Some(event));
-            }
-            return self.handle_redirect_outcome(redirect.outcome).map(Some);
+            return Ok(redirect.outcome);
         }
         Err(failure.error)
     }
@@ -3430,13 +3650,15 @@ impl EventLoop {
             );
             self.clean_with_notice_reason(NoticeFailureReason::Redirected);
         }
-        if let Err(error) = self.checkpoint_after_connection_loss().await {
-            self.pending_server_redirect = Some(PendingServerRedirect::Checkpoint(outcome));
-            return Err(error);
-        }
+        self.pending_server_redirect = Some(PendingServerRedirect::Checkpoint(outcome.clone()));
+        self.checkpoint_after_connection_loss().await?;
+        self.pending_server_redirect = None;
         if self.pending_redirect_shutdown {
             return Err(self.finish_redirected_shutdown());
         }
+        #[cfg(feature = "async-redirect")]
+        return self.decide_redirect(outcome).await;
+        #[cfg(not(feature = "async-redirect"))]
         self.handle_redirect_outcome(outcome)
     }
 
@@ -3492,7 +3714,18 @@ impl EventLoop {
                 .expect("pending redirect must be present");
             let (outcome, cleanup_required) = match pending {
                 PendingServerRedirect::HandshakeEvents(outcome) => {
+                    #[cfg(feature = "async-redirect")]
+                    return self.decide_redirect(outcome).await;
+                    #[cfg(not(feature = "async-redirect"))]
                     return self.handle_redirect_outcome(outcome);
+                }
+                #[cfg(feature = "async-redirect")]
+                PendingServerRedirect::Interrupted(outcome) => {
+                    self.check_redirect_completion()?;
+                    return Err(self.redirect_failure(
+                        outcome,
+                        RedirectFailure::Target(crate::RedirectPolicyFailure::Callback.into()),
+                    ));
                 }
                 PendingServerRedirect::DrainEvents(outcome) => (outcome, true),
                 PendingServerRedirect::Checkpoint(outcome) => (outcome, false),
@@ -17200,6 +17433,9 @@ impl EventLoop {
     ///
     /// Cancelling a pending asynchronous reauthentication transition fails the exchange and closes
     /// the connection. Subsequent polls deliver its queued events before the connection error.
+    /// Cancelling a pending asynchronous redirect drops its future. The next poll
+    /// honors admitted shutdown or session recovery. Otherwise it reports a
+    /// redirect callback failure without retrying the decision.
     ///
     /// # Errors
     ///

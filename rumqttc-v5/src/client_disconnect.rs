@@ -42,6 +42,8 @@ impl AsyncClient {
         if let Some(admission) = &self.publish_admission {
             admission.notify_progress();
         }
+        #[cfg(feature = "async-redirect")]
+        self.notify_redirect_shutdown();
         Ok(notice)
     }
     fn try_send_ordered(
@@ -59,6 +61,8 @@ impl AsyncClient {
         if let Some(admission) = &self.publish_admission {
             admission.notify_progress();
         }
+        #[cfg(feature = "async-redirect")]
+        self.notify_redirect_shutdown();
         Ok(notice)
     }
     fn blocking_send_ordered(
@@ -74,6 +78,8 @@ impl AsyncClient {
         if let Some(admission) = &self.publish_admission {
             admission.notify_progress();
         }
+        #[cfg(feature = "async-redirect")]
+        self.notify_redirect_shutdown();
         Ok(notice)
     }
 }

@@ -2257,6 +2257,12 @@
       "expected_shape": "macro_rules ! { ($ name : ident , $ ty : ident , { $ ($ value : literal => $ variant : ident) ,+ $ (,) ? }) => { const fn $ name (value : u8) -> Result <$ ty , Error > { Ok (match value { $ ($ value => $ ty ::$ variant ,) + other => return Err (Error :: InvalidConnectReturnCode (other)) }) } } ; }",
       "rationale": "Generates private MQTT 5 wire reason-code conversions. Existing owned reason enums carry the reviewed values and the generator adds no public declaration.",
       "declarations": []
+    },
+    {
+      "anchor": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::@macro:attribute:struct:derive (Clone , Debug)#macro [cfg (feature = \"async-redirect\")]",
+      "expected_shape": "derive (Clone , Debug) on # [cfg (feature = \"async-redirect\")] # [doc = \" Credential-free input owned by one asynchronous policy invocation.\"] # [derive (Clone , Debug)] pub struct OwnedRedirectContext { pub outcome : RedirectOutcome , pub references : Vec < RedirectReference > , pub attempt : usize , pub client_id : String , pub store_scope : String , pub has_session_store : bool , pub clean_start : bool , pub session_expiry_interval : Option < u32 > , # [doc = \" Absolute deadline for this decision, including target preparation.\"] pub deadline : Instant , }",
+      "rationale": "Clone and Debug apply to owned redirect metadata. The C ABI uses borrowed views and explicit retained handles.",
+      "declarations": []
     }
   ],
   "declarations": [
@@ -8053,6 +8059,7 @@
     {"id": "native-v5|rumqttc_v5::eventloop::EventLoop::retire_session_recovery_transport_with_disconnect#method [cfg (feature = \"session-recovery\")]", "surface": "native-v5", "kind": "method", "shape": "  async fn retire_session_recovery_transport_with_disconnect (& mut self , disconnect : Disconnect ,) -> Result < () , ConnectionError >", "conditions": ["cfg (feature = \"session-recovery\")"], "source": "rumqttc-v5/src/eventloop_recovery.rs"},
     {"id": "native-v5|rumqttc_v5::eventloop::EventLoop::session_recovery_gate#method [cfg (feature = \"session-recovery\")]", "surface": "native-v5", "kind": "method", "shape": "  fn session_recovery_gate (& self) -> Arc < SessionRecoveryGate >", "conditions": ["cfg (feature = \"session-recovery\")"], "source": "rumqttc-v5/src/eventloop_recovery.rs"},
     {"id": "native-v5|rumqttc_v5::eventloop::EventLoop::set_connection_observation#method", "surface": "native-v5", "kind": "method", "shape": "  fn set_connection_observation (& mut self , observation : crate :: ConnectionObservation)", "conditions": [], "source": "rumqttc-v5/src/eventloop.rs"},
+    {"id": "native-v5|rumqttc_v5::eventloop::EventLoop::set_redirect_disconnect_observer#method [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "method", "shape": "  fn set_redirect_disconnect_observer (& mut self , observer : impl Fn () + Send + Sync + 'static ,)", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/eventloop.rs"},
     {"id": "native-v5|rumqttc_v5::eventloop::EventLoop::state#field", "surface": "native-v5", "kind": "field", "shape": "4: MqttState", "conditions": [], "source": "rumqttc-v5/src/eventloop.rs"},
     {"id": "native-v5|rumqttc_v5::eventloop::EventLoop::take_connection_failure_packet#method", "surface": "native-v5", "kind": "method", "shape": "  const fn take_connection_failure_packet (& mut self) -> Option < Packet >", "conditions": [], "source": "rumqttc-v5/src/eventloop.rs"},
     {"id": "native-v5|rumqttc_v5::eventloop::EventLoop::take_last_redirect_diagnostics#method", "surface": "native-v5", "kind": "method", "shape": "  const fn take_last_redirect_diagnostics (& mut self) -> Option < RedirectDiagnostics >", "conditions": [], "source": "rumqttc-v5/src/eventloop.rs"},
@@ -8679,7 +8686,42 @@
     {"id": "native-v5|rumqttc_v5::transport::Transport::wss_with_config#method [cfg (all (feature = \"custom-tls\" , feature = \"websocket\")) && cfg_attr (docsrs , doc (cfg (all (feature = \"custom-tls\" , feature = \"websocket\"))))]", "surface": "native-v5", "kind": "method", "shape": "  const fn wss_with_config (tls_config : TlsConfiguration) -> Self", "conditions": ["cfg (all (feature = \"custom-tls\" , feature = \"websocket\"))", "cfg_attr (docsrs , doc (cfg (all (feature = \"custom-tls\" , feature = \"websocket\"))))"], "source": "rumqttc-v5/src/transport.rs"},
     {"id": "native-v5|rumqttc_v5::transport::Transport::wss_with_default_config#method [cfg (all (feature = \"use-rustls-no-provider\" , feature = \"websocket\")) && cfg_attr (docsrs , doc (cfg (all (feature = \"use-rustls-no-provider\" , feature = \"websocket\"))))]", "surface": "native-v5", "kind": "method", "shape": "  fn wss_with_default_config () -> Self", "conditions": ["cfg (all (feature = \"use-rustls-no-provider\" , feature = \"websocket\"))", "cfg_attr (docsrs , doc (cfg (all (feature = \"use-rustls-no-provider\" , feature = \"websocket\"))))"], "source": "rumqttc-v5/src/transport.rs"},
     {"id": "native-v5|rumqttc_v5::websockets::@use:rumqttc_core::UrlError#reexport [cfg (feature = \"websocket\")]", "surface": "native-v5", "kind": "reexport", "shape": "use rumqttc_core::UrlError", "conditions": ["cfg (feature = \"websocket\")"], "source": "rumqttc-v5/src/websockets.rs"},
-    {"id": "native-v5|rumqttc_v5::websockets::@use:rumqttc_core::ValidationError#reexport [cfg (feature = \"websocket\")]", "surface": "native-v5", "kind": "reexport", "shape": "use rumqttc_core::ValidationError", "conditions": ["cfg (feature = \"websocket\")"], "source": "rumqttc-v5/src/websockets.rs"}
+    {"id": "native-v5|rumqttc_v5::websockets::@use:rumqttc_core::ValidationError#reexport [cfg (feature = \"websocket\")]", "surface": "native-v5", "kind": "reexport", "shape": "use rumqttc_core::ValidationError", "conditions": ["cfg (feature = \"websocket\")"], "source": "rumqttc-v5/src/websockets.rs"},
+    {"id": "core|rumqttc_wrapper_core::@use:redirect::AsyncRedirectAuthority#reexport", "surface": "core", "kind": "reexport", "shape": "use redirect::AsyncRedirectAuthority", "conditions": [], "source": "native-wrappers/wrapper-core/src/lib.rs"},
+    {"id": "core|rumqttc_wrapper_core::@use:redirect::AsyncRedirectAuthorityConfig#reexport", "surface": "core", "kind": "reexport", "shape": "use redirect::AsyncRedirectAuthorityConfig", "conditions": [], "source": "native-wrappers/wrapper-core/src/lib.rs"},
+    {"id": "core|rumqttc_wrapper_core::@use:redirect::RedirectFuture#reexport", "surface": "core", "kind": "reexport", "shape": "use redirect::RedirectFuture", "conditions": [], "source": "native-wrappers/wrapper-core/src/lib.rs"},
+    {"id": "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthority#trait", "surface": "core", "kind": "trait", "shape": " AsyncRedirectAuthority  Send + Sync + 'static", "conditions": [], "source": "native-wrappers/wrapper-core/src/redirect.rs"},
+    {"id": "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthority::decide#trait_method", "surface": "core", "kind": "trait_method", "shape": "fn decide (& self , request : Arc < RedirectRequest >) -> RedirectFuture default=false", "conditions": [], "source": "native-wrappers/wrapper-core/src/redirect.rs"},
+    {"id": "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig#struct", "surface": "core", "kind": "struct", "shape": " struct AsyncRedirectAuthorityConfig  form=named private_fields=none", "conditions": [], "source": "native-wrappers/wrapper-core/src/redirect.rs"},
+    {"id": "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig::authority#field", "surface": "core", "kind": "field", "shape": "0: Arc < dyn AsyncRedirectAuthority >", "conditions": [], "source": "native-wrappers/wrapper-core/src/redirect.rs"},
+    {"id": "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig::decision_timeout#field", "surface": "core", "kind": "field", "shape": "2: std :: time :: Duration", "conditions": [], "source": "native-wrappers/wrapper-core/src/redirect.rs"},
+    {"id": "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig::max_attempts#field", "surface": "core", "kind": "field", "shape": "1: usize", "conditions": [], "source": "native-wrappers/wrapper-core/src/redirect.rs"},
+    {"id": "core|rumqttc_wrapper_core::redirect::RedirectFuture#alias", "surface": "core", "kind": "alias", "shape": "type RedirectFuture = Pin < Box < dyn Future < Output = Result < RedirectResponse , RedirectDecisionFailure > > + Send + 'static > , >", "conditions": [], "source": "native-wrappers/wrapper-core/src/redirect.rs"},
+    {"id": "core|rumqttc_wrapper_core::redirect::RedirectPolicy::Deferred#variant", "surface": "core", "kind": "variant", "shape": "3: Deferred(::AsyncRedirectAuthorityConfig) = ", "conditions": [], "source": "native-wrappers/wrapper-core/src/redirect.rs"},
+    {"id": "c|rumqttc_c::ffi::redirect::@use:super::rumqttc_callback_completion#reexport", "surface": "c", "kind": "reexport", "shape": "use super::rumqttc_callback_completion visibility=private", "conditions": [], "source": "native-wrappers/c/src/redirect.rs"},
+    {"id": "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_registration_new#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_async_redirect_registration_new (vtable : * const rumqttc_async_redirect_vtable_t , data : * mut c_void , max_attempts : u32 , decision_timeout_ms : u64 , out : * mut * mut rumqttc_redirect_registration , error_out : * mut * mut rumqttc_error ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/redirect.rs"},
+    {"id": "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_vtable_t#struct", "surface": "c", "kind": "struct", "shape": "repr (C) struct rumqttc_async_redirect_vtable_t  form=named private_fields=none", "conditions": [], "source": "native-wrappers/c/src/redirect.rs"},
+    {"id": "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_vtable_t::decide#field", "surface": "c", "kind": "field", "shape": "1: Option < unsafe extern \"C\" fn (* mut c_void , * const rumqttc_redirect_request , * mut rumqttc_redirect_response , * mut rumqttc_callback_completion ,) , >", "conditions": [], "source": "native-wrappers/c/src/redirect.rs"},
+    {"id": "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_vtable_t::destroy#field", "surface": "c", "kind": "field", "shape": "2: Option < unsafe extern \"C\" fn (* mut c_void) >", "conditions": [], "source": "native-wrappers/c/src/redirect.rs"},
+    {"id": "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_vtable_t::reserved#field", "surface": "c", "kind": "field", "shape": "3: [u64 ; 2]", "conditions": [], "source": "native-wrappers/c/src/redirect.rs"},
+    {"id": "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_vtable_t::struct_size#field", "surface": "c", "kind": "field", "shape": "0: u32", "conditions": [], "source": "native-wrappers/c/src/redirect.rs"},
+    {"id": "c|rumqttc_c::ffi::redirect::rumqttc_callback_redirect_complete#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_callback_redirect_complete (completion : * mut rumqttc_callback_completion , status : u32 ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::@use:std::future::Future#reexport [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "reexport", "shape": "use std::future::Future visibility=private", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::@use:std::time::Duration#reexport [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "reexport", "shape": "use std::time::Duration visibility=private", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::@use:std::time::Instant#reexport [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "reexport", "shape": "use std::time::Instant visibility=private", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext#struct [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "struct", "shape": " struct OwnedRedirectContext  form=named private_fields=none", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::@macro:attribute:struct:derive (Clone , Debug)#macro [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "macro", "shape": "derive (Clone , Debug) on # [cfg (feature = \"async-redirect\")] # [doc = \" Credential-free input owned by one asynchronous policy invocation.\"] # [derive (Clone , Debug)] pub struct OwnedRedirectContext { pub outcome : RedirectOutcome , pub references : Vec < RedirectReference > , pub attempt : usize , pub client_id : String , pub store_scope : String , pub has_session_store : bool , pub clean_start : bool , pub session_expiry_interval : Option < u32 > , # [doc = \" Absolute deadline for this decision, including target preparation.\"] pub deadline : Instant , }", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::as_context#method [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "method", "shape": "  fn as_context (& self) -> RedirectContext < '_ >", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::attempt#field [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "field", "shape": "2: usize", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::clean_start#field [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "field", "shape": "6: bool", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::client_id#field [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "field", "shape": "3: String", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::deadline#field [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "field", "shape": "8: Instant", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::has_session_store#field [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "field", "shape": "5: bool", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::outcome#field [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "field", "shape": "0: RedirectOutcome", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::references#field [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "field", "shape": "1: Vec < RedirectReference >", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::session_expiry_interval#field [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "field", "shape": "7: Option < u32 >", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::store_scope#field [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "field", "shape": "4: String", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"},
+    {"id": "native-v5|rumqttc_v5::redirect::RedirectPolicy::new_async#method [cfg (feature = \"async-redirect\")]", "surface": "native-v5", "kind": "method", "shape": "  fn new_async < F , Fut > (max_attempts : NonZeroUsize , timeout : Duration , handler : F ,) -> Result < Self , RedirectPolicyFailure > where F : Fn (OwnedRedirectContext) -> Fut + Send + Sync + 'static , Fut : Future < Output = RedirectPolicyResult > + Send + 'static ,", "conditions": ["cfg (feature = \"async-redirect\")"], "source": "rumqttc-v5/src/redirect.rs"}
   ],
   "decisions": [
     {
@@ -10542,7 +10584,10 @@
         "native-v5|rumqttc_v5::eventloop::@use:crate::RedirectOutcome#reexport",
         "native-v5|rumqttc_v5::eventloop::@use:crate::RedirectReason#reexport",
         "native-v5|rumqttc_v5::eventloop::@use:super::Outgoing#reexport",
-        "native-v5|rumqttc_v5::proxy::@use:rumqttc_core::Proxy#reexport [cfg (any (feature = \"http-proxy\" , feature = \"socks-proxy\"))]"
+        "native-v5|rumqttc_v5::proxy::@use:rumqttc_core::Proxy#reexport [cfg (any (feature = \"http-proxy\" , feature = \"socks-proxy\"))]",
+        "native-v5|rumqttc_v5::redirect::@use:std::future::Future#reexport [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::@use:std::time::Duration#reexport [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::@use:std::time::Instant#reexport [cfg (feature = \"async-redirect\")]"
       ],
       "targets": [],
       "disposition": "not_applicable",
@@ -11000,7 +11045,8 @@
         "c|rumqttc_c::ffi::websocket::@use:super::rumqttc_callback_completion#reexport",
         "c|rumqttc_c::ffi::websocket::@use:super::rumqttc_config#reexport",
         "c|rumqttc_c::ffi::websocket::@use:super::rumqttc_error#reexport",
-        "c|rumqttc_c::ffi::websocket::@use:super::rumqttc_string_view_t#reexport"
+        "c|rumqttc_c::ffi::websocket::@use:super::rumqttc_string_view_t#reexport",
+        "c|rumqttc_c::ffi::redirect::@use:super::rumqttc_callback_completion#reexport"
       ],
       "targets": [],
       "disposition": "not_applicable",
@@ -23169,7 +23215,8 @@
         "native-v5|rumqttc_v5::state::OutboundDiagnostics::@macro:attribute:struct:derive (Clone , Debug , PartialEq , Eq)#macro",
         "native-v5|rumqttc_v5::state::ProtocolViolation::@macro:attribute:enum:derive (Clone , Copy , Debug , Eq , PartialEq , thiserror :: Error)#macro",
         "native-v5|rumqttc_v5::state::StateError::@macro:attribute:enum:derive (Debug , thiserror :: Error)#macro",
-        "native-v5|rumqttc_v5::transport::Transport::@macro:attribute:enum:derive (Clone)#macro"
+        "native-v5|rumqttc_v5::transport::Transport::@macro:attribute:enum:derive (Clone)#macro",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::@macro:attribute:struct:derive (Clone , Debug)#macro [cfg (feature = \"async-redirect\")]"
       ],
       "targets": [],
       "disposition": "not_applicable",
@@ -23267,6 +23314,90 @@
       "restrictions": "Rust codec implementation detail.",
       "evidence": [],
       "validation_limits": "Declaration discovery covers the macro inputs and reviewed private outputs."
+    },
+    {
+      "id": "native-v5.deferred-redirect",
+      "boundary": "native-to-core",
+      "sources": [
+        "native-v5|rumqttc_v5::eventloop::EventLoop::set_redirect_disconnect_observer#method [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext#struct [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::as_context#method [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::attempt#field [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::clean_start#field [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::client_id#field [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::deadline#field [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::has_session_store#field [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::outcome#field [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::references#field [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::session_expiry_interval#field [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::OwnedRedirectContext::store_scope#field [cfg (feature = \"async-redirect\")]",
+        "native-v5|rumqttc_v5::redirect::RedirectPolicy::new_async#method [cfg (feature = \"async-redirect\")]"
+      ],
+      "targets": [
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthority#trait",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthority::decide#trait_method",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig#struct",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig::authority#field",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig::decision_timeout#field",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig::max_attempts#field",
+        "core|rumqttc_wrapper_core::redirect::RedirectFuture#alias",
+        "core|rumqttc_wrapper_core::redirect::RedirectPolicy::Deferred#variant",
+        "core|rumqttc_wrapper_core::redirect::RedirectRequest#struct"
+      ],
+      "disposition": "partial",
+      "rationale": "The asynchronous policy receives a bounded request snapshot and supplies a single decision before the native deadline. The driver ends reconnect stability accounting on a redirecting DISCONNECT before persistence or approval can suspend polling.",
+      "restrictions": "The wrapper uses store, clean start and expiry metadata internally to validate scoped reuse. It exposes only the effective client ID and scope alongside the advertised references, source, reason, attempt and deadline.",
+      "evidence": [
+        {
+          "path": "native-wrappers/wrapper-core/tests/redirect_policy.rs",
+          "symbol": "deferred_disconnect_does_not_replenish_the_retry_budget"
+        },
+        {
+          "path": "native-wrappers/wrapper-core/tests/redirect_policy.rs",
+          "symbol": "deferred_policy_failures_are_typed_and_redacted"
+        },
+        {
+          "path": "native-wrappers/wrapper-core/tests/redirect_policy.rs",
+          "symbol": "deferred_nested_redirect_restores_origin_and_releases_target_leases"
+        }
+      ],
+      "validation_limits": "Native deadline and shutdown cases are covered by rumqttc-v5/tests/async_redirect.rs."
+    },
+    {
+      "id": "core.deferred-redirect",
+      "boundary": "core-to-c",
+      "sources": [
+        "core|rumqttc_wrapper_core::@use:redirect::AsyncRedirectAuthority#reexport",
+        "core|rumqttc_wrapper_core::@use:redirect::AsyncRedirectAuthorityConfig#reexport",
+        "core|rumqttc_wrapper_core::@use:redirect::RedirectFuture#reexport",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthority#trait",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthority::decide#trait_method",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig#struct",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig::authority#field",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig::decision_timeout#field",
+        "core|rumqttc_wrapper_core::redirect::AsyncRedirectAuthorityConfig::max_attempts#field",
+        "core|rumqttc_wrapper_core::redirect::RedirectFuture#alias",
+        "core|rumqttc_wrapper_core::redirect::RedirectPolicy::Deferred#variant"
+      ],
+      "targets": [
+        "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_registration_new#function",
+        "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_vtable_t#struct",
+        "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_vtable_t::decide#field",
+        "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_vtable_t::destroy#field",
+        "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_vtable_t::reserved#field",
+        "c|rumqttc_c::ffi::redirect::rumqttc_async_redirect_vtable_t::struct_size#field",
+        "c|rumqttc_c::ffi::redirect::rumqttc_callback_redirect_complete#function"
+      ],
+      "disposition": "partial",
+      "rationale": "Deferred C registrations use the shared callback completion handle. Retaining it extends the bound request, response and host owner through asynchronous work.",
+      "restrictions": "The host must return promptly, complete at most once and release every retained token. Timeouts and shutdown invalidate pending work.",
+      "evidence": [
+        {
+          "path": "native-wrappers/c/tests/native/native_redirect_authority.c",
+          "symbol": "run_case"
+        }
+      ],
+      "validation_limits": "The C fixture checks cross-thread handoff, cancellation, timeout, abandoned work, stale selection and duplicate completion."
     }
   ],
   "capabilities": [

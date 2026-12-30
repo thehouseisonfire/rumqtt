@@ -67,7 +67,8 @@ foreach(example IN LISTS RUMQTTC_C_EXAMPLES)
     target_link_libraries(${target} PRIVATE rumqttc_example_common)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /WX)
-        if(example STREQUAL "tls_profile" OR example STREQUAL "configuration_rotation" OR example STREQUAL "file_session_store")
+        if(example STREQUAL "tls_profile" OR example STREQUAL "configuration_rotation"
+                OR example STREQUAL "file_session_store" OR example STREQUAL "redirect_authority")
             target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
         endif()
         if(example STREQUAL "deferred_admission" OR example STREQUAL "owned_publish_buffer"
@@ -104,6 +105,11 @@ foreach(example IN LISTS RUMQTTC_C_EXAMPLES)
         set_tests_properties(${target} PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endforeach()
+
+add_test(NAME rumqttc-example-redirect-deferred
+    COMMAND "${Python3_EXECUTABLE}" "${BROKER_RUNNER}" --binary $<TARGET_FILE:rumqttc-example-redirect_authority>)
+set_tests_properties(rumqttc-example-redirect-deferred PROPERTIES
+    ENVIRONMENT "RUMQTTC_EXAMPLE_DEFERRED=1" LABELS "native;example;redirect" TIMEOUT 30)
 
 if(OpenSSL_FOUND)
     foreach(signer_example IN ITEMS external_identity external_identity_deferred)

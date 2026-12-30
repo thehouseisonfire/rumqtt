@@ -82,9 +82,10 @@ mod session;
 mod shutdown;
 mod transport;
 pub use redirect::{
-    MAX_REDIRECT_REFERENCES, MAX_REDIRECT_REQUEST_BYTES, MAX_REDIRECT_RESPONSE_BYTES,
-    RedirectAuthority, RedirectAuthorityConfig, RedirectClientId, RedirectDecisionFailure,
-    RedirectEvent, RedirectFailure, RedirectPolicy, RedirectReason, RedirectReference,
+    AsyncRedirectAuthority, AsyncRedirectAuthorityConfig, MAX_REDIRECT_REFERENCES,
+    MAX_REDIRECT_REQUEST_BYTES, MAX_REDIRECT_RESPONSE_BYTES, RedirectAuthority,
+    RedirectAuthorityConfig, RedirectClientId, RedirectDecisionFailure, RedirectEvent,
+    RedirectFailure, RedirectFuture, RedirectPolicy, RedirectReason, RedirectReference,
     RedirectRequest, RedirectResponse, RedirectScheme, RedirectSession, RedirectSource,
     RedirectTargetConfig, SrvFailure, SrvFuture, SrvRecord, SrvResolver, SrvResolverConfig,
 };

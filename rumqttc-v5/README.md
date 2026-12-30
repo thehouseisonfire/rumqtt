@@ -583,6 +583,54 @@ options.set_srv_resolver(SrvResolver::new(|owner| async move {
 }));
 ```
 
+Enable the optional `async-redirect` Cargo feature to use `RedirectPolicy::new_async`.
+The default build omits the deferred policy and its shutdown notifier.
+This example passes each request to a separate task over a bounded channel.
+The task receives an `OwnedRedirectContext` and a single reply sender.
+
+```rust
+# #[cfg(feature = "async-redirect")]
+# {
+use rumqttc::{OwnedRedirectContext, RedirectPolicy, RedirectPolicyFailure, RedirectPolicyResult};
+use std::{num::NonZeroUsize, time::Duration};
+use tokio::sync::{mpsc, oneshot};
+
+type Approval = (OwnedRedirectContext, oneshot::Sender<RedirectPolicyResult>);
+let (tx, mut requests) = mpsc::channel::<Approval>(4);
+let policy = RedirectPolicy::new_async(
+    NonZeroUsize::new(3).unwrap(),
+    Duration::from_secs(5),
+    move |request| {
+        let tx = tx.clone();
+        async move {
+            let (reply, answer) = oneshot::channel();
+            tx.send((request, reply)).await.map_err(|_| RedirectPolicyFailure::Callback)?;
+            answer.await.map_err(|_| RedirectPolicyFailure::Callback)?
+        }
+    },
+).unwrap();
+// Install the policy with options.set_redirect_policy(policy).
+// A separate task reads requests and replies with a decision for that request.
+# }
+```
+
+Each decision gets a fresh absolute deadline covering the callback and profile
+preparation. Keep driving `EventLoop::poll` while the application decides.
+The future runs on the polling task, so its constructor, polls and destructor
+must return promptly. Timeout, admitted shutdown and dropping the enclosing
+poll cancel the future. A worker can check `reply.is_closed()` and must tolerate
+a failed send. Dropping a poll during approval never restarts the decision.
+The next poll honors admitted shutdown or session recovery. Shutdown rolls
+back an unestablished target, while recovery keeps its pinned route and
+identity. Without either request, the next poll reports
+`RedirectPolicyFailure::Callback` through the redirect error. SRV lookups and
+connection attempts retain their own timeouts.
+
+With panic unwinding enabled, a panic while creating, polling or completing
+the decision future produces `RedirectPolicyFailure::Panic`. If the future's
+destructor panics during cancellation, the event loop preserves the original
+timeout, shutdown, recovery or poll cancellation outcome.
+
 An accepted decision yields `Event::Redirect` before the next `poll()` attempts
 the advertised target. Server References accept the MQTT authority forms
 `host`, `host:port`, and bracketed IPv6, plus absolute `mqtt`, `mqtts`, `ws`,

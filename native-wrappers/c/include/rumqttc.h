@@ -2023,9 +2023,9 @@ RUMQTTC_API rumqttc_status_t rumqttc_bytes_copy(rumqttc_bytes_view_t view, uint8
 RUMQTTC_API rumqttc_status_t rumqttc_string_copy(rumqttc_string_view_t view, char *buffer, size_t capacity, size_t *required_out);
 
 /* Application-controlled MQTT 5 redirects. Registrations own user_data only after
- * successful construction and destroy it once after the last config/client owner.
- * decide runs synchronously on the driver and returns RUMQTTC_OK or a failure status.
- * request and response are borrowed during decide. Retain request to inspect it later;
+ * successful construction and destroy it once after the last registration, config, client or retained completion.
+ * The synchronous decide callback runs on the driver and returns RUMQTTC_OK or a failure status.
+ * For synchronous decisions, request and response are borrowed during decide. Retain request to inspect it later;
  * response cannot be retained, destroyed, or completed later. Select using this request
  * (or a retained handle to this same request). Credential/profile setters copy/retain
  * inputs immediately; TLS/WSS requires a TLS profile. Response defaults to rejection.
@@ -2056,6 +2056,19 @@ typedef struct rumqttc_redirect_vtable_t {
   void (*destroy)(void*);
   uint64_t reserved[2];
 } rumqttc_redirect_vtable_t;
+/* For deferred decisions the request and response belong to the completion.
+ * Retain the completion before returning to use either pointer on another thread.
+ * Destroy every retained handle. Releasing the last handle without completion
+ * fails the decision. The registration owner survives while any token exists.
+ * All other callback, validation and target isolation rules above still apply. */
+typedef struct rumqttc_async_redirect_vtable_t {
+    uint32_t struct_size;
+    void (*decide)(void *, const rumqttc_redirect_request_t *, rumqttc_redirect_response_t *,
+                   rumqttc_callback_completion_t *);
+    void (*destroy)(void *);
+    uint64_t reserved[2];
+} rumqttc_async_redirect_vtable_t;
+#define RUMQTTC_ASYNC_REDIRECT_VTABLE_INIT { sizeof(rumqttc_async_redirect_vtable_t), NULL, NULL, {0, 0} }
 typedef struct rumqttc_redirect_request_info_t {
   uint32_t struct_size;
   uint32_t source;
@@ -2109,6 +2122,16 @@ RUMQTTC_API uint32_t rumqttc_redirect_registration_new(const struct rumqttc_redi
                                            uint64_t decision_timeout_ms,
                                            struct rumqttc_redirect_registration_t **out,
                                            struct rumqttc_error_t **error_out);
+
+RUMQTTC_API uint32_t rumqttc_async_redirect_registration_new(const rumqttc_async_redirect_vtable_t *vtable,
+                                                 void *data, uint32_t max_attempts, uint64_t decision_timeout_ms,
+                                                 rumqttc_redirect_registration_t **out, rumqttc_error_t **error_out);
+
+/* Submit the current response once with RUMQTTC_OK, or report callback failure
+ * with a nonzero status. Completion does not consume the retained handle.
+ * Late, duplicate, cancelled or wrong-kind completions return RUMQTTC_INVALID_STATE.
+ * Acceptance only queues the response. The driver still validates the deadline and target. */
+RUMQTTC_API uint32_t rumqttc_callback_redirect_complete(rumqttc_callback_completion_t *completion, uint32_t status);
 
 RUMQTTC_API void rumqttc_redirect_registration_destroy(struct rumqttc_redirect_registration_t *registration);
 

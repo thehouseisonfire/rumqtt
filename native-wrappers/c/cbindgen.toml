@@ -58,6 +58,7 @@ include = [
     "rumqttc_redirect_request",
     "rumqttc_redirect_response",
     "rumqttc_redirect_vtable_t",
+    "rumqttc_async_redirect_vtable_t",
     "rumqttc_redirect_request_info_t",
     "rumqttc_redirect_reference_t",
 

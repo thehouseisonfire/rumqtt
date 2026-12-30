@@ -1,7 +1,15 @@
 use std::fmt::{self, Debug, Formatter};
+#[cfg(feature = "async-redirect")]
+use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr};
 use std::num::NonZeroUsize;
+#[cfg(feature = "async-redirect")]
+use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(feature = "async-redirect")]
+use std::task::{Context, Poll};
+#[cfg(feature = "async-redirect")]
+use std::time::{Duration, Instant};
 
 use crate::{
     Broker, ConnectAuth, MqttOptions, SessionStore, SrvLookupError, Transport,
@@ -868,11 +876,16 @@ impl RedirectTargetProfile {
         self
     }
 
-    /// Reject this decision if its original synchronous budget expires before application.
+    /// Reject this decision if its original decision budget expires before application.
     #[must_use]
     pub const fn decision_deadline(mut self, deadline: std::time::Instant) -> Self {
         self.decision_deadline = Some(deadline);
         self
+    }
+
+    #[cfg(feature = "async-redirect")]
+    pub(crate) fn limit_deadline(&mut self, deadline: Instant) {
+        self.decision_deadline = Some(self.decision_deadline.map_or(deadline, |d| d.min(deadline)));
     }
 
     pub(crate) fn validate(&self, options: &MqttOptions) -> Result<(), RedirectTargetError> {
@@ -1006,7 +1019,84 @@ impl RedirectDecision {
 }
 
 pub type RedirectPolicyResult = Result<RedirectDecision, RedirectTargetError>;
-type RedirectHandler = dyn for<'a> Fn(&RedirectContext<'a>) -> RedirectPolicyResult + Send + Sync;
+#[cfg(feature = "async-redirect")]
+/// Credential-free input owned by one asynchronous policy invocation.
+#[derive(Clone, Debug)]
+pub struct OwnedRedirectContext {
+    pub outcome: RedirectOutcome,
+    pub references: Vec<RedirectReference>,
+    pub attempt: usize,
+    pub client_id: String,
+    pub store_scope: String,
+    pub has_session_store: bool,
+    pub clean_start: bool,
+    pub session_expiry_interval: Option<u32>,
+    /// Absolute deadline for this decision, including target preparation.
+    pub deadline: Instant,
+}
+
+#[cfg(feature = "async-redirect")]
+impl OwnedRedirectContext {
+    /// Borrow the same metadata used by synchronous policies.
+    #[must_use]
+    pub fn as_context(&self) -> RedirectContext<'_> {
+        RedirectContext {
+            outcome: &self.outcome,
+            references: &self.references,
+            attempt: self.attempt,
+            client_id: &self.client_id,
+            store_scope: &self.store_scope,
+            has_session_store: self.has_session_store,
+            clean_start: self.clean_start,
+            session_expiry_interval: self.session_expiry_interval,
+        }
+    }
+}
+
+#[cfg(feature = "async-redirect")]
+type BoxedDecision = Pin<Box<dyn Future<Output = RedirectPolicyResult> + Send>>;
+
+#[cfg(feature = "async-redirect")]
+pub struct RedirectFuture(Option<BoxedDecision>);
+
+#[cfg(feature = "async-redirect")]
+fn guard_redirect_callback<T>(call: impl FnOnce() -> T) -> Result<T, RedirectPolicyFailure> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).map_err(|payload| {
+        // The application can supply a panic payload whose destructor also panics.
+        std::mem::forget(payload);
+        RedirectPolicyFailure::Panic
+    })
+}
+
+#[cfg(feature = "async-redirect")]
+impl Future for RedirectFuture {
+    type Output = RedirectPolicyResult;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let future = self.0.as_mut().expect("decision exists until drop");
+        guard_redirect_callback(|| future.as_mut().poll(cx))?
+    }
+}
+
+#[cfg(feature = "async-redirect")]
+impl Drop for RedirectFuture {
+    fn drop(&mut self) {
+        // Cancellation can drop the enclosing poll without ever polling us again.
+        // A cleanup panic must not replace the reason that cancelled the decision.
+        let _ = guard_redirect_callback(|| drop(self.0.take()));
+    }
+}
+
+type RedirectHandler = dyn Fn(&RedirectContext<'_>) -> PolicyWork + Send + Sync;
+
+pub enum PolicyWork {
+    Ready(RedirectPolicyResult),
+    #[cfg(feature = "async-redirect")]
+    Pending {
+        deadline: Instant,
+        future: RedirectFuture,
+    },
+}
 
 /// Opt-in bounded application policy for MQTT 5 redirects.
 #[derive(Clone)]
@@ -1021,10 +1111,7 @@ impl RedirectPolicy {
     where
         F: for<'a> Fn(&RedirectContext<'a>) -> RedirectDecision + Send + Sync + 'static,
     {
-        Self {
-            max_attempts,
-            handler: Arc::new(move |context| Ok(handler(context))),
-        }
+        Self::try_new(max_attempts, move |context| Ok(handler(context)))
     }
 
     #[must_use]
@@ -1034,8 +1121,62 @@ impl RedirectPolicy {
     {
         Self {
             max_attempts,
-            handler: Arc::new(handler),
+            handler: Arc::new(move |context| PolicyWork::Ready(handler(context))),
         }
+    }
+
+    #[cfg(feature = "async-redirect")]
+    /// Run a fallible, nonblocking policy with a fresh budget for each advertised redirect.
+    ///
+    /// The event loop polls the future directly. Shutdown, timeout or cancellation of
+    /// the enclosing poll drops the future. Detached work must tolerate a closed receiver.
+    /// With panic unwinding enabled, a panic during cancellation preserves the
+    /// cancellation reason. A panic during decision processing reports
+    /// [`RedirectPolicyFailure::Panic`].
+    /// The deadline cannot preempt blocking code. It does not cover SRV or connection attempts.
+    ///
+    /// # Errors
+    /// Returns [`RedirectPolicyFailure::InvalidResponse`] for zero or overflowing timeouts.
+    pub fn new_async<F, Fut>(
+        max_attempts: NonZeroUsize,
+        timeout: Duration,
+        handler: F,
+    ) -> Result<Self, RedirectPolicyFailure>
+    where
+        F: Fn(OwnedRedirectContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = RedirectPolicyResult> + Send + 'static,
+    {
+        use futures_util::FutureExt;
+
+        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
+            return Err(RedirectPolicyFailure::InvalidResponse);
+        }
+        let handler = Arc::new(handler);
+        Ok(Self {
+            max_attempts,
+            handler: Arc::new(move |context| {
+                let Some(deadline) = Instant::now().checked_add(timeout) else {
+                    return PolicyWork::Ready(Err(RedirectPolicyFailure::Timeout.into()));
+                };
+                let request = OwnedRedirectContext {
+                    outcome: context.outcome.clone(),
+                    references: context.references.to_vec(),
+                    attempt: context.attempt,
+                    client_id: context.client_id.to_owned(),
+                    store_scope: context.store_scope.to_owned(),
+                    has_session_store: context.has_session_store,
+                    clean_start: context.clean_start,
+                    session_expiry_interval: context.session_expiry_interval,
+                    deadline,
+                };
+                // Defer the factory until the first guarded poll. Flatten keeps the
+                // handler future alive if its poll panics, so Drop runs separately.
+                let handler = Arc::clone(&handler);
+                let work = futures_util::future::lazy(move |_| handler(request)).flatten();
+                let future = RedirectFuture(Some(Box::pin(work)));
+                PolicyWork::Pending { deadline, future }
+            }),
+        })
     }
 
     #[must_use]
@@ -1043,7 +1184,7 @@ impl RedirectPolicy {
         self.max_attempts
     }
 
-    pub(crate) fn decide(&self, context: &RedirectContext<'_>) -> RedirectPolicyResult {
+    pub(crate) fn decide(&self, context: &RedirectContext<'_>) -> PolicyWork {
         (self.handler)(context)
     }
 }

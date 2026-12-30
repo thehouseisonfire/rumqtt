@@ -408,6 +408,14 @@ static uint32_t coverage_redirect(void *data, const rumqttc_redirect_request_t *
   rumqttc_redirect_request_destroy(retained);
   return RUMQTTC_OK;
 }
+static void coverage_async_redirect(void *data, const rumqttc_redirect_request_t *request,
+                                    rumqttc_redirect_response_t *response, rumqttc_callback_completion_t *token) {
+  (void)data;
+  (void)request;
+  CHECK(rumqttc_redirect_response_reject(response, NULL));
+  CHECK(rumqttc_callback_redirect_complete(token, RUMQTTC_OK));
+}
+
 static void coverage_redirect_authority(void) {
   rumqttc_redirect_vtable_t table = RUMQTTC_REDIRECT_VTABLE_INIT;
   rumqttc_redirect_registration_t *registration = NULL;
@@ -417,6 +425,14 @@ static void coverage_redirect_authority(void) {
   /* ERROR_OUT_SUCCESS: rumqttc_redirect_registration_new */
   CHECK(rumqttc_redirect_registration_new(&table, NULL, 1, 5000, &registration, NULL));
   rumqttc_redirect_registration_t *invalid = NULL;
+  rumqttc_async_redirect_vtable_t async_table = RUMQTTC_ASYNC_REDIRECT_VTABLE_INIT;
+  async_table.decide = coverage_async_redirect;
+  async_table.destroy = coverage_destroy;
+  /* ERROR_OUT_SUCCESS: rumqttc_async_redirect_registration_new */
+  CHECK(rumqttc_async_redirect_registration_new(&async_table, NULL, 1, 5000, &invalid, NULL));
+  rumqttc_redirect_registration_destroy(invalid);
+  /* ERROR_OUT_FAILURE: rumqttc_async_redirect_registration_new */
+  EXPECT_FAILURE(rumqttc_async_redirect_registration_new(&async_table, NULL, 1, 0, &invalid, NULL));
   /* ERROR_OUT_FAILURE: rumqttc_redirect_registration_new */
   EXPECT_FAILURE(rumqttc_redirect_registration_new(&table, NULL, 0, 5000, &invalid, NULL));
   CHECK(rumqttc_config_new(RUMQTTC_PROTOCOL_V5, &config, NULL));

@@ -20,6 +20,7 @@ pub enum RedirectPolicy {
         max_attempts: usize,
         transport: TransportConfig,
     },
+    Deferred(AsyncRedirectAuthorityConfig),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,6 +334,42 @@ impl PartialEq for RedirectAuthorityConfig {
     }
 }
 impl Eq for RedirectAuthorityConfig {}
+
+/// A single asynchronous decision. Dropping the future cancels the request.
+pub type RedirectFuture = Pin<
+    Box<dyn Future<Output = Result<RedirectResponse, RedirectDecisionFailure>> + Send + 'static>,
+>;
+
+/// Per-client serialized authority. Calls may overlap across clients.
+///
+/// Invocation, polling and destruction run on the driver and must never block.
+/// Detached work must own its inputs and tolerate cancellation or timeout.
+pub trait AsyncRedirectAuthority: Send + Sync + 'static {
+    fn decide(&self, request: Arc<RedirectRequest>) -> RedirectFuture;
+}
+
+#[derive(Clone)]
+pub struct AsyncRedirectAuthorityConfig {
+    pub authority: Arc<dyn AsyncRedirectAuthority>,
+    pub max_attempts: usize,
+    pub decision_timeout: std::time::Duration,
+}
+impl std::fmt::Debug for AsyncRedirectAuthorityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncRedirectAuthorityConfig")
+            .field("max_attempts", &self.max_attempts)
+            .field("decision_timeout", &self.decision_timeout)
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for AsyncRedirectAuthorityConfig {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.authority, &other.authority)
+            && self.max_attempts == other.max_attempts
+            && self.decision_timeout == other.decision_timeout
+    }
+}
+impl Eq for AsyncRedirectAuthorityConfig {}
 
 impl RedirectFailure {
     #[must_use]

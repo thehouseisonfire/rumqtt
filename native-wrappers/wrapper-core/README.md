@@ -582,8 +582,17 @@ synchronous `RedirectAuthority` once per validated redirect. `RedirectRequest`
 contains source, reason, one-based attempt, effective client ID/store scope and
 all advertised references in order. `RedirectResponse::follow(request, index,
 target)` binds a choice to that exact request. Requests may be retained for
-inspection; responses cannot be deferred. Fixed and application policies replace
-each other, and rejection remains the default.
+inspection. Fixed and application policies replace each other, and rejection
+remains the default.
+
+Wrapper-core enables the native `async-redirect` feature automatically.
+Use `RedirectPolicy::Deferred(AsyncRedirectAuthorityConfig)` to supply an
+`AsyncRedirectAuthority`. Its `decide` method takes the same owned request
+and returns a `RedirectFuture`. The driver polls the future until the request
+deadline, shutdown or session recovery. Cancellation drops the future. A
+worker must handle its reply channel closing and keep each response bound
+to the original request. Both authority types share target validation,
+store leasing, reconciliation and failure reporting.
 
 `RedirectTargetConfig` starts isolated, with a fresh ID and no credentials.
 Choose `RedirectClientId::{Fresh, Reuse, Replace}` independently of
@@ -712,7 +721,8 @@ are still native-owned.
 
 Backoff services diagnostics, completions and close; healthy polling continues
 through idle stability reset. Broker DISCONNECT ends stability tracking as soon
-as it is observed; event delivery and deferred cleanup cannot extend that interval.
+as it is observed. Time spent approving a redirect, delivering events or finishing
+cleanup cannot replenish the retry budget or reset backoff.
 Graceful close before the first driver poll allows
 the initial connection to drain admitted work, but a failed cycle during graceful
 close still terminates without retrying. Typed SOCKS availability failures retry

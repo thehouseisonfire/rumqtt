@@ -10,14 +10,14 @@ attempts, loop detection, and typed, credential-free redirect observations.
 
 ## Native foundation and scope
 
-`rumqttc-v5/src/redirect.rs` provides a synchronous policy callback,
+`rumqttc-v5/src/redirect.rs` provides synchronous and asynchronous policy callbacks,
 `RedirectContext`, and `RedirectTargetProfile` with explicit reuse decisions.
 The wrapper retains fixed reject/follow settings and maps application decisions
 to explicit profiles in `native-wrappers/wrapper-core/src/backend/redirect.rs`.
 
-The synchronous decision callback is implemented in both wrapper-core and C. Deferred decisions are
-feasible only after the native client exposes an asynchronous policy boundary;
-do not synchronously wait on a foreign completion from the driver thread.
+The native event loop polls an owned asynchronous decision future. Wrapper-core
+and C support both callback styles. The driver never synchronously waits on a
+foreign completion.
 
 The existing native profile supports supplied CONNECT username/password
 credentials and reuse of the current enhanced-authentication authority. It does
@@ -118,7 +118,7 @@ Weak cache entries release obsolete leases rather than retaining a redirect hist
 
 ## Separate extension: deferred decisions
 
-- [ ] Add asynchronous redirect policy support to the native event loop first,
+- [x] Add asynchronous redirect policy support to the native event loop first,
   using owned requests/futures, defined decision deadlines, cancellation-safe
   state transitions, and rejection of stale/late results. Only then expose a
   retained C completion API. Do not emulate deferral by synchronously waiting
@@ -156,8 +156,95 @@ remain native-client responsibilities.
 
 ## Implementation and validation (Linux)
 
-Both agreed stages are implemented. Deferred decisions, a chain-wide deadline
-and replacement enhanced-authentication authorities remain excluded.
+Both stages and the separate deferred decision extension are implemented.
+A chain-wide deadline and replacement enhanced-authentication authorities
+remain excluded.
+
+The native client and facade expose the extension through the default-off
+`async-redirect` feature. Wrapper-core enables it automatically.
+The extension uses `RedirectPolicy::new_async`, `AsyncRedirectAuthority` and
+`rumqttc_async_redirect_registration_new()`. The driver cancels pending work
+on shutdown, recovery, timeout or poll cancellation. The C completion owns
+the response builder and can be retained for a worker. See
+[`async_redirect.rs`](../rumqttc-v5/tests/async_redirect.rs),
+[`redirect_policy.rs`](../native-wrappers/wrapper-core/tests/redirect_policy.rs)
+and [the C fixture](../native-wrappers/c/tests/native/native_redirect_authority.c).
+Run the redirect example with `RUMQTTC_EXAMPLE_DEFERRED=1` for the threaded path.
+
+### Deferred decision validation
+
+- Before feature isolation, all 47 client configurations passed, including a retry of the
+  system SRV resolver configuration with fewer test threads. The dedicated
+  async redirect suite passed across 25 MQTT 5 configurations.
+- Wrapper redirect tests passed in 22 feature configurations and C library
+  tests passed in 19. The native TLS connector fixture used OpenSSL 3.
+  Both dedicated and shared execution passed the immediate-close test.
+- All 11 selected native C tests and examples passed with ordered shutdown.
+  The redirect authority fixture also passed four consecutive runs.
+- Header generation, exports, additive ABI compatibility, optional error
+  output coverage, parity, targeted strict Clippy and formatting checks passed.
+- Regression tests reproduced all four review findings on the staged implementation.
+  They now verify that redirect approval cannot reset retry accounting, immediate
+  shutdown supersedes ordered shutdown for both notices and tracked operations,
+  recovery restores the retained route, and nested shutdown releases the target
+  store before the event loop is dropped.
+- Six further regressions cover dropping a poll after admission. They check
+  recovery with and without another poll, ordered shutdown at the origin and
+  at a temporary target, immediate supersession, and ordered deadline expiry.
+  All six failed before the cancellation fixes and pass alongside the original
+  11 asynchronous redirect tests.
+- Seven tests cover panics in the decision factory, polling and destruction.
+  Six failed before the destructor guard was added. All 24 asynchronous
+  redirect tests now pass together, including cancellation by timeout,
+  immediate and ordered shutdown, recovery and dropping the enclosing poll.
+- The redirect example compiled as a Windows object with Clang-CL, Wine CRT
+  headers and the CMake target's `/W4 /WX` flags. Native MSVC validation remains
+  a Windows CI check.
+
+### Default build performance
+
+The initial implementation allocated a shutdown notifier for every client.
+It reduced construction throughput by 5.50% and clone/drop throughput by
+12.25% in a local release probe. The default build now compiles out the
+notifier and uses a synchronous redirect decision path.
+
+After the first review, 96 alternating pairs per workload against `4944bc2`
+measured construction, clone/drop, in-memory CONNECT/CONNACK, QoS 0 and 1
+publishes and QoS 0 receives with 64-byte and 1,024-byte payloads.
+The first 48 pairs gave a lower bound
+of −1.54% for construction, so all nine workloads ran for another 48 pairs.
+Across both batches the worst median throughput change was −0.05% for 64-byte
+receives. The lowest adjusted bootstrap bound was −0.59% for construction.
+
+After the poll cancellation fixes, a fresh run of 96 alternating pairs per
+workload against the same baseline measured median paired throughput changes
+from +0.04% to +0.60%. The lowest lower bound across the nine bootstrap
+intervals was −0.55% for construction, within the 1.5% slowdown limit.
+The intervals use 100,000 resamples and a Bonferroni adjustment for 95%
+family confidence. Some checks ran concurrently on separate cores.
+
+The destructor guard left the default release probe's ELF `.text` section
+byte-for-byte identical to the previous build. Two more comparisons against
+`4944bc2` ran 96 pairs per workload each. During other test builds the worst
+median throughput change was −0.75% for 1,024-byte receives. After the builds
+finished it was −0.84% for 64-byte receives. The corresponding adjusted lower
+bounds were −1.73% and −2.30%, so neither run alone excluded a slowdown over
+1.5%. Pooling all 192 pairs per workload gave a worst median of −0.41% and
+a lowest adjusted bound of −1.27%. This summary describes the mix of loads
+on this machine.
+
+These measurements describe the default release build on Linux x86-64 with
+Rust 1.100.1 and a single-threaded Tokio runtime. They exclude TCP, TLS and
+the opt-in build.
+
+The full default MQTT 5 suite passed (782 tests), as did the default build
+with `async-redirect`, `ordered-shutdown` and `session-recovery` (859 tests).
+The async redirect suite passed across 25 feature configurations. Clippy
+passed across 48 MQTT 3.1.1 and MQTT 5 client configurations. Wrapper-core
+and C passed 526 tests, plus 40 tests under shared execution and 11 selected
+native C tests and examples.
+
+### Original synchronous implementation validation
 
 - Client each-feature tests: 36/36 configurations passed.
 - Wrapper-core and C each-feature tests: 33/33 configurations passed; complete

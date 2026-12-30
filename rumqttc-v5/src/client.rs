@@ -491,6 +491,8 @@ type ControlSender = rumqttc_core::admission::Sender<RequestEnvelope>;
 enum RequestSender {
     Plain(Sender<Request>),
     WithNotice {
+        #[cfg(feature = "async-redirect")]
+        redirect_shutdown: std::sync::Arc<tokio::sync::Notify>,
         ack_submissions: std::sync::Weak<rumqttc_core::ack_submissions::AckSubmissions>,
         #[cfg(not(feature = "ordered-shutdown"))]
         requests: Sender<RequestEnvelope>,
@@ -762,6 +764,8 @@ fn build_async_client(
         );
     let client = AsyncClient {
         request_tx: RequestSender::WithNotice {
+            #[cfg(feature = "async-redirect")]
+            redirect_shutdown: std::sync::Arc::clone(&eventloop.redirect_shutdown),
             ack_submissions: std::sync::Arc::downgrade(&eventloop.ack_submissions),
             requests: request_tx,
             control_requests: control_request_tx,
@@ -1216,6 +1220,16 @@ impl AsyncClient {
                 tx.send(RequestEnvelope::submitted(request, ack_submissions, None))
                     .map_err(map_send_envelope_error)
             }
+        }
+    }
+
+    #[cfg(feature = "async-redirect")]
+    fn notify_redirect_shutdown(&self) {
+        if let RequestSender::WithNotice {
+            redirect_shutdown, ..
+        } = &self.request_tx
+        {
+            redirect_shutdown.notify_one();
         }
     }
 
@@ -2700,10 +2714,13 @@ impl AsyncClient {
     pub async fn disconnect_with(&self, options: DisconnectOptions) -> Result<(), ClientError> {
         let request = options.into_request();
         if matches!(request, Request::DisconnectNow(_)) {
-            self.send_immediate_disconnect_async(request).await
+            self.send_immediate_disconnect_async(request).await?;
         } else {
-            self.send_request_async(request).await
+            self.send_request_async(request).await?;
         }
+        #[cfg(feature = "async-redirect")]
+        self.notify_redirect_shutdown();
+        Ok(())
     }
 
     /// Attempts to queue a configured disconnect without waiting for channel capacity.
@@ -2716,10 +2733,13 @@ impl AsyncClient {
     pub fn try_disconnect_with(&self, options: DisconnectOptions) -> Result<(), ClientError> {
         let request = options.into_request();
         if matches!(request, Request::DisconnectNow(_)) {
-            self.try_send_immediate_disconnect(request)
+            self.try_send_immediate_disconnect(request)?;
         } else {
-            self.try_send_request(request)
+            self.try_send_request(request)?;
         }
+        #[cfg(feature = "async-redirect")]
+        self.notify_redirect_shutdown();
+        Ok(())
     }
 
     #[cfg(not(feature = "ordered-shutdown"))]
@@ -3670,10 +3690,13 @@ impl Client {
     pub fn disconnect_with(&self, options: DisconnectOptions) -> Result<(), ClientError> {
         let request = options.into_request();
         if matches!(request, Request::DisconnectNow(_)) {
-            self.client.send_immediate_disconnect(request)
+            self.client.send_immediate_disconnect(request)?;
         } else {
-            self.client.send_request(request)
+            self.client.send_request(request)?;
         }
+        #[cfg(feature = "async-redirect")]
+        self.client.notify_redirect_shutdown();
+        Ok(())
     }
 
     /// Attempts to queue a configured disconnect without waiting for channel capacity.
@@ -5986,6 +6009,8 @@ mod test {
 
         let client = AsyncClient {
             request_tx: RequestSender::WithNotice {
+                #[cfg(feature = "async-redirect")]
+                redirect_shutdown: std::sync::Arc::default(),
                 ack_submissions: std::sync::Weak::new(),
                 requests,
                 control_requests,
@@ -6080,6 +6105,8 @@ mod test {
 
         let client = AsyncClient {
             request_tx: RequestSender::WithNotice {
+                #[cfg(feature = "async-redirect")]
+                redirect_shutdown: std::sync::Arc::default(),
                 ack_submissions: std::sync::Weak::new(),
                 requests,
                 control_requests,
@@ -6122,6 +6149,8 @@ mod test {
 
         let client = AsyncClient {
             request_tx: RequestSender::WithNotice {
+                #[cfg(feature = "async-redirect")]
+                redirect_shutdown: std::sync::Arc::default(),
                 ack_submissions: std::sync::Weak::new(),
                 requests,
                 control_requests,

@@ -609,6 +609,7 @@ impl Drop for rumqttc_callback_completion {
 enum CallbackCompletion {
     Store(Arc<StoreCompletion>),
     Resolver(Arc<ResolverCompletion>),
+    Redirect(Arc<redirect::RedirectCompletion>),
     Auth(Arc<AuthCompletion>),
     Transport(Arc<transport::TransportOperation>),
     WebSocket(Arc<websocket::WebSocketCompletion>),

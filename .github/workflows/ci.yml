@@ -345,10 +345,11 @@ jobs:
               done
             done
 
-      - name: Verify bounded publish combinations
+      - name: Verify bounded publish and async redirect combinations
         run: |
             cargo test -p rumqttc-v5-next --no-default-features --features bounded-publish
             cargo test -p rumqttc-v5-next --no-default-features --features "bounded-publish,ordered-shutdown,session-recovery"
+            cargo test -p rumqttc-v5-next --no-default-features --features "async-redirect,ordered-shutdown,session-recovery" --test async_redirect
 
       - name: Verify cross-crate feature isolation
         run: |
@@ -362,6 +363,7 @@ jobs:
 
       - name: Verify rumqttc-next feature forwarding
         run: |
+            cargo check -p rumqttc-next --no-default-features --features async-redirect
             cargo check -p rumqttc-next --no-default-features --features bounded-publish
             cargo check -p rumqttc-next --no-default-features --features "bounded-publish,ordered-shutdown,session-recovery"
             cargo check -p rumqttc-next --no-default-features --features ordered-shutdown

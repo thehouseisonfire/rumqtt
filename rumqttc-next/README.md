@@ -44,6 +44,9 @@ Native wrappers enable it automatically.
 
 See the `rumqttc-v5-next` documentation for the full API and examples.
 
+The optional `async-redirect` feature enables `RedirectPolicy::new_async` for
+deferred redirect approval. Synchronous policies remain available by default.
+
 The optional `bounded-publish` feature forwards to `rumqttc-v5-next` and enables
 retained publish budgets and detailed terminal transmission outcomes. It is disabled
 by default; ordinary publish notices and strict capability admission remain available

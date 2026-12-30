@@ -1073,6 +1073,29 @@ fn application_policy(
         decision_timeout: DEADLINE,
     })
 }
+struct DeferredAuthority(Arc<dyn RedirectAuthority>);
+
+impl AsyncRedirectAuthority for DeferredAuthority {
+    fn decide(&self, request: Arc<RedirectRequest>) -> RedirectFuture {
+        let authority = Arc::clone(&self.0);
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            authority.decide(request)
+        })
+    }
+}
+
+fn defer_policy(policy: RedirectPolicy) -> RedirectPolicy {
+    let RedirectPolicy::Application(policy) = policy else {
+        unreachable!()
+    };
+    RedirectPolicy::Deferred(AsyncRedirectAuthorityConfig {
+        authority: Arc::new(DeferredAuthority(policy.authority)),
+        max_attempts: policy.max_attempts,
+        decision_timeout: policy.decision_timeout,
+    })
+}
+
 #[derive(Default)]
 struct RedirectStore(Mutex<Vec<(u8, SessionStoreKey)>>);
 impl SessionStore for RedirectStore {
@@ -1235,6 +1258,15 @@ fn application_redirect_selects_second_reference_with_copied_credentials_and_sco
 
 #[test]
 fn application_rejection_failures_and_expired_decisions_are_terminal_before_target_dial() {
+    check_policy_failures(false);
+}
+
+#[test]
+fn deferred_policy_failures_are_typed_and_redacted() {
+    check_policy_failures(true);
+}
+
+fn check_policy_failures(deferred: bool) {
     for mode in [
         "reject", "invalid", "panic", "timeout", "callback", "resource",
     ] {
@@ -1267,6 +1299,9 @@ fn application_rejection_failures_and_expired_decisions_are_terminal_before_targ
                 unreachable!()
             };
             policy.decision_timeout = std::time::Duration::from_millis(1);
+        }
+        if deferred {
+            v5.redirect_policy = defer_policy(v5.redirect_policy.clone());
         }
         let broker = Broker::spawn(move || {
             let mut socket = accept(&origin);
@@ -1517,11 +1552,20 @@ fn reused_authentication_authority_observes_effective_redirect_and_assigned_iden
 }
 
 #[test]
+fn temporary_nested_scoped_redirect_restores_origin_and_releases_target_leases() {
+    check_nested_redirect(false);
+}
+
+#[test]
+fn deferred_nested_redirect_restores_origin_and_releases_target_leases() {
+    check_nested_redirect(true);
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "nested wire hops and lease assertions form one scenario"
 )]
-fn temporary_nested_scoped_redirect_restores_origin_and_releases_target_leases() {
+fn check_nested_redirect(deferred: bool) {
     let origin = TcpListener::bind("127.0.0.1:0").unwrap();
     let intermediate = TcpListener::bind("127.0.0.1:0").unwrap();
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1548,6 +1592,9 @@ fn temporary_nested_scoped_redirect_restores_origin_and_releases_target_leases()
         };
         RedirectResponse::follow(request, 0, target)
     });
+    if deferred {
+        v5.redirect_policy = defer_policy(v5.redirect_policy.clone());
+    }
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let broker = Broker::spawn(move || {
         let mut socket = accept(&origin);
@@ -1693,6 +1740,102 @@ fn application_target_lease_conflict_is_typed_and_never_dials_the_target() {
     );
     let _ = client.closer().close_now(DEADLINE);
     competing.closer().close_now(DEADLINE).unwrap();
+    broker.join();
+}
+
+struct PendingApproval(std::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>);
+impl AsyncRedirectAuthority for PendingApproval {
+    fn decide(&self, request: Arc<RedirectRequest>) -> RedirectFuture {
+        assert_eq!(request.source, RedirectSource::Disconnect);
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.0.send(reply).unwrap();
+        Box::pin(async move {
+            answer
+                .await
+                .map_err(|_| RedirectDecisionFailure::Callback)?;
+            RedirectResponse::follow(request, 0, RedirectTargetConfig::new(TransportConfig::Tcp))
+        })
+    }
+}
+
+#[test]
+fn deferred_disconnect_does_not_replenish_the_retry_budget() {
+    use std::time::Duration;
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut config = config(true, origin.local_addr().unwrap().port());
+    let stability = Duration::from_millis(250);
+    config.common.reconnect = ReconnectPolicy::Classified(ReconnectConfig {
+        initial_delay: Duration::ZERO,
+        maximum_delay: Duration::ZERO,
+        jitter: ReconnectJitter::None,
+        budget: RetryBudget::Limited(1),
+        stability_interval: stability,
+        ..ReconnectConfig::default()
+    });
+    let ProtocolConfig::V5(v5) = &mut config.protocol else {
+        unreachable!()
+    };
+    v5.redirect_policy = RedirectPolicy::Deferred(AsyncRedirectAuthorityConfig {
+        authority: Arc::new(PendingApproval(tx)),
+        max_attempts: 1,
+        decision_timeout: DEADLINE * 10,
+    });
+    let broker = Broker::spawn(move || {
+        // Refuse the initial attempt so a short-lived connection consumes the last retry.
+        let mut first = accept(&origin);
+        frame(&mut first);
+        first.write_all(&[0x20, 3, 0, 0x88, 0]).unwrap();
+        drop(first);
+        let mut second = accept(&origin);
+        connect(&mut second, true);
+        redirect(&mut second, "target.example", true);
+    });
+    let client = support::start(config).unwrap();
+    let reply = rx.recv_timeout(DEADLINE).unwrap();
+    let handle = client.handle();
+    assert_eq!(handle.reconnect_diagnostics().remaining_stability, None);
+    std::thread::sleep(stability * 2);
+    let snapshot = handle.reconnect_diagnostics();
+    assert_eq!(snapshot.cycles_started, 2);
+    assert_eq!(snapshot.retries_since_reset, 1);
+    assert_eq!(snapshot.reset_count, 0);
+    client.closer().close_now(DEADLINE).unwrap();
+    assert!(reply.send(()).is_err());
+    broker.join();
+}
+
+#[test]
+fn immediate_close_cancels_deferred_disconnect_approval_before_dial() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let reference = format!("127.0.0.1:{}", target.local_addr().unwrap().port());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut config = config(true, origin.local_addr().unwrap().port());
+    let ProtocolConfig::V5(v5) = &mut config.protocol else {
+        unreachable!()
+    };
+    v5.redirect_policy = RedirectPolicy::Deferred(AsyncRedirectAuthorityConfig {
+        authority: Arc::new(PendingApproval(tx)),
+        max_attempts: 1,
+        decision_timeout: DEADLINE * 10,
+    });
+    let broker = Broker::spawn(move || {
+        let mut socket = accept(&origin);
+        frame(&mut socket);
+        socket.write_all(&[0x20, 3, 0, 0, 0]).unwrap();
+        redirect(&mut socket, &reference, true);
+    });
+    let client = support::start(config).unwrap();
+    let reply = rx.recv_timeout(DEADLINE).unwrap();
+    client.closer().close_now(DEADLINE).unwrap();
+    assert!(reply.send(()).is_err());
+    target.set_nonblocking(true).unwrap();
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     broker.join();
 }
 

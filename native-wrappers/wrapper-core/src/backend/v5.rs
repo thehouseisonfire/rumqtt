@@ -659,6 +659,12 @@ pub async fn run(driver: Box<Driver>, context: DriverContext) -> TerminalStatus 
         immediate_shutdown_rx,
         panic_rx,
     } = context;
+    // A redirecting DISCONNECT can suspend the same native poll in checkpointing
+    // or approval. End stability at packet receipt, before either can run.
+    if shared.reconnect.classified() {
+        let reconnect = std::sync::Arc::clone(&shared.reconnect);
+        eventloop.set_redirect_disconnect_observer(move || reconnect.connection_ended());
+    }
     let configuration_rx = configuration.receiver.clone();
     let mut pending = FuturesUnordered::<PendingFuture>::new();
     let mut senders = HashMap::<OperationId, PendingSender>::new();

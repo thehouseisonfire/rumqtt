@@ -71,6 +71,11 @@ impl EventLoop {
                 .map(|admission| admission.begin_connection_cleanup());
             self.reset_session_state();
         }
+        // The owner may abandon directly after dropping the approval poll.
+        #[cfg(feature = "async-redirect")]
+        if self.redirect_approval_interrupted() {
+            self.observe_configuration_route();
+        }
         self.pending_server_redirect = None;
         self.pending_connection_error = None;
         self.pending_redirect_shutdown = false;

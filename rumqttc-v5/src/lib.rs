@@ -94,6 +94,8 @@ pub use notice::{
 pub use publish_admission::{
     PublishAdmissionError, PublishAdmissionPolicy, PublishAdmissionWaiter,
 };
+#[cfg(feature = "async-redirect")]
+pub use redirect::OwnedRedirectContext;
 pub use redirect::{
     RedirectClientId, RedirectContext, RedirectDecision, RedirectError, RedirectFailure,
     RedirectOutcome, RedirectPolicy, RedirectPolicyFailure, RedirectPolicyResult, RedirectReason,

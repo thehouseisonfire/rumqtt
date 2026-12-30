@@ -93,7 +93,7 @@ package = "rumqttc-v5-next"
 path = "../../rumqttc-v5"
 version = "0.35.0"
 default-features = false
-features = ["session-recovery", "bounded-publish"]
+features = ["session-recovery", "bounded-publish", "async-redirect"]
 
 [target.'cfg(not(any(target_os = "windows", target_vendor = "apple")))'.dependencies]
 # The same OpenSSL build as native-tls; metadata gates enforceable version bounds.

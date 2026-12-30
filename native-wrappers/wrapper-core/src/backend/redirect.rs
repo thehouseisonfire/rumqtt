@@ -24,8 +24,7 @@ pub(super) fn configure(
     } = policy
     {
         let transport = transport_config(transport, tls_callbacks)?;
-        let attempts = std::num::NonZeroUsize::new(*max_attempts)
-            .ok_or_else(|| Error::configuration("redirect attempts must be nonzero"))?;
+        let attempts = attempts(*max_attempts)?;
         options.set_redirect_policy(rumqttc_v5::RedirectPolicy::new(attempts, move |context| {
             context
                 .references
@@ -43,10 +42,7 @@ pub(super) fn configure(
                 )
         }));
     }
-    if let RedirectPolicy::Application(config) = policy {
-        let attempts = std::num::NonZeroUsize::new(config.max_attempts)
-            .ok_or_else(|| Error::configuration("redirect attempts must be nonzero"))?;
-        let config = config.clone();
+    let environment = || {
         // Validate newly supplied target fields against a credential-free transport template.
         // Actual reuse always comes from current native options, including after prior hops.
         let mut common = common.clone();
@@ -56,15 +52,42 @@ pub(super) fn configure(
         common.websocket_headers.clear();
         common.websocket_handshake = None;
         common.transport = TransportConfig::Tcp;
-        let tls_callbacks = Arc::clone(tls_callbacks);
-        options.set_redirect_policy(rumqttc_v5::RedirectPolicy::try_new(
-            attempts,
-            move |context| {
-                decide(context, &config, &common, stores.as_deref(), &tls_callbacks).map_err(
-                    |failure| rumqttc_v5::RedirectTargetError::Policy(native_failure(failure)),
-                )
-            },
-        ));
+        Arc::new(TargetEnvironment {
+            common,
+            stores,
+            tls_callbacks: Arc::clone(tls_callbacks),
+        })
+    };
+    match policy {
+        RedirectPolicy::Application(config) => {
+            let environment = environment();
+            let config = config.clone();
+            options.set_redirect_policy(rumqttc_v5::RedirectPolicy::try_new(
+                attempts(config.max_attempts)?,
+                move |context| environment.decide(context, &config).map_err(policy_error),
+            ));
+        }
+        RedirectPolicy::Deferred(config) => {
+            let environment = environment();
+            let authority = Arc::clone(&config.authority);
+            let policy = rumqttc_v5::RedirectPolicy::new_async(
+                attempts(config.max_attempts)?,
+                config.decision_timeout,
+                move |context| {
+                    let environment = Arc::clone(&environment);
+                    let authority = Arc::clone(&authority);
+                    async move {
+                        environment
+                            .deferred(&context, authority.as_ref())
+                            .await
+                            .map_err(policy_error)
+                    }
+                },
+            )
+            .map_err(|_| Error::configuration("invalid redirect decision timeout"))?;
+            options.set_redirect_policy(policy);
+        }
+        RedirectPolicy::Follow { .. } | RedirectPolicy::Reject => {}
     }
     #[cfg(feature = "system-srv-resolver")]
     if resolver.is_none() && !matches!(policy, RedirectPolicy::Reject) {
@@ -74,39 +97,43 @@ pub(super) fn configure(
         );
     }
     if let Some(resolver) = resolver {
-        options.set_srv_resolver(rumqttc_v5::SrvResolver::new(move |owner| {
-            let resolver = resolver.clone();
-            async move {
-                let work = async { resolver.0.resolve(owner).await };
-                tokio::pin!(work);
-                let guarded = std::future::poll_fn(|cx| {
-                    crate::runtime::with_host_callback(|| work.as_mut().poll(cx))
-                });
-                let result = AssertUnwindSafe(guarded).catch_unwind().await;
-                let result = match result {
-                    Ok(result) => result,
-                    Err(payload) => {
-                        std::mem::forget(payload);
-                        Err(SrvFailure::Panic)
-                    }
-                };
-                result
-                    .map(|records| {
-                        records
-                            .into_iter()
-                            .map(|record| rumqttc_v5::SrvRecord {
-                                priority: record.priority,
-                                weight: record.weight,
-                                port: record.port,
-                                target: record.target,
-                            })
-                            .collect()
-                    })
-                    .map_err(rumqttc_v5::SrvLookupError::custom)
-            }
-        }));
+        options.set_srv_resolver(custom_resolver(resolver));
     }
     Ok(())
+}
+
+fn custom_resolver(resolver: crate::SrvResolverConfig) -> rumqttc_v5::SrvResolver {
+    rumqttc_v5::SrvResolver::new(move |owner| {
+        let resolver = resolver.clone();
+        async move {
+            let work = async { resolver.0.resolve(owner).await };
+            tokio::pin!(work);
+            let guarded = std::future::poll_fn(|cx| {
+                crate::runtime::with_host_callback(|| work.as_mut().poll(cx))
+            });
+            let result = AssertUnwindSafe(guarded).catch_unwind().await;
+            let result = match result {
+                Ok(result) => result,
+                Err(payload) => {
+                    std::mem::forget(payload);
+                    Err(SrvFailure::Panic)
+                }
+            };
+            result
+                .map(|records| {
+                    records
+                        .into_iter()
+                        .map(|record| rumqttc_v5::SrvRecord {
+                            priority: record.priority,
+                            weight: record.weight,
+                            port: record.port,
+                            target: record.target,
+                        })
+                        .collect()
+                })
+                .map_err(rumqttc_v5::SrvLookupError::custom)
+        }
+    })
 }
 
 pub(super) fn event(
@@ -236,46 +263,112 @@ const fn wrapper_failure(failure: rumqttc_v5::RedirectPolicyFailure) -> D {
         N::StoreInUse => D::StoreInUse,
     }
 }
-fn decide(
-    context: &rumqttc_v5::RedirectContext<'_>,
-    config: &crate::RedirectAuthorityConfig,
-    common: &crate::CommonConfig,
-    stores: Option<&super::session::AdapterFactory>,
-    tls_callbacks: &Arc<super::TlsCallbackMonitor>,
-) -> Result<rumqttc_v5::RedirectDecision, D> {
-    let deadline = std::time::Instant::now()
-        .checked_add(config.decision_timeout)
-        .ok_or(D::InvalidResponse)?;
-    let request = snapshot(context, deadline)?;
-    let response = match catch_unwind(AssertUnwindSafe(|| {
-        crate::runtime::with_host_callback(|| config.authority.decide(request.clone()))
-    })) {
-        Ok(response) => response,
-        Err(payload) => {
-            std::mem::forget(payload);
-            return Err(D::Panic);
+fn attempts(count: usize) -> crate::Result<std::num::NonZeroUsize> {
+    std::num::NonZeroUsize::new(count)
+        .ok_or_else(|| Error::configuration("redirect attempts must be nonzero"))
+}
+
+const fn policy_error(failure: D) -> rumqttc_v5::RedirectTargetError {
+    rumqttc_v5::RedirectTargetError::Policy(native_failure(failure))
+}
+
+fn host<T>(call: impl FnOnce() -> T) -> Result<T, D> {
+    catch_unwind(AssertUnwindSafe(|| {
+        crate::runtime::with_host_callback(call)
+    }))
+    .map_err(|payload| {
+        std::mem::forget(payload);
+        D::Panic
+    })
+}
+
+// Drop host work inside the same reentrancy and panic boundary on cancellation.
+struct PendingDecision(Option<crate::RedirectFuture>);
+impl Drop for PendingDecision {
+    fn drop(&mut self) {
+        let _ = host(|| drop(self.0.take()));
+    }
+}
+
+struct TargetEnvironment {
+    common: crate::CommonConfig,
+    stores: Option<Arc<super::session::AdapterFactory>>,
+    tls_callbacks: Arc<super::TlsCallbackMonitor>,
+}
+
+impl TargetEnvironment {
+    fn decide(
+        &self,
+        context: &rumqttc_v5::RedirectContext<'_>,
+        config: &crate::RedirectAuthorityConfig,
+    ) -> Result<rumqttc_v5::RedirectDecision, D> {
+        let deadline = std::time::Instant::now()
+            .checked_add(config.decision_timeout)
+            .ok_or(D::InvalidResponse)?;
+        let request = snapshot(context, deadline)?;
+        let response = host(|| config.authority.decide(Arc::clone(&request)))?;
+        self.finish(context, &request, response)
+    }
+
+    async fn deferred(
+        &self,
+        owned: &rumqttc_v5::OwnedRedirectContext,
+        authority: &dyn crate::AsyncRedirectAuthority,
+    ) -> Result<rumqttc_v5::RedirectDecision, D> {
+        let context = owned.as_context();
+        let request = snapshot(&context, owned.deadline)?;
+        let mut pending = PendingDecision(Some(host(|| authority.decide(Arc::clone(&request)))?));
+        let response = std::future::poll_fn(|cx| {
+            host(|| {
+                pending
+                    .0
+                    .as_mut()
+                    .expect("pending decision")
+                    .as_mut()
+                    .poll(cx)
+            })
+            .unwrap_or_else(|error| std::task::Poll::Ready(Err(error)))
+        })
+        .await;
+        host(|| drop(pending.0.take()))?;
+        self.finish(&context, &request, response)
+    }
+
+    fn finish(
+        &self,
+        context: &rumqttc_v5::RedirectContext<'_>,
+        request: &Arc<RedirectRequest>,
+        response: Result<RedirectResponse, D>,
+    ) -> Result<rumqttc_v5::RedirectDecision, D> {
+        let deadline = request.deadline;
+        if std::time::Instant::now() >= deadline {
+            return Err(D::Timeout);
         }
-    };
-    if std::time::Instant::now() >= deadline {
-        return Err(D::Timeout);
+        let RedirectResponse {
+            request: owner,
+            target,
+        } = response?;
+        if !Arc::ptr_eq(&owner, request) {
+            return Err(D::InvalidResponse);
+        }
+        let Some((index, target)) = target else {
+            return Ok(rumqttc_v5::RedirectDecision::Reject);
+        };
+        let profile = materialize(
+            context,
+            &self.common,
+            self.stores.as_deref(),
+            &self.tls_callbacks,
+            index,
+            &target,
+        )?;
+        if std::time::Instant::now() >= deadline {
+            return Err(D::Timeout);
+        }
+        Ok(rumqttc_v5::RedirectDecision::follow(
+            profile.decision_deadline(deadline),
+        ))
     }
-    let RedirectResponse {
-        request: owner,
-        target,
-    } = response?;
-    if !Arc::ptr_eq(&owner, &request) {
-        return Err(D::InvalidResponse);
-    }
-    let Some((index, target)) = target else {
-        return Ok(rumqttc_v5::RedirectDecision::Reject);
-    };
-    let profile = materialize(context, common, stores, tls_callbacks, index, &target)?;
-    if std::time::Instant::now() >= deadline {
-        return Err(D::Timeout);
-    }
-    Ok(rumqttc_v5::RedirectDecision::follow(
-        profile.decision_deadline(deadline),
-    ))
 }
 
 fn snapshot(

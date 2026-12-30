@@ -773,12 +773,19 @@ impl ClientConfig {
 
 impl V5Config {
     fn validate_redirect(&self, common: &CommonConfig) -> Result<()> {
-        if let crate::RedirectPolicy::Application(policy) = &self.redirect_policy
-            && (policy.max_attempts == 0
-                || policy.decision_timeout.is_zero()
-                || std::time::Instant::now()
-                    .checked_add(policy.decision_timeout)
-                    .is_none())
+        let bounds = match &self.redirect_policy {
+            crate::RedirectPolicy::Application(policy) => {
+                Some((policy.max_attempts, policy.decision_timeout))
+            }
+            crate::RedirectPolicy::Deferred(policy) => {
+                Some((policy.max_attempts, policy.decision_timeout))
+            }
+            _ => None,
+        };
+        if let Some((attempts, timeout)) = bounds
+            && (attempts == 0
+                || timeout.is_zero()
+                || std::time::Instant::now().checked_add(timeout).is_none())
         {
             return Err(Error::configuration("invalid redirect policy bounds"));
         }

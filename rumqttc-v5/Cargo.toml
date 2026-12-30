@@ -17,10 +17,12 @@ readme = "README.md"
 name = "rumqttc"
 
 [package.metadata.docs.rs]
-features = ["bounded-publish", "use-rustls", "use-rustls-no-provider", "custom-tls", "rustls-platform-verifier", "websocket", "proxy", "http-proxy", "socks-proxy", "auth-scram", "url", "stream", "tracing", "tracing-log-compat", "system-srv-resolver"]
+features = ["async-redirect", "bounded-publish", "use-rustls", "use-rustls-no-provider", "custom-tls", "rustls-platform-verifier", "websocket", "proxy", "http-proxy", "socks-proxy", "auth-scram", "url", "stream", "tracing", "tracing-log-compat", "system-srv-resolver"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
+# Deferred MQTT 5 redirect approval and shutdown notification.
+async-redirect = []
 owned-session-store = []
 # Retained publish budgets and detailed terminal transmission outcomes.
 bounded-publish = []

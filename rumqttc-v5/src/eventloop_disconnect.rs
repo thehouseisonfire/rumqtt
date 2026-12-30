@@ -45,6 +45,9 @@ impl EventLoop {
     ///
     /// Cancelling a pending asynchronous reauthentication transition fails the exchange and closes
     /// the connection. Subsequent polls deliver its queued events before the connection error.
+    /// Cancelling a pending asynchronous redirect drops its future. The next poll
+    /// honors admitted shutdown or session recovery. Otherwise it reports a
+    /// redirect callback failure without retrying the decision.
     ///
     /// # Errors
     ///
@@ -69,10 +72,13 @@ impl EventLoop {
         let gate = Arc::clone(self.requests_rx.gate());
         // poll_inner drains failed-read events under the deadline select below.
         // Preserve their priority over immediate teardown without bypassing expiry.
-        let has_deferred_events =
+        let defer_immediate =
             self.pending_connection_error.is_some() && !self.state.events.is_empty();
+        // Ordered redirect cleanup must restore the origin before teardown.
+        #[cfg(feature = "async-redirect")]
+        let defer_immediate = defer_immediate || self.redirect_approval_interrupted();
         if gate.has_fence()
-            && !has_deferred_events
+            && !defer_immediate
             && let Ok(envelope) = self.immediate_disconnect_rx.try_recv()
         {
             gate.terminate();
@@ -148,7 +154,16 @@ impl EventLoop {
         // Close admission before checking for immediate requests accepted during this poll.
         gate.terminate();
         let aborted_redirect = matches!(reason, crate::DisconnectNoticeError::Redirected);
-        let reason = if aborted_redirect && self.immediate_disconnect_requested() {
+        // The deadline can cancel poll_inner or win before it takes the marker.
+        // Keep the timeout reason while still rolling back the target.
+        #[cfg(feature = "async-redirect")]
+        let aborted_redirect = if self.redirect_approval_interrupted() {
+            self.pending_server_redirect = None;
+            true
+        } else {
+            aborted_redirect
+        };
+        let reason = if aborted_redirect && self.drain_immediate_disconnects() {
             crate::DisconnectNoticeError::SupersededByImmediate
         } else if aborted_redirect && self.ensure_ordered_deadline().is_err() {
             crate::DisconnectNoticeError::DisconnectTimeout

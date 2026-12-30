@@ -987,7 +987,7 @@ fixed reject policy reports `RUMQTTC_REDIRECT_FAILURE_DISABLED`; a detected
 loop reports `RUMQTTC_REDIRECT_FAILURE_LOOP` and a reject decision.
 
 
-Application decisions use `rumqttc_redirect_vtable_t` and
+Synchronous application decisions use `rumqttc_redirect_vtable_t` and
 `rumqttc_redirect_registration_new()`, installed with
 `rumqttc_config_set_v5_redirect_authority()`. The most recent successful fixed or
 authority setter wins; failed setters leave configuration unchanged. Construction
@@ -1009,6 +1009,29 @@ owned TLS profile, retained with its hooks through use. Every failed builder
 operation invalidates the decision even if its status is ignored; input fields
 are copied transactionally. Returning nonzero from the callback fails the
 decision. Leaving the response untouched rejects it.
+
+For deferred decisions, initialize `rumqttc_async_redirect_vtable_t` with
+`RUMQTTC_ASYNC_REDIRECT_VTABLE_INIT`, call
+`rumqttc_async_redirect_registration_new()`, then install the registration
+with the same `rumqttc_config_set_v5_redirect_authority()` setter. Run
+[`examples/redirect_authority.c`](examples/redirect_authority.c) with
+`RUMQTTC_EXAMPLE_DEFERRED=1` for a worker-thread example.
+
+1. The callback receives a borrowed request, response builder and completion.
+   To hand them to a worker, call `rumqttc_callback_completion_retain()`
+   before returning. The retained handle keeps both pointers and the
+   registration owner alive. Retaining just the request allows inspection only.
+2. Use the same response setters as the synchronous callback. Call
+   `rumqttc_callback_redirect_complete(retained, RUMQTTC_OK)` once to submit
+   the response, or use a nonzero status to report callback failure.
+   An untouched response rejects the redirect. Only one submission can
+   succeed across all copies. Success queues the result for driver validation.
+3. Call `rumqttc_callback_completion_destroy()` on every retained handle,
+   including after cancellation. Releasing the last handle without submitting
+   fails the decision. Shutdown, recovery and timeout cancel pending work.
+   Late or duplicate submissions and changes to a retired builder return
+   `RUMQTTC_INVALID_STATE`. A worker must hold its handle through its last
+   access to either pointer.
 
 Target defaults are a fresh ID and an isolated clean session, with origin
 credentials, store, proxy and header modifiers cleared. `response_set_client_id()`
@@ -1037,8 +1060,8 @@ Callbacks run without wrapper lifecycle/admission locks, may overlap across
 clients, and must return promptly. Nonblocking admission is allowed; waiting for
 completion or destroying/joining the active client is prohibited. Foreign
 callbacks/destructors must never unwind across C. The finite decision budget
-covers callback and profile preparation; late results are rejected and shutdown
-is checked on return. It cannot interrupt a blocking callback or bound driver
+covers the callback, any deferred work and profile preparation. The driver
+rejects late results and checks shutdown before applying a profile. It cannot interrupt a blocking callback or bound driver
 stalls/shutdown latency. Existing attempt bounds, loop detection, native SRV
 fallback, lookup timeout and individual connection deadlines remain; no total
 redirect-chain deadline is promised. Limits are 256 references, 64 KiB copied
