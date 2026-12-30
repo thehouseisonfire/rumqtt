@@ -558,6 +558,10 @@
   ordered, graceful, and immediate disconnects, even when the application
   retains the event loop. Diagnostics clear the active connection and its
   CONNACK details before an ordered shutdown notice reports success.
+- MQTT 5 native wrappers reject PUBLISH packets whose Remaining Length exceeds
+  268,435,455 bytes before admission under either policy. C callers receive
+  `RUMQTTC_INVALID_ARGUMENT` with `COMMAND_INVALID` even when the configured
+  publish budget would allow the packet.
 - Rust MQTT 5 builds with `auth-scram` no longer pull in `scram-rs` as an
   unused library dependency. The feature still enables both SCRAM examples.
 - Rust MQTT 3.1.1 and MQTT 5 clients now treat an omitted `client_id` in

@@ -46,7 +46,8 @@ requests remain subject to native processing and later connection changes.
   tracked completion. Apply the same deferred checks while connected. Admission
   must not be reported as broker acceptance; QoS 0 completion remains a local
   network-flush result rather than a broker acknowledgement.
-- [x] Keep intrinsic packet validation eager in both modes. Expose stable
+- [x] Keep intrinsic packet validation eager in both modes, including the MQTT
+  Remaining Length limit for the submitted PUBLISH. Expose stable
   machine-readable distinctions for invalid local packets, unknown negotiated
   capabilities, request-channel exhaustion, retained-work budget exhaustion,
   and rejection against known negotiated capabilities. Do not require callers
@@ -134,6 +135,11 @@ for the public accounting and retry contract.
 
 Contract coverage now includes:
 
+- `native_publish_admission_offline` checks both policies with a budget large
+  enough to exceed the MQTT Remaining Length limit. Try, tracked and deferred
+  calls reject a packet one byte over the limit without retaining work. A packet
+  at the limit is admitted. Wrapper-core tests cover QoS 0/1/2, alias-only
+  topics, every outgoing property kind and the Property Length prefix boundary.
 - `native_publish_admission`: both policies before CONNACK, while connected and
   during reconnect; QoS 0/1/2 and retain combinations; bound and alias-only topics;
   channel/count/byte exhaustion; strict defaults, invalid selectors, v4 rejection

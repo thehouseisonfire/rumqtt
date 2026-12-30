@@ -8,7 +8,7 @@ use crate::acknowledgement::{AckReservation, AcknowledgementCoordinator};
 use crate::backend::{AckKey, BackendClient, PreparedAck};
 use crate::operations::OperationRegistry;
 use crate::shutdown::{ClosedOutcome, ImmediateAdmission, PollErrorAction, ShutdownCoordinator};
-use crate::validation::{protocol_option_error, validate_mqtt_utf8_string};
+use crate::validation::protocol_option_error;
 use crate::{
     AckToken, Admission, Command, ConnectionHandle, ConnectionResult, DeliveryStatus, Error,
     ErrorKind, LifecycleState, ProtocolVersion, PublishCommand, Result, SubscribeCommand,
@@ -115,7 +115,6 @@ impl Shared {
     // All callers hold admission_gate through native admission and completion registration.
     fn publish_locked(&self, command: PublishCommand) -> Result<Admission> {
         self.require_mqtt_admission()?;
-        validate_mqtt_utf8_string(&command.topic, "publish topic")?;
         self.admission(self.backend.try_publish(command)?)
     }
 

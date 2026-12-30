@@ -10,8 +10,14 @@ invalid values and MQTT 3.1.1 configurations return an error.
 | `RequireNegotiatedCapabilities` (wrapper default, C value 0) | QoS 1/2, retained and alias-bearing publishes wait for capabilities. Ordinary non-retained, alias-free QoS 0 can enter the queue. | Validate against the current broker capabilities before admission. |
 | `EventLoopValidated` (C value 1) | Eligible publishes can enter the native queue, subject to channel and retained-work capacity. | Native processing performs the negotiated checks; tracked completion reports local rejection. |
 
-Intrinsic validation stays eager in both modes: malformed topics, alias zero,
-invalid properties and incompatible protocol options never enter the queue.
+Both modes reject malformed topics, alias zero, invalid properties and
+incompatible protocol options before admission. The codec also checks the
+MQTT Remaining Length limit of 268,435,455 bytes for the submitted PUBLISH.
+This includes the topic and its length prefix, the QoS 1/2 packet identifier,
+the encoded properties and their length prefix, and the payload. Exceeding
+this limit returns `COMMAND_INVALID` (`RUMQTTC_INVALID_ARGUMENT` in C) with
+delivery `NotAdmitted`. Increasing the publish budget cannot raise this limit.
+
 Admission means process-local ownership, not broker acceptance. QoS 0 completes
 at local network flush; QoS 1 at PUBACK; QoS 2 at terminal PUBREC rejection or
 PUBCOMP. A negative broker ACK retains its actual broker reason and ACK contents.

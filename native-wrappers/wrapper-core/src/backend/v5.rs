@@ -7,51 +7,76 @@ use crate::{
     V5IncomingPublishProperties, V5OutgoingPublishProperties, V5RetainForwardRule,
     V5SubscribeProperties, V5UnsubscribeProperties,
 };
+use rumqttc_v5::mqttbytes::borrowed::{PropertyRef, publish_encoded_len};
 pub use rumqttc_v5::valid_filter;
 
 use crate::validation::{protocol_option_error, validate_mqtt_utf8_string};
 
 pub fn validate_publish(command: &PublishCommand) -> Result<()> {
-    let PublishProtocolOptions::V5(properties) = &command.protocol else {
-        return Ok(());
+    let properties = match &command.protocol {
+        PublishProtocolOptions::VersionNeutral => None,
+        PublishProtocolOptions::V5(properties) => Some(properties),
     };
-    match properties.payload_format_indicator {
-        None | Some(0) => {}
-        Some(1) if std::str::from_utf8(&command.payload).is_ok() => {}
-        Some(_) => {
-            return Err(protocol_option_error(
-                "invalid payload format indicator or payload",
-            ));
-        }
-    }
-    if properties.topic_alias == Some(0) {
-        return Err(
-            protocol_option_error("topic alias must be greater than zero")
-                .with_publish_failure(crate::PublishFailure::TopicAliasZero),
-        );
-    }
-    if let Some(response_topic) = &properties.response_topic {
-        validate_mqtt_utf8_string(response_topic, "response topic")?;
-        if response_topic.is_empty() || response_topic.contains(['+', '#']) {
-            return Err(protocol_option_error(
-                "response topic must be a nonempty publish topic without wildcards",
-            ));
-        }
-    }
-    if properties
-        .correlation_data
-        .as_ref()
-        .is_some_and(|data| data.len() > usize::from(u16::MAX))
+    validate_publish_layout(
+        &command.topic,
+        command.qos,
+        command.payload.len(),
+        properties,
+    )?;
+    if properties.is_some_and(|p| p.payload_format_indicator == Some(1))
+        && std::str::from_utf8(&command.payload).is_err()
     {
-        return Err(protocol_option_error(
-            "correlation data exceeds the MQTT binary-data limit",
-        ));
-    }
-    validate_user_properties(&properties.user_properties, "PUBLISH user property")?;
-    if let Some(content_type) = &properties.content_type {
-        validate_mqtt_utf8_string(content_type, "content type")?;
+        return Err(protocol_option_error("invalid UTF-8 publish payload"));
     }
     Ok(())
+}
+
+fn validate_publish_layout(
+    topic: &str,
+    qos: QoS,
+    payload_len: usize,
+    properties: Option<&V5OutgoingPublishProperties>,
+) -> Result<()> {
+    // The event loop assigns the actual identifier later. Count its two bytes now.
+    let pkid = (qos != QoS::AtMostOnce).then_some(1);
+    publish_encoded_len(
+        topic,
+        to_qos(qos),
+        false,
+        pkid,
+        payload_len,
+        properties.into_iter().flat_map(publish_property_refs),
+    )
+    .map(|_| ())
+    .map_err(|error| match error {
+        rumqttc_v5::mqttbytes::Error::TopicAliasInvalid => {
+            protocol_option_error("topic alias must be greater than zero")
+                .with_publish_failure(crate::PublishFailure::TopicAliasZero)
+        }
+        _ => protocol_option_error(format!("invalid MQTT 5 PUBLISH: {error}")),
+    })
+}
+
+fn publish_property_refs(p: &V5OutgoingPublishProperties) -> impl Iterator<Item = PropertyRef<'_>> {
+    [
+        p.payload_format_indicator
+            .map(PropertyRef::PayloadFormatIndicator),
+        p.message_expiry_interval
+            .map(PropertyRef::MessageExpiryInterval),
+        p.topic_alias.map(PropertyRef::TopicAlias),
+        p.response_topic.as_deref().map(PropertyRef::ResponseTopic),
+        p.correlation_data
+            .as_deref()
+            .map(PropertyRef::CorrelationData),
+        p.content_type.as_deref().map(PropertyRef::ContentType),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        p.user_properties
+            .iter()
+            .map(|(key, value)| PropertyRef::UserProperty(key, value)),
+    )
 }
 
 pub fn disconnect_properties(
@@ -2088,6 +2113,50 @@ fn map_ordered_publish_error(error: &rumqttc_v5::PublishNoticeError) -> Error {
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    #[test]
+    fn publish_remaining_length_includes_identifier_and_encoded_properties() {
+        const MAX_REMAINING: usize = 268_435_455;
+        fn check(
+            topic: &str,
+            qos: QoS,
+            properties: Option<&V5OutgoingPublishProperties>,
+            overhead: usize,
+        ) {
+            let max_payload = MAX_REMAINING - overhead;
+            validate_publish_layout(topic, qos, max_payload, properties).unwrap();
+            let error =
+                validate_publish_layout(topic, qos, max_payload + 1, properties).unwrap_err();
+            assert_eq!(error.code(), crate::ErrorCode::CommandInvalid);
+            assert_eq!(error.delivery_status(), DeliveryStatus::NotAdmitted);
+            assert!(!error.retryable());
+            assert_eq!(error.publish_failure(), None);
+        }
+        check("a", QoS::AtMostOnce, None, 4);
+        check("a", QoS::AtLeastOnce, None, 6);
+        check("a", QoS::ExactlyOnce, None, 6);
+
+        let alias = V5OutgoingPublishProperties {
+            payload_format_indicator: Some(0),
+            message_expiry_interval: Some(60),
+            topic_alias: Some(1),
+            response_topic: Some("r".into()),
+            correlation_data: Some(bytes::Bytes::from_static(b"cc")),
+            content_type: Some("ct".into()),
+            user_properties: vec![("k".into(), "v".into()), (String::new(), String::new())],
+        };
+        // Empty topic, packet identifier, Property Length and all seven property kinds.
+        check("", QoS::ExactlyOnce, Some(&alias), 2 + 2 + 1 + 36);
+
+        // The Property Length prefix itself grows at 128 bytes.
+        for (body, prefix) in [(127, 1), (128, 2)] {
+            let properties = V5OutgoingPublishProperties {
+                content_type: Some("x".repeat(body - 3)),
+                ..Default::default()
+            };
+            check("a", QoS::AtMostOnce, Some(&properties), 3 + prefix + body);
+        }
+    }
 
     #[cfg(feature = "ordered-shutdown")]
     #[test]

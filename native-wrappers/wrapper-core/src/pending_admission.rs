@@ -583,16 +583,16 @@ pub fn validate_command(command: &Command, backend: &crate::backend::BackendClie
     let v4 = matches!(backend, crate::backend::BackendClient::V4(_));
     match command {
         Command::Publish(p) => {
-            crate::validation::validate_mqtt_utf8_string(&p.topic, "publish topic")?;
-            let alias = matches!(&p.protocol, P::V5(p) if p.topic_alias.is_some());
-            if p.topic.contains(['+', '#']) || (p.topic.is_empty() && !alias) {
-                return Err(invalid("invalid publish topic"));
-            }
-            if v4 && !matches!(p.protocol, P::VersionNeutral) {
-                return Err(invalid("MQTT 5 properties require MQTT 5"));
-            }
-            crate::backend::v5::validate_publish(p)?;
-            if !v4 {
+            if v4 {
+                if !matches!(p.protocol, P::VersionNeutral) {
+                    return Err(invalid("MQTT 5 properties require MQTT 5"));
+                }
+                crate::validation::validate_mqtt_utf8_string(&p.topic, "publish topic")?;
+                if p.topic.contains(['+', '#']) || p.topic.is_empty() {
+                    return Err(invalid("invalid publish topic"));
+                }
+            } else {
+                crate::backend::v5::validate_publish(p)?;
                 let limits = backend.publish_budget_snapshot()?.limits;
                 let charged = command_charge(command)?.checked_add(if p.topic.is_empty() {
                     usize::from(u16::MAX)
@@ -669,31 +669,12 @@ fn validate_packet_size(command: &Command, v4: bool) -> Result<()> {
             .map(|(k, v)| 5 + k.len() as u128 + v.len() as u128)
             .sum()
     }
-    fn field(s: Option<usize>) -> u128 {
-        s.map_or(0, |n| 3 + n as u128)
-    }
     let remaining = match command {
-        Command::Publish(p) => {
-            let properties = match &p.protocol {
-                crate::PublishProtocolOptions::VersionNeutral => 0,
-                crate::PublishProtocolOptions::V5(p) => {
-                    users(&p.user_properties)
-                        + field(p.response_topic.as_ref().map(String::len))
-                        + field(p.correlation_data.as_ref().map(bytes::Bytes::len))
-                        + field(p.content_type.as_ref().map(String::len))
-                        + u128::from(p.payload_format_indicator.is_some()) * 2
-                        + u128::from(p.topic_alias.is_some()) * 3
-                        + u128::from(p.message_expiry_interval.is_some()) * 5
-                }
-            };
+        // MQTT 5 PUBLISH was already checked by the codec in validate_publish.
+        Command::Publish(p) if v4 => {
             2 + p.topic.len() as u128
                 + p.payload.len() as u128
                 + u128::from(p.qos != crate::QoS::AtMostOnce) * 2
-                + if v4 {
-                    0
-                } else {
-                    properties + width(properties)
-                }
         }
         Command::Subscribe(p) => {
             let properties = match &p.protocol {

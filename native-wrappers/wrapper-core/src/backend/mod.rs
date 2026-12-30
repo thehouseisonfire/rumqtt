@@ -171,6 +171,7 @@ impl BackendClient {
     pub(crate) fn try_publish(&self, command: PublishCommand) -> Result<CompletionFuture> {
         match self {
             Self::V4(client) => {
+                crate::validation::validate_mqtt_utf8_string(&command.topic, "publish topic")?;
                 if matches!(command.protocol, PublishProtocolOptions::V5(_)) {
                     return Err(protocol_option_error(
                         "MQTT 5 publish properties require MQTT 5",
