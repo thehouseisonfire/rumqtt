@@ -306,6 +306,11 @@ def run_case(
                         broker = broker_start(args.mosquitto, config, port, broker_log, host=listen_host)
                     resume()
                     _, result["measurements"] = message("finished")
+                    if scenario == "publish":
+                        completed = len(result["measurements"]["completion_ns"])
+                        expected = count * args.rounds
+                        if completed != expected:
+                            raise RuntimeError(f"expected {expected} publish completions, received {completed}")
                     reconnect = result.get("reconnect_peer")
                     if reconnect is not None:
                         measurements = result["measurements"]
@@ -378,6 +383,9 @@ def main() -> int:
     parser.add_argument("--transports", nargs="+", choices=["tcp", "tls", "ws", "wss"], default=["tcp"])
     parser.add_argument("--repetitions", type=int, default=7)
     parser.add_argument("--rounds", type=int, default=10)
+    parser.add_argument(
+        "--require-all", action="store_true", help="Fail the matrix even for resource-limited startup cases"
+    )
     args = parser.parse_args()
     consumers = args.consumers or (["c", "python"] if args.python_library else ["c"])
     if any(count < 1 or count > 1000 for count in args.counts) or not 1 <= args.rounds <= 1000 or args.repetitions < 1:
@@ -465,7 +473,7 @@ def main() -> int:
             modes = modes[offset:] + modes[:offset]
             for mode in modes:
                 result = run_case(args, consumer, mode, count, protocol, qos, scenario, transport, repetition, stage)
-                if result["status"] == "failed":
+                if result["status"] == "failed" or (args.require_all and result["status"] != "passed"):
                     failures.append(result["case"])
     return bool(failures)
 

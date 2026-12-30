@@ -88,8 +88,8 @@ cross-platform TCP results are documented in the
 - [x] Compare numeric dialing and concurrent DNS during reconnect bursts with
   100 and 500 C clients on Linux. Record peak thread counts, convergence, and
   QoS 1 peer latency while a separate broker stays online.
-- [ ] Measure WSS at 1,000 clients and repeat the WS/WSS comparison on macOS and
-  Windows.
+- [x] Measure WSS at 1,000 clients on Linux.
+- [x] Repeat the WS/WSS comparison on macOS and Windows.
 - [x] Verify capacity, shutdown/start races, failed start, task panic/cancellation,
   callback retention, release ordering, final-owner cleanup, and repeated creation
   without leaked tasks or workers. Verify timeout followed by successful teardown.
@@ -148,6 +148,17 @@ and Windows. The runs cover both MQTT versions at 1, 10, 100, and 1,000 clients.
 [CI run and artifacts](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)
 
 The [matched-endpoint results](../native-wrappers/wrapper-core/benches/execution.md#matched-endpoint-linux-measurements)
-cover TCP/WS/WSS through 100 clients and TCP/WS at 1,000 clients. The paired DNS
+cover TCP/WS/WSS through 100 clients and TCP/WS at 1,000 clients. All 24
+[Linux WSS runs at 1,000 clients](../native-wrappers/wrapper-core/benches/execution.md#wss-at-1000-clients-on-linux)
+completed, including 600,000 QoS 1 publishes and teardown. The paired DNS
 measurements cover retained workers after startup and peak threads during a
-reconnect burst. WSS at 1,000 clients and WS/WSS runs outside Linux remain open.
+reconnect burst.
+
+The [manual benchmark workflow](../.github/workflows/native-execution.yml)
+compares WS and WSS at all four client counts. The
+[macOS and Windows results](../native-wrappers/wrapper-core/benches/execution.md#hosted-ws-and-wss-comparison)
+cover 192 passing cases per platform, including both MQTT versions, both
+consumers and both execution modes. The
+[follow-up Linux and Windows runs](../native-wrappers/wrapper-core/benches/execution.md#hosted-linux-and-windows-follow-up)
+passed all 384 cases with the pinned Linux broker. This completes the shared-context scope.
+Caller-driven execution and foreign-reactor integration remain separate follow-ups.

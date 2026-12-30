@@ -1,0 +1,115 @@
+name: Native execution benchmarks
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tcp_smoke:
+        description: Run the routine TCP suite in place of the full WebSocket comparison.
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: "-D warnings"
+
+defaults:
+  run:
+    shell: bash
+    working-directory: native-wrappers
+
+jobs:
+  execution-measurements:
+    name: C and asyncio execution resources on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.tcp_smoke && 45 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-execution-measurements
+          workspaces: native-wrappers -> target
+      - uses: ./.github/actions/native-c-test-tools
+        if: runner.os != 'Linux' || inputs.tcp_smoke
+      - name: Build Mosquitto with built-in WebSockets on Linux
+        if: runner.os == 'Linux' && !inputs.tcp_smoke
+        working-directory: ${{ runner.temp }}
+        run: |
+          # Ubuntu's Mosquitto 2.0/libwebsockets exceeds the startup budget at 1,000 WSS clients.
+          sudo apt-get update
+          sudo apt-get install -y libcjson-dev libssl-dev libargon2-dev
+          archive=mosquitto-2.1.4.tar.gz
+          curl --fail --location --retry 4 --retry-all-errors --max-time 120 \
+            --output "$archive" "https://mosquitto.org/files/source/$archive"
+          echo "ca30b26ccd3041c0e11fc407fe4f2e62bc445e8d8dea94a083cc60c09bd5ea30  $archive" | sha256sum --check
+          tar -xzf "$archive"
+          cmake -S mosquitto-2.1.4 -B broker-build -DCMAKE_BUILD_TYPE=Release \
+            -DWITH_WEBSOCKETS_BUILTIN=ON -DWITH_HTTP_API=OFF -DWITH_TESTS=OFF \
+            -DWITH_APPS=OFF -DWITH_CLIENTS=OFF -DWITH_PLUGINS=OFF -DWITH_DOCS=OFF
+          cmake --build broker-build --target mosquitto --parallel 4
+          echo "MOSQUITTO_BIN=$PWD/broker-build/src/mosquitto" >> "$GITHUB_ENV"
+      - name: Build real release consumers
+        run: |
+          python -m pip install psutil
+          cargo build --locked --release -p rumqttc-c-next
+          python_link_args=()
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # The extension resolves Python symbols from the loading interpreter.
+            python_link_args=(-C link-arg=-undefined -C link-arg=dynamic_lookup)
+          fi
+          cargo rustc --locked --release -p rumqttc-python-next --lib \
+            --features benchmark-testing,pyo3/extension-module -- "${python_link_args[@]}"
+          cmake -S c/tests/native -B target/execution-release -DCMAKE_BUILD_TYPE=Release \
+            -DRUMQTTC_LIBRARY_DIR="$PWD/target/release"
+          cmake --build target/execution-release --config Release --target rumqttc-native-execution-benchmark
+      - name: Measure client-count scaling and retain raw evidence
+        run: |
+          execution_binary=target/execution-release/rumqttc-native-execution-benchmark
+          case "$RUNNER_OS" in
+            Windows)
+              execution_binary=target/execution-release/Release/rumqttc-native-execution-benchmark.exe
+              python_library=target/release/rumqttc_python.dll
+              c_library=target/release/rumqttc.dll
+              ;;
+            macOS)
+              # Allow descriptors for 1,000 sockets and per-client Tokio runtimes.
+              if (( $(ulimit -Sn) < 8192 )); then ulimit -Sn 8192; fi
+              python_library=target/release/librumqttc_python.dylib
+              c_library=target/release/librumqttc.dylib
+              ;;
+            Linux)
+              python_library=target/release/librumqttc_python.so
+              c_library=target/release/librumqttc.so
+              ;;
+          esac
+          if [[ "${{ inputs.tcp_smoke }}" == true ]]; then
+            profile=(--transports tcp --qos 0 1 2 --scenarios idle publish incoming periodic reconnect hotspot
+                     --repetitions 1 --rounds 5)
+          else
+            profile=(--transports ws wss --qos 1 --scenarios publish --repetitions 3 --rounds 25 --require-all)
+          fi
+          python wrapper-core/benches/execution_matrix.py --binary "$execution_binary" --c-library "$c_library" \
+            --python-library "$python_library" --consumers c python --protocols 1 2 --counts 1 10 100 1000 \
+            "${profile[@]}" --output target/execution-measurements
+      - name: Summarize individual runs, including incomplete cases
+        if: always() && hashFiles('native-wrappers/target/execution-measurements/environment.json') != ''
+        run: |
+          python wrapper-core/benches/summarize_execution.py target/execution-measurements \
+            target/execution-measurements/summary.csv
+      - name: Preserve resource and latency samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: execution-measurements-${{ runner.os }}
+          path: native-wrappers/target/execution-measurements

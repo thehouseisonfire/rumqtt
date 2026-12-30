@@ -1,4 +1,6 @@
-# Linux execution evidence
+# Execution evidence
+
+## Original TCP comparison and TLS smoke tests
 
 Release builds on an Intel Core i5-13500H (16 logical CPUs), Linux 7.2.9
 CachyOS/glibc 2.44, Rust 1.96.1, Python 3.14.7 and Mosquitto 2.1.2.
@@ -50,3 +52,51 @@ These files cover the original Linux TCP comparison and separate TLS smoke runs
 for both consumers and MQTT versions. The broker used for this dataset lacked
 WebSocket listener support. [Later results](../execution.md) cover TCP CI on
 macOS and Windows and the matched-endpoint Linux transport measurements.
+
+## Linux WSS at 1,000 clients
+
+The [WSS comparison](../execution.md#wss-at-1000-clients-on-linux) used release
+artifacts built at `f142e2c` on the i5-13500H with CPUs 12–15 selected by
+`taskset`. Each consumer ran both MQTT versions in both execution modes three
+times, with 25 rounds per run. All 24 runs completed. The comparison includes
+all samples, including startup retries and high-latency runs.
+
+- [Environment](linux-wss-1000-environment.json) records the build, source hashes,
+  tool versions and affinity. The executable path is relative to the repository root.
+- [Per-run CSV](linux-wss-1000.csv) contains the output of `summarize_execution.py`.
+- [Raw JSON Lines](linux-wss-1000.jsonl.gz) uses the same `suite` and `record`
+  format as the original archive. Each record also includes `broker_connections`
+  derived from the Mosquitto log. It counts distinct client IDs and TLS 1.3
+  connections and lists IDs that connected more than once with their counts.
+
+The original runner produced these records before the addition of `--require-all`.
+Each record was checked for a passing status, 1,000 distinct expected client IDs,
+25,000 completion samples and a completed teardown.
+
+## Hosted WS and WSS comparison
+
+[Run 52727614325](https://github.com/thehouseisonfire/rumqtt/actions/runs/52727614325)
+used the release consumers built at `1db144f9`. The archived summaries below
+preserve all 192 cases per platform, including resources, startup and teardown
+times, throughput and latency distributions. Only line endings were normalized.
+
+| Runner | Mosquitto | Per-run results | Build and host details |
+| --- | --- | --- | --- |
+| macOS 15.8.3 arm64 | 2.1.4 | [CSV](ws-wss-ci/macos.csv) | [JSON](ws-wss-ci/macos-environment.json) |
+| Windows Server 2025 x64 | 2.1.2 | [CSV](ws-wss-ci/windows.csv) | [JSON](ws-wss-ci/windows-environment.json) |
+
+[Run 52855679755](https://github.com/thehouseisonfire/rumqtt/actions/runs/52855679755)
+used the same consumers at `5b292a09` with a pinned Linux broker. Its 192 Linux
+and 192 Windows cases all passed. Keep the two Windows runs separate when
+comparing medians.
+
+| Runner | Mosquitto | Per-run results | Build and host details |
+| --- | --- | --- | --- |
+| Linux x64 | 2.1.4 | [CSV](ws-wss-ci/linux-52855679755.csv) | [JSON](ws-wss-ci/linux-52855679755-environment.json) |
+| Windows x64 | 2.1.2 | [CSV](ws-wss-ci/windows-52855679755.csv) | [JSON](ws-wss-ci/windows-52855679755-environment.json) |
+
+The Actions artifacts include per-case JSON and broker logs while GitHub
+retains them. Regenerating each CSV with `summarize_execution.py` reproduced
+the uploaded summary. Each case had one completion per client per round, and
+the stored p99 matched the sorted raw samples. See the
+[1,000-client comparison](../execution.md#hosted-ws-and-wss-comparison).

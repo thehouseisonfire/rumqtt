@@ -32,12 +32,12 @@ and another supported architecture; no public shard API is shipped.
 
 [Execution measurements](../native-wrappers/wrapper-core/benches/execution.md)
 record raw samples, artifact hashes, methodology, regressions, ownership and
-teardown contracts. Release-build TCP scaling runs completed on Linux, macOS,
-and Windows through real C and asyncio consumers. Linux also has matched
-TCP/WS/WSS measurements through 100 clients, WS measurements at 1,000 clients,
-and paired DNS workloads for retained workers and peak threads during a
-reconnect burst with a healthy peer.
-[CI run and artifacts](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)
+teardown contracts. Release C and asyncio consumers ran
+[TCP](https://github.com/thehouseisonfire/rumqtt/actions/runs/49154851529)
+and [WS/WSS](../native-wrappers/wrapper-core/benches/execution.md#hosted-ws-and-wss-comparison)
+through 1,000 clients on Linux, macOS and Windows. Linux also has paired DNS
+workloads for retained workers and peak threads during a reconnect burst with
+a healthy peer.
 
 Python's shared selector is benchmark-only; production Python/JavaScript startup
 continues to use dedicated execution.

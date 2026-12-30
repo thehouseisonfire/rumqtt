@@ -126,10 +126,12 @@ interval and process CPU-time resolution limit small
 CPU comparisons. Allocator-retained memory after teardown is not a leak test.
 
 Successful context join and a separate repeated-creation native test verify
-thread teardown. Raw startup failures are preserved as `startup_failed` and
-never treated as successful 1,000-client measurements. The runner fails for
-traffic, teardown or broker errors. A startup-failed row needs its recorded
-error reviewed before attributing it to a resource limit.
+thread teardown. The runner records startup failures as `failed` or
+`resource_limit` and preserves the original error. The latter classification
+uses the error message and needs review. By default a resource limit allows a
+partial comparison. Use `--require-all` to fail the matrix if any case hits
+a resource limit. Broker, traffic and teardown errors always fail the matrix. The
+`publish` scenario also checks for one completion per client per round.
 
 TCP, Rustls TLS, WS and WSS can be selected with `--transports`; Mosquitto must
 support the requested listener. The default listener and client dial address are
@@ -149,15 +151,16 @@ a concurrent workload.
 
 ## Reproduction
 
-From the repository root, with Python 3.12+, `psutil`, CMake, a C compiler and
-Mosquitto installed:
+Run these commands from the repository root with Python 3.12+, `psutil`,
+CMake, a C compiler and Mosquitto installed. The TLS fixture uses the
+`openssl` command for TLS and WSS.
 
 ```sh
-cargo build --manifest-path native-wrappers/Cargo.toml --release \
-  -p rumqttc-c-next -p rumqttc-python-next \
-  --features rumqttc-python-next/benchmark-testing,pyo3/extension-module
+cargo build --manifest-path native-wrappers/Cargo.toml --locked --release -p rumqttc-c-next
+cargo rustc --manifest-path native-wrappers/Cargo.toml --locked --release \
+  -p rumqttc-python-next --lib --features benchmark-testing,pyo3/extension-module
 cmake -S native-wrappers/c/tests/native -B native-wrappers/target/execution-release \
-  -DRUMQTTC_LIBRARY_DIR="$PWD/native-wrappers/target/release"
+  -DCMAKE_BUILD_TYPE=Release -DRUMQTTC_LIBRARY_DIR="$PWD/native-wrappers/target/release"
 cmake --build native-wrappers/target/execution-release --config Release \
   --target rumqttc-native-execution-benchmark
 python3 native-wrappers/wrapper-core/benches/execution_matrix.py \
@@ -168,7 +171,8 @@ python3 native-wrappers/wrapper-core/benches/execution_matrix.py \
   --output native-wrappers/target/execution-measurements
 ```
 
-On macOS use `.dylib`; Windows uses `Release/...exe` and `rumqttc_python.dll`.
+On macOS use `.dylib` and append `-- -C link-arg=-undefined -C link-arg=dynamic_lookup`
+to the Python build. Windows uses `Release/...exe`, `rumqttc.dll` and `rumqttc_python.dll`.
 `--shards-binary`/`--shards-python-library` add the private comparator described
 above, built separately and copied before restoring/rebuilding the selected
 source. The normal command compares only dedicated and selected shared mode.
@@ -184,10 +188,18 @@ Reported percentile comparisons use medians of per-run percentiles, rather than
 pooled packet percentiles. CSV retains individual-run rates, percentiles,
 maximum latency, startup/teardown timings and resource snapshots.
 
-CI runs the real C and Python workload on Linux, macOS and Windows and uploads
-raw resource/latency artifacts. CI's single repetition is a smoke/measurement
-artifact, not a statistically stable seven-run result. Local platform evidence
-and any unexecuted platform coverage are recorded below.
+### CI profiles
+
+Routine native-wrapper CI calls [Native execution benchmarks](../../../.github/workflows/native-execution.yml)
+for one TCP repetition on Linux, macOS and Windows. Use **Actions → Native execution
+benchmarks → Run workflow** for the full WS/WSS comparison. It runs 192 cases per
+platform across both consumers, both MQTT versions, both execution modes, two
+transports, four client counts and three repetitions. Each case uses 25 rounds
+of tracked QoS 1 publishes against a fresh broker at `127.0.0.1`.
+
+Each `execution-measurements-<OS>` artifact includes the environment, per-case
+JSON and logs, and a `summary.csv` of individual runs. Failed jobs retain the
+available evidence. Check for 192 passing rows before comparing the medians.
 
 ## Results
 
@@ -339,8 +351,8 @@ versions, 1/10/100/1,000 clients, and the six workload scenarios. The
 `execution-measurements-*` artifacts contain raw samples from one repetition
 and five rounds per case. The multi-repetition Linux results and private shard
 comparison above provide the evidence used for the architecture decision.
-[TODO33](../../../todos/TODO33.md#verification-and-completion) tracks the remaining
-platform and workload coverage.
+The [WebSocket comparison](#hosted-ws-and-wss-comparison) adds the matched
+transport runs tracked by [TODO33](../../../todos/TODO33.md#verification-and-completion).
 
 Local validation also passed workspace Rust tests, all 19 wrapper-core feature
 profiles, the shared composed-feature suite, strict workspace Clippy, native
@@ -396,8 +408,102 @@ C and 60–66 MiB in asyncio. C's WS completion p99 rose from 30.99 to 36.52 ms
 for MQTT 3.1.1 and from 32.86 to 34.09 ms for MQTT 5. Its rates changed from
 28.6 to 27.6 and from 26.9 to 27.6 thousand completions/s, respectively.
 Asyncio's WS p99 fell from 75.97 to 69.55 ms for MQTT 3.1.1 and from 79.65 to
-69.92 ms for MQTT 5. WSS at 1,000 clients and the equivalent WS/WSS runs on
-macOS and Windows remain open.
+69.92 ms for MQTT 5.
+
+### WSS at 1,000 clients on Linux
+
+All 24 [release runs](execution-results/linux-wss-1000.csv) passed, including
+teardown. Each run connected 1,000 distinct clients and recorded 25,000 QoS 1
+completions. This follow-up used the same numeric endpoint, CPU affinity and
+publish workload as the earlier transport runs, with Mosquitto 2.1.4 and a newer
+client build. Compare the two modes within this run series. The WS and WSS
+results at 1,000 clients come from different builds.
+
+Values are medians of three runs. RSS and thread counts describe the idle
+consumer process. Rate is thousands of observed completions per second.
+
+| Consumer | MQTT | Execution | Threads | RSS (MiB) | Rate | p99 (ms) | Teardown (ms) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| C | 3.1.1 | Dedicated | 1,001 | 326.6 | 25.8 | 32.33 | 106.5 |
+| C | 3.1.1 | Shared | 4 | 237.4 | 26.3 | 36.53 | 34.8 |
+| C | 5 | Dedicated | 1,001 | 350.8 | 25.6 | 30.16 | 105.3 |
+| C | 5 | Shared | 4 | 253.7 | 26.2 | 35.80 | 36.7 |
+| asyncio | 3.1.1 | Dedicated | 1,008 | 352.0 | 10.3 | 82.39 | 100.9 |
+| asyncio | 3.1.1 | Shared | 11 | 265.3 | 11.9 | 69.68 | 83.0 |
+| asyncio | 5 | Dedicated | 1,008 | 376.2 | 10.3 | 80.75 | 101.8 |
+| asyncio | 5 | Shared | 11 | 278.6 | 12.0 | 70.88 | 85.3 |
+
+Shared execution saved 87–98 MiB of idle RSS and shortened median teardown in
+all four comparisons. Every process returned to one thread in C or eight in
+asyncio after teardown. Median p99 improved in asyncio but increased in C.
+The three shared C MQTT 5 runs had p99 values of 80.94, 35.80 and 35.45 ms.
+This spread matters for applications sensitive to tail latency.
+
+Sequential startup took a median of 44.1 s in C and 45.0 s in asyncio for
+each mode and protocol. One shared asyncio MQTT 3.1.1 run took 74.1 s.
+The broker recorded a second connection for three client IDs during startup.
+The [raw results](execution-results/README.md#linux-wss-at-1000-clients)
+include that run.
+
+### Hosted WS and WSS comparison
+
+The [December 30 benchmark run](https://github.com/thehouseisonfire/rumqtt/actions/runs/52727614325)
+used the full [WS/WSS profile](#ci-profiles) at `1db144f9`. All 192 cases on
+each of macOS and Windows passed, including 1,333,200 completions per platform.
+The [per-run CSVs and environment reports](execution-results/README.md#hosted-ws-and-wss-comparison)
+cover every client count. The hosts and broker versions differed. Compare
+execution modes within each platform and transport.
+
+At 1,000 clients, shared execution reduced idle thread counts by 997 for
+both consumers on both platforms. Counts fell from 1,001 to 4 in C and
+1,007 to 10 in asyncio on macOS. They fell from 1,005 to 8 in C and 1,012
+to 15 in asyncio on Windows. After teardown the respective processes had
+1 and 7 threads on macOS and 5 and 12 threads on Windows in both modes.
+
+Each cell below shows dedicated / shared medians of three 1,000-client runs.
+RSS is measured at idle. Rate is thousands of observed completions per second.
+
+| OS | Client | MQTT | Transport | RSS (MiB) | Rate | p99 (ms) | Teardown (ms) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| macOS | C | 3.1.1 | WS | 291.9 / 231.1 | 25.2 / 42.4 | 41.34 / 38.59 | 134.9 / 35.3 |
+| macOS | C | 3.1.1 | WSS | 350.8 / 255.5 | 20.4 / 38.7 | 63.99 / 38.02 | 159.8 / 42.0 |
+| macOS | C | 5 | WS | 327.4 / 247.4 | 25.1 / 45.8 | 47.17 / 26.48 | 178.5 / 32.7 |
+| macOS | C | 5 | WSS | 370.0 / 272.6 | 22.1 / 39.6 | 47.80 / 35.40 | 189.3 / 43.0 |
+| macOS | asyncio | 3.1.1 | WS | 320.5 / 257.2 | 10.4 / 18.9 | 99.36 / 50.93 | 107.9 / 68.0 |
+| macOS | asyncio | 3.1.1 | WSS | 378.1 / 281.3 | 10.1 / 15.3 | 92.47 / 69.02 | 89.8 / 80.2 |
+| macOS | asyncio | 5 | WS | 352.6 / 273.8 | 11.9 / 18.4 | 90.12 / 55.89 | 95.5 / 64.4 |
+| macOS | asyncio | 5 | WSS | 394.3 / 298.3 | 11.5 / 14.5 | 92.52 / 67.25 | 89.2 / 83.8 |
+| Windows | C | 3.1.1 | WS | 308.9 / 221.8 | 16.4 / 25.7 | 53.69 / 38.41 | 273.9 / 86.6 |
+| Windows | C | 3.1.1 | WSS | 359.1 / 247.0 | 13.6 / 20.6 | 69.18 / 72.65 | 271.3 / 115.9 |
+| Windows | C | 5 | WS | 345.8 / 247.2 | 15.5 / 23.4 | 62.76 / 48.63 | 268.5 / 97.2 |
+| Windows | C | 5 | WSS | 395.9 / 272.6 | 14.8 / 23.0 | 58.84 / 43.13 | 288.8 / 111.4 |
+| Windows | asyncio | 3.1.1 | WS | 333.9 / 245.5 | 5.8 / 6.6 | 193.57 / 143.86 | 267.5 / 175.8 |
+| Windows | asyncio | 3.1.1 | WSS | 384.3 / 271.4 | 5.8 / 6.5 | 166.76 / 144.44 | 237.8 / 189.4 |
+| Windows | asyncio | 5 | WS | 370.0 / 271.5 | 5.7 / 6.6 | 163.61 / 141.93 | 223.8 / 179.7 |
+| Windows | asyncio | 5 | WSS | 421.9 / 296.6 | 5.6 / 6.7 | 167.66 / 145.97 | 257.3 / 206.6 |
+
+Shared execution reduced median idle RSS and teardown time and increased
+median completion rates in all 16 comparisons on macOS and Windows. Median
+completion p99 fell in 15 of the 16. On Windows, C over WSS with MQTT 3.1.1
+had a higher p99 despite the rate increasing from 13.6 to 20.6 thousand
+completions per second. The local Linux WSS measurements also show that
+resource savings can come with higher tail latency.
+
+### Hosted Linux and Windows follow-up
+
+The first Ubuntu job timed out with Mosquitto 2.0.22 and libwebsockets.
+The 1,000-client WSS cases hit the 120-second startup limit. The manual
+Linux profile now builds Mosquitto 2.1.4 with built-in WebSockets. Routine
+TCP jobs still use the distribution package.
+
+[Run 52855679755](https://github.com/thehouseisonfire/rumqtt/actions/runs/52855679755)
+completed all 192 cases on each of Linux and Windows, with 2,666,400 QoS 1
+completions in total. At 1,000 clients, shared execution saved 997 idle
+threads in all 16 comparisons and reduced median idle RSS by 60–125 MiB.
+Median throughput increased and teardown time fell in all 16. Median p99
+fell in 15 comparisons. Linux C over WS with MQTT 5 moved from 38.19 to
+38.98 ms. The Windows C MQTT 3.1.1 WSS result changed direction between
+runs, illustrating the variability of tail latency on hosted runners.
 
 ### DNS and retained blocking workers
 
@@ -420,10 +526,12 @@ added 20–30 ms to C startup and 27–39 ms to asyncio startup, across both mod
 and protocols. The reconnect workload below measures how many workers the
 pool creates when clients resolve addresses concurrently.
 
-To reproduce the Linux transport runs, add `--qos 1 --scenarios publish --rounds 25
---repetitions 3` to the runner command above. Use `--counts 1 10 100 --transports
-tcp ws wss` for the three transports, or `--counts 1000 --transports tcp ws` for
-the larger cases. For the DNS pair, use `--counts 10 100 --transports tcp
+To reproduce the Linux transport runs, replace the runner's round and repetition
+options above with `--qos 1 --scenarios publish --rounds 25 --repetitions 3 --require-all`.
+Use `--counts 1 10 100 --transports tcp ws wss` for the three transports.
+At 1,000 clients, use `--counts 1000 --transports tcp ws` for the original
+comparison and `--counts 1000 --transports wss` for the follow-up.
+For the DNS pair, use `--counts 10 100 --transports tcp
 --listen-address ::1` and run once with `--dial-host localhost` and once with the
 default numeric address. Give each profile its own `--output` directory.
 
