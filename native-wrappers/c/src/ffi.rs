@@ -6063,8 +6063,8 @@ pub unsafe extern "C" fn rumqttc_event_v5_response_topic(
         }
         let event = unsafe { event_ref(event) }?;
         let value = &v5_properties(event)?.response_topic;
-        let view = value.as_deref().map_or_else(
-            || rumqttc_string_view_t {
+        let view = value.as_deref().map_or(
+            rumqttc_string_view_t {
                 data: ptr::null(),
                 len: 0,
             },
@@ -6102,8 +6102,8 @@ pub unsafe extern "C" fn rumqttc_event_v5_correlation_data(
         }
         let event = unsafe { event_ref(event) }?;
         let value = &v5_properties(event)?.correlation_data;
-        let view = value.as_deref().map_or_else(
-            || rumqttc_bytes_view_t {
+        let view = value.as_deref().map_or(
+            rumqttc_bytes_view_t {
                 data: ptr::null(),
                 len: 0,
             },
@@ -6141,8 +6141,8 @@ pub unsafe extern "C" fn rumqttc_event_v5_content_type(
         }
         let event = unsafe { event_ref(event) }?;
         let value = &v5_properties(event)?.content_type;
-        let view = value.as_deref().map_or_else(
-            || rumqttc_string_view_t {
+        let view = value.as_deref().map_or(
+            rumqttc_string_view_t {
                 data: ptr::null(),
                 len: 0,
             },

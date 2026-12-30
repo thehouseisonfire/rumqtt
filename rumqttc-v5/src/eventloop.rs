@@ -1097,22 +1097,13 @@ impl EventLoop {
     }
 
     fn observe_configuration_route(&self) {
-        let route = self.active_redirect.as_ref().map_or_else(
-            || {
-                if self.configuration_origin {
-                    crate::ConnectionRoute::Origin
-                } else {
-                    crate::ConnectionRoute::PermanentTarget
-                }
-            },
-            |active| {
-                if active.outcome.reason == RedirectReason::UseAnotherServer {
-                    crate::ConnectionRoute::TemporaryTarget
-                } else {
-                    crate::ConnectionRoute::PermanentTarget
-                }
-            },
-        );
+        let route = match &self.active_redirect {
+            Some(active) if active.outcome.reason == RedirectReason::UseAnotherServer => {
+                crate::ConnectionRoute::TemporaryTarget
+            }
+            None if self.configuration_origin => crate::ConnectionRoute::Origin,
+            _ => crate::ConnectionRoute::PermanentTarget,
+        };
         if let Some(observation) = &self.connection_observation {
             observation.set_route(route);
         }
@@ -4014,15 +4005,14 @@ impl EventLoop {
             );
             self.clean_with_notice_reason(NoticeFailureReason::Redirected);
         }
-        // A redirect can span polls. If the caller selected a new session,
-        // discard the old state before applying the redirect policy and
-        // leave the newly selected checkpoint intact.
-        if !self.session.identity().matches(&self.options) {
-            self.prepare_session_for_connect();
-        } else {
+        if self.session.identity().matches(&self.options) {
             self.pending_server_redirect = Some(PendingServerRedirect::Checkpoint(outcome.clone()));
             self.checkpoint_after_connection_loss().await?;
             self.pending_server_redirect = None;
+        } else {
+            // A redirect can span polls. Discard the old state without
+            // overwriting the checkpoint selected between polls.
+            self.prepare_session_for_connect();
         }
         if self.pending_redirect_shutdown {
             return Err(self.finish_redirected_shutdown());

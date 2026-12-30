@@ -450,6 +450,12 @@ impl CompletionHandle {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Admission {
+    pub operation_id: OperationId,
+    pub completion: CompletionHandle,
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
@@ -788,10 +794,4 @@ mod tests {
         drop(handle);
         assert_eq!(last.wait().unwrap(), Completion::Acknowledged);
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct Admission {
-    pub operation_id: OperationId,
-    pub completion: CompletionHandle,
 }

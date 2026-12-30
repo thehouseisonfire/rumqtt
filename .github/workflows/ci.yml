@@ -160,6 +160,9 @@ jobs:
   codec-fuzz:
     name: Borrowed codec fuzz smoke
     runs-on: ubuntu-latest
+    env:
+      # A prebuilt cargo-fuzz can default to musl, whose static libc conflicts with ASan.
+      FUZZ_TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -168,9 +171,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
-      - run: cargo fuzz build --fuzz-dir fuzz
-      - run: cargo fuzz run --fuzz-dir fuzz borrowed_v4 -- -max_total_time=10
-      - run: cargo fuzz run --fuzz-dir fuzz borrowed_v5 -- -max_total_time=10
+      - run: cargo fuzz build --fuzz-dir fuzz --target "$FUZZ_TARGET"
+      - run: cargo fuzz run --fuzz-dir fuzz --target "$FUZZ_TARGET" borrowed_v4 -- -max_total_time=10
+      - run: cargo fuzz run --fuzz-dir fuzz --target "$FUZZ_TARGET" borrowed_v5 -- -max_total_time=10
       - run: cargo miri test -p mqttbytes-core-next --no-default-features -- cursor::tests
       - run: cargo miri test -p mqttbytes-v4-next -p mqttbytes-v5-next --no-default-features --test borrowed_codec every
 
