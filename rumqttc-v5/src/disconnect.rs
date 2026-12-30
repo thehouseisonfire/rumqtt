@@ -1,9 +1,8 @@
 //! Ordered, process-local publish shutdown completion.
 
 use crate::eventloop::RequestEnvelope;
+use crate::notice::{PublishNoticeTx, TrackedNoticeTx};
 use crate::{ConnectionError, PublishNoticeError, Request};
-pub type TerminalCheckpoint =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ConnectionError>> + Send>>;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -15,6 +14,28 @@ pub struct Ledger {
     failure: OnceLock<PublishNoticeError>,
 }
 impl Ledger {
+    pub(crate) fn observe_publish(
+        self: &Arc<Self>,
+        request: &Request,
+        notice: Option<TrackedNoticeTx>,
+    ) -> Option<TrackedNoticeTx> {
+        if !matches!(request, Request::Publish(_) | Request::PubRel(_)) {
+            return notice;
+        }
+        let mut publish_notice = match notice {
+            Some(TrackedNoticeTx::Publish(notice)) => notice,
+            _ => PublishNoticeTx::internal(),
+        };
+        publish_notice.observe(self);
+        Some(TrackedNoticeTx::Publish(publish_notice))
+    }
+
+    // A provisional checkpoint can lose a publish before it has a notice.
+    // Like a completed observation, retain the first loss for a later fence.
+    pub(crate) fn record_failure(&self, error: PublishNoticeError) {
+        let _ = self.failure.set(error);
+    }
+
     pub fn result(&self) -> Result<bool, DisconnectNoticeError> {
         // Acquire completed observations before inspecting the failure they published.
         let pending = self.pending.load(Ordering::Acquire);
@@ -32,10 +53,16 @@ impl Observation {
         ledger.pending.fetch_add(1, Ordering::Relaxed);
         Self(Some(ledger))
     }
+    pub(crate) fn park(mut self) {
+        if let Some(ledger) = self.0.take() {
+            ledger.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     pub fn finish(mut self, result: Result<(), PublishNoticeError>) {
         if let Some(ledger) = self.0.take() {
             if let Err(error) = result {
-                let _ = ledger.failure.set(error);
+                ledger.record_failure(error);
             }
             ledger.pending.fetch_sub(1, Ordering::AcqRel);
         }
@@ -44,7 +71,7 @@ impl Observation {
 impl Drop for Observation {
     fn drop(&mut self) {
         if let Some(ledger) = self.0.take() {
-            let _ = ledger.failure.set(PublishNoticeError::Recv);
+            ledger.record_failure(PublishNoticeError::Recv);
             ledger.pending.fetch_sub(1, Ordering::AcqRel);
         }
     }

@@ -90,13 +90,18 @@ had begun. No later packet is encoded, and a failed or timed-out flush is never
 reported as success. Delivery may be ambiguous: a peer may have received bytes
 whose flush or acknowledgement the client could not observe.
 
-Continue polling after a timeout until `RequestsDone` if session persistence is
-configured. The timeout notice is resolved at expiry; an unfinished terminal
-checkpoint/clear is retained for subsequent polls, without extending the shutdown
-deadline or turning it into success. A ready cleanup completes immediately.
+If session persistence is configured, continue polling until `RequestsDone`
+after a timeout or an MQTT 5 checkpoint failure. The timeout notice resolves
+at expiry. A ready cleanup completes immediately. Subsequent polls finish any
+pending checkpoint or clear without extending the deadline.
 Dropping the event loop cancels unfinished storage work under the existing
 crash-consistent, potentially indeterminate-commit `SessionStore` contract.
-Nonzero MQTT 5 expiry preserves replay state; zero expiry clears it.
+Nonzero MQTT 5 expiry preserves replay state. Once the broker accepts the
+session, zero expiry requires clearing the checkpoint even if the save,
+replay validation or authentication fails. After redirect rollback the
+clear still applies to the failed target. If both the save and the clear fail,
+polling reports the save error first and the clear error on the next poll.
+A timeout before CONNACK leaves the loaded checkpoint available for retry.
 
 Recoverable transport loss can reconnect using a persistent session while the
 same event loop and deadline remain alive. Earlier replayable work stays before
@@ -107,7 +112,16 @@ failure, or ambiguous unflushed QoS 0 work also fails shutdown.
 When the MQTT 5 client admits an ordered disconnect after resolving a redirect,
 a fresh CONNACK can discard unsent controls collected during that redirect. If
 those controls are the only work discarded, DISCONNECT can still flush. Tracked
-control notices report the session reset separately.
+control notices report the session reset separately. If the reset discards
+preceding publishes, the notice reports `SessionReset` and the client closes
+the transport even when `poll()` delivers the fresh CONNACK.
+
+MQTT 5 also remembers publishes lost from a filtered checkpoint before you
+request shutdown. A later notice reports `Publish(SessionReset)`. Replacing
+a publish under the same packet identifier counts as a loss. A QoS 2
+exchange may advance to PUBREL. If an isolated redirect fails, origin
+publishes restored and acknowledged after rollback still count as completed.
+Leaving them behind on the redirect target causes `Publish(Redirected)`.
 
 Fences and their completion senders are never persisted:
 session checkpoints are MQTT recovery state, not a durable application outbox.

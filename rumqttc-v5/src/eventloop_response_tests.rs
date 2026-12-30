@@ -472,9 +472,9 @@ async fn assert_ordered_deadline_preserves_incoming_events(scan: bool) {
         assert!(eventloop.requests_rx.gate().is_terminated());
         assert_eq!(eventloop.shutdown_phase, crate::ShutdownPhase::TimedOut);
         let (checkpoint_done, checkpoint_ready) = tokio::sync::oneshot::channel();
-        eventloop.terminal_checkpoint = Some(Box::pin(async move {
+        eventloop.session_store.defer(Box::pin(async move {
             checkpoint_ready.await.unwrap();
-            Ok(())
+            Ok(None)
         }));
         assert!(matches!(
             notice.wait_async().now_or_never(),

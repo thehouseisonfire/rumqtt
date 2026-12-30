@@ -139,6 +139,22 @@ pub struct RequestEnvelope {
 }
 
 impl RequestEnvelope {
+    // Admission can precede a session reset or redirect without the request
+    // ever reaching normal dispatch. Observe the failure even in that case.
+    fn into_discard_notice(
+        self,
+        #[cfg(feature = "ordered-shutdown")] ledger: &Arc<crate::disconnect::Ledger>,
+    ) -> Option<TrackedNoticeTx> {
+        #[cfg(feature = "ordered-shutdown")]
+        {
+            ledger.observe_publish(&self.request, self.notice)
+        }
+        #[cfg(not(feature = "ordered-shutdown"))]
+        {
+            self.notice
+        }
+    }
+
     fn from_clean(clean: crate::state::CleanRequest) -> Self {
         Self::from_parts_with_replay(clean.request, clean.notice, clean.replay)
     }
@@ -262,6 +278,19 @@ enum SessionCheckpointAction {
 enum SessionStoreResetAction {
     Keep,
     Clear,
+    Expire,
+}
+
+/// Keep filtered work local to this connection attempt until CONNACK tells us
+/// whether the broker still owns the session. Dropping the attempt permits a reload.
+enum SessionLoad {
+    Ready,
+    Filtered {
+        store: Arc<dyn SessionStore>,
+        key: crate::SessionStoreKey,
+        replay: PreparedReplay,
+    },
+    Unreplayable(SessionRestoreError),
 }
 
 /// Reservations are released automatically if the checkpoint save fails or
@@ -398,24 +427,169 @@ pub enum ConnectionError {
     RequestModifier(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
-/// Tracks the lifecycle of an optional persistent session store within the event loop.
-///
-/// This groups the flags that control whether the store has been hydrated and whether
-/// a deferred clear is still outstanding, keeping the `EventLoop` struct below the
-/// Clippy `struct_excessive_bools` threshold.
+/// A checkpoint key is unique only within one store. A weak reference lets
+/// pending clears outlive a redirect without keeping its store alive.
+#[derive(Clone)]
+struct SessionIdentity {
+    key: crate::SessionStoreKey,
+    store: Option<std::sync::Weak<dyn SessionStore>>,
+}
+
+impl SessionIdentity {
+    fn new(options: &MqttOptions) -> Self {
+        Self::with_key(options, options.session_store_key())
+    }
+
+    fn with_key(options: &MqttOptions, key: crate::SessionStoreKey) -> Self {
+        Self {
+            key,
+            store: options.session_store.as_ref().map(Arc::downgrade),
+        }
+    }
+
+    fn matches(&self, options: &MqttOptions) -> bool {
+        self.key.client_id() == options.client_id
+            && self.key.scope() == options.session_store_scope()
+            && match (&self.store, &options.session_store) {
+                (None, None) => true,
+                (Some(owner), Some(store)) => owner.ptr_eq(&Arc::downgrade(store)),
+                _ => false,
+            }
+    }
+}
+
+/// Pending work belongs to an identity even if CONNECT or a checkpoint save
+/// is cancelled. Only installed state can justify accepting a resumed session.
+enum SessionOwnership {
+    Provisional {
+        identity: SessionIdentity,
+        // Payloads and reservations belong to the CONNECT attempt, but an
+        // ordered shutdown must still account for them after cancellation.
+        #[cfg(feature = "ordered-shutdown")]
+        publishes: ordered_disconnect::ReplayPublishes,
+    },
+    // Installed from a durable checkpoint, awaiting confirmation by CONNACK.
+    // A redirect refusal leaves this checkpoint available for a fresh load.
+    Restored(SessionIdentity),
+    Installed(SessionIdentity),
+}
+
+impl SessionOwnership {
+    fn provisional(options: &MqttOptions) -> Self {
+        Self::Provisional {
+            identity: SessionIdentity::new(options),
+            #[cfg(feature = "ordered-shutdown")]
+            publishes: ordered_disconnect::ReplayPublishes::new(),
+        }
+    }
+
+    const fn identity(&self) -> &SessionIdentity {
+        match self {
+            Self::Provisional { identity, .. }
+            | Self::Restored(identity)
+            | Self::Installed(identity) => identity,
+        }
+    }
+
+    const fn installed(&self) -> Option<&SessionIdentity> {
+        match self {
+            Self::Provisional { .. } => None,
+            Self::Restored(identity) | Self::Installed(identity) => Some(identity),
+        }
+    }
+
+    #[cfg(feature = "ordered-shutdown")]
+    fn has_provisional_replay(&self) -> bool {
+        matches!(self, Self::Provisional { publishes, .. } if !publishes.is_empty())
+    }
+}
+
+// A clear can outlive the attempt and even a redirect rollback. Return the
+// identity actually cleared, independently of the current connection options.
+type DeferredCheckpoint =
+    Pin<Box<dyn Future<Output = Result<Option<SessionIdentity>, ConnectionError>> + Send>>;
+
+#[derive(Default)]
 struct SessionStoreState {
-    /// Whether the store has been checked/loaded for this event loop instance.
+    // Store futures are Send but need not be Sync. Preserve Connection's
+    // Sync guarantee using exclusive access only, without taking a lock.
+    deferred: Option<std::sync::Mutex<DeferredCheckpoint>>,
+    /// Whether the current session has been checked for a checkpoint.
     loaded: bool,
-    /// Whether an explicit local session reset still needs to clear the store.
-    clear_pending: bool,
+    pending_clears: Vec<SessionIdentity>,
 }
 
 impl SessionStoreState {
-    const fn new() -> Self {
-        Self {
-            loaded: false,
-            clear_pending: false,
+    fn clear_pending(&self, options: &MqttOptions) -> bool {
+        self.pending_clears
+            .iter()
+            .any(|clear| clear.matches(options))
+    }
+
+    fn require_clear(&mut self, options: &MqttOptions) {
+        if options.session_store.is_none() {
+            return;
         }
+        self.pending_clears.retain(|clear| {
+            clear
+                .store
+                .as_ref()
+                .is_some_and(|store| store.strong_count() != 0)
+        });
+        if !self.clear_pending(options) {
+            self.pending_clears.push(SessionIdentity::new(options));
+        }
+    }
+
+    fn defer(&mut self, checkpoint: DeferredCheckpoint) {
+        debug_assert!(self.deferred.is_none());
+        self.deferred = Some(std::sync::Mutex::new(checkpoint));
+    }
+
+    fn defer_clear(&mut self, options: &MqttOptions) {
+        let Some(store) = options.session_store() else {
+            return;
+        };
+        self.require_clear(options);
+        let identity = SessionIdentity::new(options);
+        self.defer(Box::pin(async move {
+            store
+                .clear(&identity.key)
+                .await
+                .map_err(ConnectionError::SessionStore)?;
+            Ok(Some(identity))
+        }));
+    }
+
+    async fn finish_deferred(&mut self) -> Result<(), ConnectionError> {
+        let Some(checkpoint) = self.deferred.as_mut() else {
+            return Ok(());
+        };
+        let result = checkpoint
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .await;
+        self.deferred = None;
+        if let Some(cleared) = result? {
+            self.pending_clears.retain(|pending| {
+                pending.key != cleared.key
+                    || !matches!((&pending.store, &cleared.store), (Some(a), Some(b)) if a.ptr_eq(b))
+            });
+        }
+        Ok(())
+    }
+
+    // Give a ready store a chance to clear immediately. The handshake error
+    // takes priority, so even a synchronous cleanup error belongs to the next poll.
+    fn start_deferred(&mut self) {
+        if let Some(Err(error)) = self.finish_deferred().now_or_never() {
+            self.defer(Box::pin(std::future::ready(Err(error))));
+        }
+    }
+
+    fn checkpoint_updated(&mut self, options: &MqttOptions) {
+        self.loaded = true;
+        self.pending_clears.retain(|clear| !clear.matches(options));
     }
 }
 
@@ -566,7 +740,7 @@ pub struct SessionDiagnostics {
     pub session_store_configured: bool,
     /// Whether this event loop has loaded a session-store checkpoint.
     pub session_store_loaded: bool,
-    /// Whether a failed store-clear operation must succeed before another checkpoint can load.
+    /// Whether the current store and key require a clear before their checkpoint can load.
     pub session_store_clear_pending: bool,
     /// Whether retained local session state belongs to the currently configured client ID.
     ///
@@ -615,6 +789,10 @@ struct ActiveRedirect {
     previous_options: MqttOptions,
     previous_origin: bool,
     origin_session: Option<RedirectOriginSession>,
+    // Survives isolated hops until rollback or a permanent move. A filtered
+    // origin may have obligations even without an installed checkpoint.
+    #[cfg(feature = "ordered-shutdown")]
+    parked_publishes: ordered_disconnect::ReplayPublishes,
     // True while the live state still belongs to the origin. A redirect
     // during CONNECT has no successful CONNACK to reconcile yet.
     session_preserved: bool,
@@ -638,9 +816,8 @@ struct SrvConnectionPlan {
 }
 
 struct RedirectOriginSession {
+    identity: SessionIdentity,
     checkpoint: PersistedSession,
-    session_client_id: Option<String>,
-    session_store_key: Option<crate::SessionStoreKey>,
     effective_session_expiry_interval: Option<u32>,
     broker_only_session_resume: bool,
     pending_qos2: Option<PendingManualQos2>,
@@ -717,10 +894,8 @@ pub struct EventLoop {
     keepalive_scan_deadline: Option<Instant>,
     /// Keep alive interval effective for the current network connection.
     effective_keep_alive: Duration,
-    /// `ClientId` associated with the currently retained local session state.
-    session_client_id: Option<String>,
-    /// Store key associated with the currently retained local session state.
-    session_store_key: Option<crate::SessionStoreKey>,
+    /// Identity of pending work and any installed local session.
+    session: SessionOwnership,
     /// Session Expiry Interval governing the current or most recently closed connection.
     effective_session_expiry_interval: Option<u32>,
     /// Current connection resumed broker state without matching local packet-id ownership.
@@ -735,9 +910,6 @@ pub struct EventLoop {
 
     #[cfg(feature = "ordered-shutdown")]
     ordered_packet: Option<crate::Disconnect>,
-
-    #[cfg(feature = "ordered-shutdown")]
-    terminal_checkpoint: Option<crate::disconnect::TerminalCheckpoint>,
 
     /// Terminal error deferred until committed application notifications are delivered.
     #[cfg(feature = "ordered-shutdown")]
@@ -782,8 +954,28 @@ struct RetainedRequestSenders {
     immediate_disconnect: Option<Sender<RequestEnvelope>>,
 }
 
-/// A cancelled AUTH transition cannot be replayed after consuming its packet or request.
-/// Fail the exchange and close its transport while preserving events for subsequent polls.
+/// CONNACK accepts the broker session before local verification completes.
+/// Until commit, dropping the attempt also closes its network connection.
+struct ConnAckGuard<'a> {
+    eventloop: &'a mut EventLoop,
+    expire_on_failure: bool,
+    armed: bool,
+}
+
+impl Drop for ConnAckGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let driver = &mut *self.eventloop;
+        driver.state.fail_auth_exchange_due_to_connection_closed();
+        if self.expire_on_failure {
+            driver.reset_session_state_internal(SessionStoreResetAction::Expire);
+        }
+    }
+}
+
+/// Fail an interrupted authentication exchange and preserve its events for subsequent polls.
 struct AuthenticationPollGuard<'a> {
     eventloop: &'a mut EventLoop,
     armed: bool,
@@ -792,11 +984,12 @@ struct AuthenticationPollGuard<'a> {
 impl Drop for AuthenticationPollGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.eventloop.network = None;
-            self.eventloop.connack_session = None;
-            self.eventloop.pending_connection_error = Some(Box::new(ConnectionError::MqttState(
-                StateError::ConnectionAborted,
-            )));
+            if self.eventloop.network.take().is_some() {
+                self.eventloop.connack_session = None;
+                self.eventloop.pending_connection_error = Some(Box::new(
+                    ConnectionError::MqttState(StateError::ConnectionAborted),
+                ));
+            }
             self.eventloop
                 .state
                 .fail_auth_exchange_due_to_connection_closed();
@@ -932,7 +1125,9 @@ impl EventLoop {
     }
 
     fn has_local_session_state(&self) -> bool {
-        self.session_store_key.as_ref() == Some(&self.options.session_store_key())
+        self.session
+            .installed()
+            .is_some_and(|identity| identity.matches(&self.options))
     }
 
     fn reconcile_connack_session(
@@ -969,7 +1164,10 @@ impl EventLoop {
             active.session_preserved &= reconciliation.resumed_local_session();
         }
         if reconciliation.is_fresh() {
-            self.reset_session_state_without_store_invalidation();
+            // Requests admitted during this CONNECT belong to the current identity.
+            self.reset_session_state_internal(SessionStoreResetAction::Keep);
+        } else if let SessionOwnership::Restored(identity) = &self.session {
+            self.session = SessionOwnership::Installed(identity.clone());
         }
         self.broker_only_session_resume = broker_only;
         Ok(reconciliation)
@@ -1174,6 +1372,7 @@ impl EventLoop {
                 options.client_id(),
                 options.session_store_scope().to_owned(),
             ),
+            session: SessionOwnership::provisional(&options),
             options,
             connection_observation: None,
             configuration_origin: true,
@@ -1193,11 +1392,9 @@ impl EventLoop {
             keepalive_timeout: None,
             keepalive_scan_deadline: None,
             effective_keep_alive,
-            session_client_id: None,
-            session_store_key: None,
             effective_session_expiry_interval,
             broker_only_session_resume: false,
-            session_store: SessionStoreState::new(),
+            session_store: SessionStoreState::default(),
             connack_session: None,
             pending_disconnect: None,
             #[cfg(feature = "ordered-shutdown")]
@@ -1205,9 +1402,6 @@ impl EventLoop {
 
             #[cfg(feature = "ordered-shutdown")]
             ordered_packet: None,
-
-            #[cfg(feature = "ordered-shutdown")]
-            terminal_checkpoint: None,
 
             #[cfg(feature = "ordered-shutdown")]
             terminal_error: None,
@@ -1446,7 +1640,9 @@ impl EventLoop {
         let newer_pubrel = {
             let mut newer_pubrel = newer_pubrel;
             for clean in &mut newer_pubrel {
-                clean.notice = self.observe_publish(&clean.request, clean.notice.take());
+                clean.notice = self
+                    .publish_ledger
+                    .observe_publish(&clean.request, clean.notice.take());
             }
             newer_pubrel
         };
@@ -1562,7 +1758,9 @@ impl EventLoop {
         // Attach their observation first so replay rejection also fails ordered shutdown.
         #[cfg(feature = "ordered-shutdown")]
         {
-            envelope.notice = self.observe_publish(&envelope.request, envelope.notice);
+            envelope.notice = self
+                .publish_ledger
+                .observe_publish(&envelope.request, envelope.notice);
         }
         if let Err(err) = MqttState::prepare_request_for_replay_with_aliases(
             &mut envelope.request,
@@ -1666,9 +1864,11 @@ impl EventLoop {
                 connack: self.connack_session,
                 session_store_configured: self.options.session_store.is_some(),
                 session_store_loaded: self.session_store.loaded,
-                session_store_clear_pending: self.session_store.clear_pending,
-                local_session_state_matches_client_id: self.session_client_id.as_deref()
-                    == Some(self.options.client_id.as_str()),
+                session_store_clear_pending: self.session_store.clear_pending(&self.options),
+                local_session_state_matches_client_id: self
+                    .session
+                    .installed()
+                    .is_some_and(|identity| identity.key.client_id() == self.options.client_id),
                 broker_only_session_resume: self.broker_only_session_resume,
             },
             config: RuntimeConfigDiagnostics {
@@ -1760,7 +1960,10 @@ impl EventLoop {
             {
                 self.state.discard_queued_pubrel_replay(pubrel.pkid);
             }
-            if let Some(notice) = envelope.notice {
+            if let Some(notice) = envelope.into_discard_notice(
+                #[cfg(feature = "ordered-shutdown")]
+                &self.publish_ledger,
+            ) {
                 discard_notice(notice);
             }
             drained += 1;
@@ -1786,21 +1989,36 @@ impl EventLoop {
         }
     }
 
-    fn drain_request_channels_as_failed(&self, reason: NoticeFailureReason) -> usize {
-        let mut drained = 0;
-        for envelope in self.requests_rx.drain() {
-            drained += 1;
-            if let Some(notice) = envelope.notice {
+    fn drain_request_channels_as_failed(&mut self, reason: NoticeFailureReason) {
+        self.finish_deferred_control_snapshot();
+        #[cfg(feature = "ordered-shutdown")]
+        let mut lost_publish = false;
+        for envelope in self
+            .requests_rx
+            .drain()
+            .chain(self.control_requests_rx.drain())
+        {
+            #[cfg(feature = "ordered-shutdown")]
+            {
+                // The fence belongs to the client, even across a redirect rollback.
+                if envelope.is_ordered_fence() {
+                    self.pending.push_back(envelope);
+                    continue;
+                }
+                lost_publish |= matches!(reason, NoticeFailureReason::SessionReset)
+                    && matches!(envelope.request, Request::Publish(_) | Request::PubRel(_));
+            }
+            if let Some(notice) = envelope.into_discard_notice(
+                #[cfg(feature = "ordered-shutdown")]
+                &self.publish_ledger,
+            ) {
                 Self::fail_tracked_notice(notice, reason);
             }
         }
-        for envelope in self.control_requests_rx.drain() {
-            drained += 1;
-            if let Some(notice) = envelope.notice {
-                Self::fail_tracked_notice(notice, reason);
-            }
+        #[cfg(feature = "ordered-shutdown")]
+        if lost_publish {
+            self.fail_ordered_on_session_reset();
         }
-        drained
     }
 
     fn drop_unprocessed_requests(&mut self) {
@@ -1826,19 +2044,32 @@ impl EventLoop {
 
     /// Clears eventloop and state tracking bound to a previous session.
     pub fn reset_session_state(&mut self) {
-        #[cfg(feature = "ordered-shutdown")]
-        if self.requests_rx.gate().has_fence() {
-            self.finish_ordered(Err(crate::DisconnectNoticeError::SessionReset));
-            self.requests_rx.gate().terminate();
-            self.disconnect_complete = true;
-            self.shutdown_phase = crate::ShutdownPhase::Failed;
+        if self.session.identity().matches(&self.options) {
+            self.reset_session_state_internal(SessionStoreResetAction::Clear);
+        } else {
+            self.reset_session_and_channels(SessionStoreResetAction::Clear);
         }
-
-        self.reset_session_state_internal(SessionStoreResetAction::Clear);
     }
 
-    fn reset_session_state_without_store_invalidation(&mut self) {
-        self.reset_session_state_internal(SessionStoreResetAction::Keep);
+    fn reset_session_and_channels(&mut self, store_reset: SessionStoreResetAction) {
+        // A later CONNACK can resume the replacement session, but can never
+        // re-establish continuity with the redirect origin.
+        if let Some(active) = &mut self.active_redirect {
+            active.session_preserved = false;
+        }
+        // Serialize the channel snapshot with publish admission. Drop old
+        // reservations before loading the new store, without holding a
+        // producer lock across a store operation.
+        let admission = self.publish_admission.clone();
+        let _cleanup = admission.as_ref().map(|admission| {
+            let live_aliases = self
+                .network
+                .as_ref()
+                .map(|_| self.state.replay_topic_aliases());
+            admission.begin_session_reset(live_aliases)
+        });
+        self.drain_request_channels_as_failed(NoticeFailureReason::SessionReset);
+        self.reset_session_state_internal(store_reset);
     }
 
     fn reset_session_state_for_redirect(&mut self) {
@@ -1846,66 +2077,92 @@ impl EventLoop {
         self.pending_redirect_origin_qos2 = None;
         self.reconnect_topic_aliases = None;
         self.connack_session = None;
+        // Connection cleanup may have put the fence back in pending. Keep
+        // its sender alive until poll resolves the actual shutdown outcome.
+        #[cfg(feature = "ordered-shutdown")]
+        let fence = self.take_pending_fence();
         self.drain_pending_as_failed(NoticeFailureReason::Redirected);
         self.drain_request_channels_as_failed(NoticeFailureReason::Redirected);
+        #[cfg(feature = "ordered-shutdown")]
+        self.pending.extend(fence);
         self.state.fail_reauth_exchange_due_to_redirect();
         self.state
-            .reset_session_state_with_reason(NoticeFailureReason::Redirected);
-        self.session_client_id = None;
-        self.session_store_key = None;
-        self.broker_only_session_resume = false;
-        self.session_store.loaded = false;
+            .reset_session_state_with_reason(NoticeFailureReason::Redirected, false);
+        self.reset_session_ownership(NoticeFailureReason::Redirected);
     }
 
-    fn reset_session_state_internal(&mut self, store_reset: SessionStoreResetAction) {
-        self.state.ack_tracking.attach(&self.ack_submissions);
-        self.pending_redirect_origin_qos2 = None;
-        self.reconnect_topic_aliases = None;
-        // Fresh controls staged during a redirect are outside the publish fence.
-        #[cfg(feature = "ordered-shutdown")]
-        if self.requests_rx.gate().has_fence()
-            && (self.ordered_packet.is_some()
-                || self
-                    .pending
-                    .iter()
-                    .any(|envelope| !envelope.meta.staged_redirect_control))
-        {
+    #[cfg(feature = "ordered-shutdown")]
+    fn fail_ordered_on_session_reset(&mut self) {
+        if !self.disconnect_complete && self.requests_rx.gate().has_fence() {
             self.finish_ordered(Err(crate::DisconnectNoticeError::SessionReset));
             self.requests_rx.gate().terminate();
             self.disconnect_complete = true;
-            self.shutdown_phase = crate::ShutdownPhase::Failed;
-        }
-
-        self.drain_pending_as_failed(NoticeFailureReason::SessionReset);
-        self.state.fail_reauth_exchange_due_to_session_reset();
-        self.state.reset_session_state();
-        self.connack_session = None;
-        self.session_client_id = None;
-        self.session_store_key = None;
-        self.broker_only_session_resume = false;
-        self.session_store.loaded = false;
-        if store_reset == SessionStoreResetAction::Clear {
-            self.session_store.clear_pending = true;
         }
     }
 
-    fn reset_session_state_if_client_id_changed(&mut self) {
-        let current_key = self.options.session_store_key();
-        if self.session_store_key.as_ref() == Some(&current_key) {
+    fn reset_session_state_internal(&mut self, store_reset: SessionStoreResetAction) {
+        #[cfg(feature = "ordered-shutdown")]
+        if store_reset == SessionStoreResetAction::Clear {
+            self.fail_ordered_on_session_reset();
+        }
+        self.state.ack_tracking.attach(&self.ack_submissions);
+        self.pending_redirect_origin_qos2 = None;
+        self.reconnect_topic_aliases = None;
+        #[cfg(feature = "ordered-shutdown")]
+        let fence = if store_reset == SessionStoreResetAction::Expire {
+            // The handshake error (or deadline) must resolve this fence.
+            self.take_pending_fence()
+        } else {
+            self.take_fence_on_session_reset()
+        };
+
+        self.drain_pending_as_failed(NoticeFailureReason::SessionReset);
+        #[cfg(feature = "ordered-shutdown")]
+        self.pending.extend(fence);
+        self.state.fail_reauth_exchange_due_to_session_reset();
+        self.state.reset_session_state_with_reason(
+            NoticeFailureReason::SessionReset,
+            self.network.is_some(),
+        );
+        if self.network.is_none() {
+            self.connack_session = None;
+        }
+        self.reset_session_ownership(NoticeFailureReason::SessionReset);
+        match store_reset {
+            SessionStoreResetAction::Keep => {}
+            SessionStoreResetAction::Clear => self.session_store.require_clear(&self.options),
+            SessionStoreResetAction::Expire => self.session_store.defer_clear(&self.options),
+        }
+    }
+
+    fn reset_session_ownership(&mut self, reason: NoticeFailureReason) {
+        #[cfg(feature = "ordered-shutdown")]
+        if self.session.has_provisional_replay() {
+            self.publish_ledger.record_failure(reason.publish_error());
+        }
+        #[cfg(not(feature = "ordered-shutdown"))]
+        let _ = reason;
+        self.session = SessionOwnership::provisional(&self.options);
+        self.broker_only_session_resume = false;
+        self.session_store.loaded = false;
+    }
+
+    fn prepare_session_for_connect(&mut self) {
+        let same_identity = self.session.identity().matches(&self.options);
+        if same_identity && self.session.installed().is_some() {
             return;
         }
 
-        if self.options.session_store().is_some() && !self.options.clean_start() {
-            // Resetting the previous session can release reservations and wake producers.
-            // Close admission first so they cannot take the target checkpoint's capacity.
-            #[cfg(feature = "bounded-publish")]
+        // Resetting foreign state can release reservations and wake producers.
+        // Close admission before releasing any of the old session's capacity.
+        #[cfg(feature = "bounded-publish")]
+        if self.options.session_store.is_some() && !self.options.clean_start() {
             self.begin_publish_recovery();
         }
-        if self.session_store_key.is_some() {
-            self.reset_session_state_without_store_invalidation();
+        if !same_identity {
+            self.reset_session_and_channels(SessionStoreResetAction::Keep);
         }
-        self.session_client_id = None;
-        self.session_store_key = None;
+        // A cancelled attempt may have checked the store without installing it.
         self.session_store.loaded = false;
     }
 
@@ -1984,33 +2241,36 @@ impl EventLoop {
             &session.incoming_qos2,
             self.pending.range(start..).map(|entry| &entry.request),
         );
+        // The checkpoint predates requests drained by clean() during CONNECT,
+        // including an ordered shutdown fence. Preserve order within both groups.
+        self.pending.rotate_left(start);
     }
 
-    async fn load_persisted_session_if_needed(&mut self) -> Result<(), ConnectionError> {
-        if self.session_store.clear_pending {
+    async fn load_persisted_session_if_needed(&mut self) -> Result<SessionLoad, ConnectionError> {
+        if self.session_store.clear_pending(&self.options) {
             self.clear_persisted_session().await?;
+            #[cfg(feature = "ordered-shutdown")]
+            self.reconcile_provisional_replay(&[])?;
             #[cfg(feature = "bounded-publish")]
             self.finish_publish_recovery();
-            return Ok(());
+            return Ok(SessionLoad::Ready);
         }
 
         if self.session_store.loaded || self.options.clean_start() {
             self.session_store.loaded = true;
             #[cfg(feature = "bounded-publish")]
             self.finish_publish_recovery();
-            return Ok(());
+            return Ok(SessionLoad::Ready);
         }
 
         let Some(store) = self.options.session_store() else {
             self.session_store.loaded = true;
             #[cfg(feature = "bounded-publish")]
             self.finish_publish_recovery();
-            self.session_store.clear_pending = false;
-            return Ok(());
+            return Ok(SessionLoad::Ready);
         };
 
         let key = self.options.session_store_key();
-        let client_id = key.client_id().to_owned();
         // Every fresh load owns recovery admission, including loads caused by public
         // option changes or retried after cancellation/error. No lock crosses the await.
         #[cfg(feature = "bounded-publish")]
@@ -2020,24 +2280,43 @@ impl EventLoop {
             .await
             .map_err(ConnectionError::SessionStore)?
         else {
+            #[cfg(feature = "ordered-shutdown")]
+            self.reconcile_provisional_replay(&[])?;
             self.session_store.loaded = true;
             #[cfg(feature = "bounded-publish")]
             self.finish_publish_recovery();
-            return Ok(());
+            return Ok(SessionLoad::Ready);
         };
 
         let original_replay_len = session.replay.len();
-        let mut prepared = self.prepare_publish_replay(session)?;
-        if prepared.session.replay.len() != original_replay_len {
-            prepared = prepared.save_filtered(store.as_ref(), &key).await?;
+        let replay = match self.prepare_publish_replay(session) {
+            Ok(replay) => replay,
+            Err(error @ SessionRestoreError::UnreplayableQoS2Publish { .. }) => {
+                return Ok(SessionLoad::Unreplayable(error));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let filtered = replay.session.replay.len() != original_replay_len;
+        // Only deferred loads need publish fingerprints. A retry can return an unfiltered
+        // checkpoint, so compare it before installation replaces the owner.
+        #[cfg(feature = "ordered-shutdown")]
+        if filtered || self.session.has_provisional_replay() {
+            self.reconcile_provisional_replay(&replay.session.replay)?;
         }
+        if filtered {
+            return Ok(SessionLoad::Filtered { store, key, replay });
+        }
+        self.install_loaded_session(key, replay);
+        Ok(SessionLoad::Ready)
+    }
+
+    fn install_loaded_session(&mut self, key: crate::SessionStoreKey, prepared: PreparedReplay) {
         #[cfg(feature = "tracing")]
         let replay_count = prepared.session.replay.len();
         self.restore_publish_replay(prepared);
         self.pending_redirect_origin_qos2 = None;
-        self.session_client_id = Some(client_id);
-        self.session_store_key = Some(key);
-        self.session_store.loaded = true;
+        self.session = SessionOwnership::Restored(SessionIdentity::with_key(&self.options, key));
+        self.session_store.checkpoint_updated(&self.options);
         #[cfg(feature = "bounded-publish")]
         self.finish_publish_recovery();
         #[cfg(feature = "tracing")]
@@ -2045,7 +2324,6 @@ impl EventLoop {
             self.telemetry.connection_generation(),
             replay_count,
         );
-        Ok(())
     }
 
     fn buffered_replay_requests(&self) -> impl Iterator<Item = &Request> {
@@ -2060,7 +2338,9 @@ impl EventLoop {
         &self,
         session_expiry_interval: Option<u32>,
     ) -> SessionSave {
-        if self.options.clean_start() {
+        // Broker-only resume cannot reconstruct packet ownership. Saving a
+        // partial checkpoint would authorize a later strict resume.
+        if self.options.clean_start() || self.broker_only_session_resume {
             return SessionSave(None);
         }
 
@@ -2098,8 +2378,14 @@ impl EventLoop {
 
     async fn save_persisted_session(&mut self) -> Result<(), ConnectionError> {
         if self.persisted_session_save().save().await? {
-            self.session_store.loaded = true;
-            self.session_store.clear_pending = false;
+            self.session_store.checkpoint_updated(&self.options);
+            // An explicit reset can leave an established connection provisional.
+            // Its new checkpoint already describes the live queues and reservations.
+            if let SessionOwnership::Provisional { identity, .. } = &self.session
+                && identity.matches(&self.options)
+            {
+                self.session = SessionOwnership::Installed(identity.clone());
+            }
         }
 
         Ok(())
@@ -2130,7 +2416,6 @@ impl EventLoop {
     async fn clear_persisted_session(&mut self) -> Result<(), ConnectionError> {
         let Some(store) = self.options.session_store() else {
             self.session_store.loaded = true;
-            self.session_store.clear_pending = false;
             return Ok(());
         };
 
@@ -2139,13 +2424,12 @@ impl EventLoop {
             .clear(&key)
             .await
             .map_err(ConnectionError::SessionStore)?;
-        self.session_store.loaded = true;
-        self.session_store.clear_pending = false;
+        self.session_store.checkpoint_updated(&self.options);
         Ok(())
     }
 
     async fn clear_persisted_session_or_block_reload(&mut self) -> Result<(), ConnectionError> {
-        self.session_store.clear_pending = true;
+        self.session_store.require_clear(&self.options);
         self.clear_persisted_session().await
     }
 
@@ -2418,6 +2702,7 @@ impl EventLoop {
     }
 
     fn redirect_origin_session(&self) -> Option<RedirectOriginSession> {
+        let identity = self.session.installed()?;
         // Only a chain of session-reusing hops still owns the origin's live
         // state. After isolation, keep the original snapshot even if empty.
         if self
@@ -2426,19 +2711,18 @@ impl EventLoop {
             .is_some_and(|active| !active.session_preserved)
             || self.options.clean_start()
             || self.effective_session_expiry_interval.unwrap_or(0) == 0
-            || !self.has_local_session_state()
+            || !identity.matches(&self.options)
         {
             return None;
         }
 
         Some(RedirectOriginSession {
+            identity: identity.clone(),
             checkpoint: self.state.persisted_session(
                 &self.options,
                 self.effective_session_expiry_interval,
                 self.buffered_replay_requests(),
             ),
-            session_client_id: self.session_client_id.clone(),
-            session_store_key: self.session_store_key.clone(),
             effective_session_expiry_interval: self.effective_session_expiry_interval,
             broker_only_session_resume: self.broker_only_session_resume,
             pending_qos2: self
@@ -2477,16 +2761,25 @@ impl EventLoop {
         self.state.set_authenticator(self.options.authenticator());
         self.state
             .set_async_authenticator(self.options.async_authenticator());
-        if let Some(origin) = active.origin_session {
+        if !active.session_preserved || !self.session.identity().matches(&self.options) {
             self.reset_session_state_for_redirect();
+            #[cfg(feature = "ordered-shutdown")]
+            self.restore_provisional_publishes(active.parked_publishes);
+        }
+        if let Some(origin) = active
+            .origin_session
+            .filter(|origin| origin.identity.matches(&self.options))
+        {
             let replay = self.prepare_publish_replay(origin.checkpoint)?;
+            #[cfg(feature = "ordered-shutdown")]
+            if self.session.has_provisional_replay() {
+                self.update_provisional_publishes(&replay.session.replay);
+            }
             self.restore_publish_replay(replay);
-            self.session_client_id = origin.session_client_id;
-            self.session_store_key = origin.session_store_key;
+            self.session = SessionOwnership::Installed(origin.identity);
             self.effective_session_expiry_interval = origin.effective_session_expiry_interval;
             self.broker_only_session_resume = origin.broker_only_session_resume;
             self.session_store.loaded = true;
-            self.session_store.clear_pending = false;
             self.pending_redirect_origin_qos2 = origin.pending_qos2.map(|deliveries| {
                 Box::new(PendingRedirectOriginQos2 {
                     broker: self.options.broker().clone(),
@@ -2494,13 +2787,16 @@ impl EventLoop {
                     deliveries,
                 })
             });
-        } else if active.session_preserved {
-            self.session_store.loaded = true;
-        } else {
-            self.reset_session_state_for_redirect();
         }
+        // A redirect during CONNECT can leave the origin checkpoint uninstalled.
+        // Its next load must reserve replay capacity before producers can publish.
         #[cfg(feature = "bounded-publish")]
-        self.finish_publish_recovery();
+        if self.session_store.loaded
+            || self.options.clean_start()
+            || self.options.session_store().is_none()
+        {
+            self.finish_publish_recovery();
+        }
         self.redirect_attempts = 0;
         self.redirect_selected_reference = None;
         self.redirect_visited.clear();
@@ -2534,35 +2830,14 @@ impl EventLoop {
     }
 
     fn apply_redirect_profile(&mut self, profile: &RedirectTargetProfile) -> bool {
-        let old_scope = self.options.session_store_scope().to_owned();
-        let old_store = self.options.session_store();
         let old_authenticator = self.options.authenticator();
         let old_async_authenticator = self.options.async_authenticator();
-        let preserve_session = matches!(profile.client_id_policy(), RedirectClientId::Reuse)
-            && matches!(profile.session_policy(), RedirectSession::Reuse { store_scope } if old_scope == *store_scope)
-            && match (old_store.as_ref(), profile.session_store.as_ref()) {
-                (_, None) => true,
-                (Some(old), Some(new)) => std::sync::Arc::ptr_eq(old, new),
-                (None, Some(_)) => false,
-            };
         let admission = self.publish_admission.clone();
         // Serialize the gate and session transition with producer admission. Resetting the
         // old session can release reservations and wake producers before the target loads.
         let _cleanup = admission
             .as_ref()
             .map(|admission| admission.begin_connection_cleanup());
-        #[cfg(feature = "bounded-publish")]
-        if !preserve_session
-            && matches!(profile.session_policy(), RedirectSession::Reuse { .. })
-            && (profile.session_store.is_some() || old_store.is_some())
-            && !self.options.clean_start()
-            && let Some(budget) = admission
-                .as_ref()
-                .and_then(|admission| admission.budget.as_ref())
-        {
-            budget.recovery_pending(true);
-        }
-
         if let Some(broker) = profile.broker() {
             self.options.broker = broker.clone();
         }
@@ -2623,9 +2898,23 @@ impl EventLoop {
             }
         }
 
-        if preserve_session {
-            self.session_store.loaded = true;
-        } else {
+        let preserve_session = matches!(profile.client_id_policy(), RedirectClientId::Reuse)
+            && matches!(profile.session_policy(), RedirectSession::Reuse { .. })
+            && self.session.identity().matches(&self.options);
+        #[cfg(feature = "bounded-publish")]
+        if !preserve_session
+            && self.options.session_store.is_some()
+            && !self.options.clean_start()
+            && let Some(budget) = admission
+                .as_ref()
+                .and_then(|admission| admission.budget.as_ref())
+        {
+            budget.recovery_pending(true);
+        }
+
+        if !preserve_session {
+            #[cfg(feature = "ordered-shutdown")]
+            self.park_origin_publish_replay();
             self.reset_session_state_for_redirect();
         }
         self.state.set_authenticator(self.options.authenticator());
@@ -2900,54 +3189,63 @@ impl EventLoop {
         };
         let endpoint = self.prepare_redirect_target(&outcome, references, &profile)?;
         let current_origin_session = self.redirect_origin_session();
-        let previous_origin = self
-            .active_redirect
-            .as_ref()
-            .map_or(self.configuration_origin, |active| active.previous_origin);
         // Snapshotting pending session state is part of the decision budget.
         if let Err(error) = profile.validate(&self.options) {
             return Err(self.redirect_failure(outcome, RedirectFailure::Target(error)));
         }
-        let (previous_options, previous_origin_session, previous_session_preserved) =
-            self.active_redirect.take().map_or_else(
-                || (self.options.clone(), None, true),
-                |active| {
-                    (
-                        active.previous_options,
-                        active.origin_session,
-                        active.session_preserved,
-                    )
-                },
-            );
-        let hop_session_preserved = self.apply_redirect_profile(&profile);
-        let session_preserved = previous_session_preserved && hop_session_preserved;
         self.redirect_attempts += 1;
         if let Some(endpoint) = endpoint {
             self.redirect_visited.push(endpoint);
         }
+        self.begin_redirect_hop(&outcome, &profile, current_origin_session);
+        self.configuration_origin = false;
+        self.observe_configuration_route();
+        Ok(Event::Redirect(outcome))
+    }
+
+    fn begin_redirect_hop(
+        &mut self,
+        outcome: &RedirectOutcome,
+        profile: &RedirectTargetProfile,
+        origin_session: Option<RedirectOriginSession>,
+    ) {
         let srv = profile
             .srv_owner()
             .map(|owner| SrvRedirectState::Unresolved {
                 owner: owner.as_str().to_owned(),
                 query_name: owner.query_name(),
             });
-        self.active_redirect = Some(ActiveRedirect {
-            outcome: outcome.clone(),
-            profile: (*profile).clone(),
-            previous_options,
-            previous_origin,
-            origin_session: if session_preserved {
-                None
-            } else {
-                previous_origin_session.or(current_origin_session)
+        // Keep the original rollback state through a chain of redirects.
+        // The first isolated hop transfers ownership before draining requests.
+        self.active_redirect = Some(match self.active_redirect.take() {
+            Some(active) => ActiveRedirect {
+                outcome: outcome.clone(),
+                profile: profile.clone(),
+                origin_session: active.origin_session.or(origin_session),
+                established: false,
+                srv,
+                ..active
             },
-            session_preserved,
-            established: false,
-            srv,
+            None => ActiveRedirect {
+                outcome: outcome.clone(),
+                profile: profile.clone(),
+                previous_options: self.options.clone(),
+                previous_origin: self.configuration_origin,
+                origin_session,
+                #[cfg(feature = "ordered-shutdown")]
+                parked_publishes: ordered_disconnect::ReplayPublishes::new(),
+                session_preserved: true,
+                established: false,
+                srv,
+            },
         });
-        self.configuration_origin = false;
-        self.observe_configuration_route();
-        Ok(Event::Redirect(outcome))
+        let hop_preserved = self.apply_redirect_profile(profile);
+        if let Some(active) = &mut self.active_redirect {
+            active.session_preserved &= hop_preserved;
+            if active.session_preserved {
+                active.origin_session = None;
+            }
+        }
     }
 
     #[expect(
@@ -3199,16 +3497,12 @@ impl EventLoop {
         &mut self,
     ) -> Result<Option<Event>, ConnectionError> {
         self.last_connect_failure_phase = None;
-        self.reset_session_state_if_client_id_changed();
-        // Only CONNACK can tell us whether the broker still owns the old
-        // exchange. Keep the store untouched and retry the load on failure.
-        let resume_error = match self.load_persisted_session_if_needed().await {
-            Ok(()) => None,
-            Err(ConnectionError::SessionRestore(
-                error @ SessionRestoreError::UnreplayableQoS2Publish { .. },
-            )) => Some(error),
-            Err(error) => return Err(error),
-        };
+        self.prepare_session_for_connect();
+        #[cfg(feature = "ordered-shutdown")]
+        if self.disconnect_complete {
+            return Err(crate::DisconnectNoticeError::SessionReset.into());
+        }
+        let session_load = self.load_persisted_session_if_needed().await?;
 
         #[cfg(feature = "tracing")]
         let attempt = {
@@ -3227,6 +3521,9 @@ impl EventLoop {
             match connect(&mut self.options, &mut self.state, connect_deadline).await {
                 Ok(connection) => connection,
                 Err(failure) => {
+                    // Redirect failure may synchronously restore the origin using
+                    // the same publish budget as this provisional checkpoint.
+                    drop(session_load);
                     let outcome = self.connect_redirect(
                         failure,
                         #[cfg(feature = "tracing")]
@@ -3246,39 +3543,21 @@ impl EventLoop {
             };
         self.last_connect_failure_phase = Some(ConnectFailurePhase::MqttHandshake);
 
-        self.apply_connack_session_expiry_interval(&connack);
-
-        let reconciliation = match self
-            .reconcile_connack_session_and_persisted_state(&connack, resume_error)
-            .await
-        {
-            Ok(reconciliation) => reconciliation,
-            Err(error) => {
-                // The socket closes before CONNACK can complete initial authentication.
-                self.state.fail_auth_exchange_due_to_connection_closed();
+        let (network, reconciliation) = self
+            .accept_connack(
+                network,
+                &connack,
+                session_load,
+                connect_deadline,
                 #[cfg(feature = "tracing")]
-                crate::instrumentation::connection_attempt_failed(
-                    attempt,
-                    "session_reconciliation",
-                    &error,
-                );
-                return Err(error);
-            }
+                attempt,
+            )
+            .await?;
+        let Some(network) = network else {
+            // A session reset already finished ordered shutdown. Deliver the
+            // accepted CONNACK without advertising a live connection.
+            return Ok(self.state.events.pop_front());
         };
-
-        let verification = self
-            .verify_connack_authentication(&connack, connect_deadline)
-            .await;
-        let verification = verification.and_then(|()| {
-            self.state
-                .handle_incoming_packet_with_effects(Incoming::ConnAck(connack.clone()))
-                .map_err(ConnectionError::MqttState)
-        });
-        #[cfg(feature = "tracing")]
-        let verification = verification.inspect_err(|error| {
-            crate::instrumentation::connection_attempt_failed(attempt, "mqtt_handshake", error);
-        });
-        verification?;
         self.install_connection(network, &connack, reconciliation);
 
         #[cfg(feature = "tracing")]
@@ -3305,9 +3584,8 @@ impl EventLoop {
         }
         self.apply_connack_keep_alive(connack);
 
-        if !self.broker_only_session_resume {
-            self.session_client_id = Some(self.options.client_id());
-            self.session_store_key = Some(self.options.session_store_key());
+        if !self.broker_only_session_resume && !self.has_local_session_state() {
+            self.session = SessionOwnership::Installed(SessionIdentity::new(&self.options));
         }
         if !reconciliation.is_fresh() {
             self.restore_resumed_origin_qos2();
@@ -3326,6 +3604,62 @@ impl EventLoop {
         if self.keepalive_timeout.is_none() && !self.effective_keep_alive.is_zero() {
             self.keepalive_timeout = Some(Box::pin(time::sleep(self.effective_keep_alive)));
         }
+    }
+
+    async fn accept_connack(
+        &mut self,
+        network: Network,
+        connack: &ConnAck,
+        session_load: SessionLoad,
+        connect_deadline: Instant,
+        #[cfg(feature = "tracing")] attempt: crate::instrumentation::AttemptContext,
+    ) -> Result<(Option<Network>, SessionReconciliation), ConnectionError> {
+        self.apply_connack_session_expiry_interval(connack);
+
+        let mut network = Some(network);
+        // Only a matching resume can expire local work. A fresh CONNACK
+        // already invalidates it, and a refused CONNECT never reaches here.
+        let expire_on_failure = connack.session_present
+            && self.effective_session_expiry_interval.unwrap_or(0) == 0
+            && !self.options.clean_start()
+            && self.session.identity().matches(&self.options)
+            && (self.session.installed().is_some() || !matches!(session_load, SessionLoad::Ready));
+        let mut guard = ConnAckGuard {
+            eventloop: self,
+            expire_on_failure,
+            armed: true,
+        };
+        let result = guard
+            .eventloop
+            .reconcile_connack_session_and_persisted_state(connack, session_load, &mut network)
+            .await;
+        #[cfg(feature = "tracing")]
+        let result = result.inspect_err(|error| {
+            crate::instrumentation::connection_attempt_failed(
+                attempt,
+                "session_reconciliation",
+                error,
+            );
+        });
+        let reconciliation = result?;
+        let verification = guard
+            .eventloop
+            .verify_connack_authentication(connack, connect_deadline)
+            .await;
+        let verification = verification.and_then(|()| {
+            guard
+                .eventloop
+                .state
+                .handle_incoming_packet_with_effects(Incoming::ConnAck(connack.clone()))
+                .map_err(ConnectionError::MqttState)
+        });
+        #[cfg(feature = "tracing")]
+        let verification = verification.inspect_err(|error| {
+            crate::instrumentation::connection_attempt_failed(attempt, "mqtt_handshake", error);
+        });
+        verification?;
+        guard.armed = false;
+        Ok((network, reconciliation))
     }
 
     fn connect_redirect(
@@ -3366,6 +3700,11 @@ impl EventLoop {
             .as_ref()
             .is_some_and(|active| active.outcome.reason == RedirectReason::ServerMoved)
         {
+            #[cfg(feature = "ordered-shutdown")]
+            if self.has_parked_publishes() {
+                self.publish_ledger
+                    .record_failure(PublishNoticeError::Redirected);
+            }
             self.active_redirect = None;
             self.redirect_attempts = 0;
             self.redirect_selected_reference = None;
@@ -3384,7 +3723,7 @@ impl EventLoop {
         if !self.state.needs_async_connack_verification() {
             return Ok(());
         }
-        let verification = time::timeout_at(connect_deadline, async {
+        time::timeout_at(connect_deadline, async {
             if Instant::now() >= connect_deadline {
                 std::future::pending::<()>().await;
             }
@@ -3399,36 +3738,61 @@ impl EventLoop {
             }
             result
         })
-        .await;
-        match verification {
-            Ok(result) => result.map_err(ConnectionError::MqttState),
-            Err(elapsed) => {
-                self.state.fail_auth_exchange_due_to_connection_closed();
-                Err(ConnectionError::Timeout(elapsed))
-            }
-        }
+        .await
+        .map_err(ConnectionError::Timeout)?
+        .map_err(ConnectionError::MqttState)
     }
 
     async fn reconcile_connack_session_and_persisted_state(
         &mut self,
         connack: &ConnAck,
-        resume_error: Option<SessionRestoreError>,
+        load: SessionLoad,
+        network: &mut Option<Network>,
     ) -> Result<SessionReconciliation, ConnectionError> {
-        if connack.session_present
-            && let Some(error) = resume_error
-        {
-            return Err(error.into());
-        }
-        let reconciliation = self.reconcile_connack_session(connack.session_present)?;
-        if reconciliation.is_fresh() {
-            self.clear_persisted_session_or_block_reload().await?;
+        if !connack.session_present {
+            // Release any provisional reservations before reopening admission.
             #[cfg(feature = "bounded-publish")]
-            if resume_error.is_some() {
+            let recovery_pending = !matches!(load, SessionLoad::Ready);
+            drop(load);
+            let reconciliation = self.reconcile_connack_session(false)?;
+            if self.disconnect_complete {
+                // There will be no reconnect to retry a cancelled clear.
+                // Drop the transport first and let terminal polls finish it.
+                network.take();
+                self.session_store.defer_clear(&self.options);
+                self.session_store.finish_deferred().await?;
+            } else {
+                self.clear_persisted_session_or_block_reload().await?;
+            }
+            #[cfg(feature = "bounded-publish")]
+            if recovery_pending {
                 self.finish_publish_recovery();
             }
-        } else {
-            MqttState::validate_qos2_replay(connack, self.buffered_replay_requests())?;
+            return Ok(reconciliation);
         }
+
+        match load {
+            SessionLoad::Ready => {}
+            SessionLoad::Unreplayable(error) => return Err(error.into()),
+            SessionLoad::Filtered {
+                store,
+                key,
+                mut replay,
+            } => {
+                // CONNECT can adopt a server-assigned client identifier.
+                if !self.session.identity().matches(&self.options) {
+                    return Err(ConnectionError::SessionStateMismatch {
+                        clean_start: self.options.clean_start(),
+                        session_present: true,
+                    });
+                }
+                replay.session.session_expiry_interval = self.effective_session_expiry_interval;
+                let replay = replay.save_filtered(store.as_ref(), &key).await?;
+                self.install_loaded_session(key, replay);
+            }
+        }
+        let reconciliation = self.reconcile_connack_session(true)?;
+        MqttState::validate_qos2_replay(connack, self.buffered_replay_requests())?;
         Ok(reconciliation)
     }
 
@@ -3650,9 +4014,16 @@ impl EventLoop {
             );
             self.clean_with_notice_reason(NoticeFailureReason::Redirected);
         }
-        self.pending_server_redirect = Some(PendingServerRedirect::Checkpoint(outcome.clone()));
-        self.checkpoint_after_connection_loss().await?;
-        self.pending_server_redirect = None;
+        // A redirect can span polls. If the caller selected a new session,
+        // discard the old state before applying the redirect policy and
+        // leave the newly selected checkpoint intact.
+        if !self.session.identity().matches(&self.options) {
+            self.prepare_session_for_connect();
+        } else {
+            self.pending_server_redirect = Some(PendingServerRedirect::Checkpoint(outcome.clone()));
+            self.checkpoint_after_connection_loss().await?;
+            self.pending_server_redirect = None;
+        }
         if self.pending_redirect_shutdown {
             return Err(self.finish_redirected_shutdown());
         }
@@ -3676,7 +4047,11 @@ impl EventLoop {
     ///
     /// Panics if a pending server redirect is expected but missing.
     async fn poll_inner(&mut self) -> Result<Event, ConnectionError> {
+        self.session_store.finish_deferred().await?;
         let result = self.poll_once().await;
+        if self.session_store.deferred.is_some() {
+            self.session_store.start_deferred();
+        }
         if matches!(result, Err(ConnectionError::RequestsDone)) {
             self.reconnect_topic_aliases = None;
             if let Some(admission) = &self.publish_admission {
@@ -3828,7 +4203,7 @@ impl EventLoop {
                 let drained = self.state.outbound_requests_drained();
                 #[cfg(feature = "ordered-shutdown")]
                 let drained = if self.ordered_packet.is_some() {
-                    self.publish_ledger.result()?
+                    self.ordered_publishes_complete()?
                 } else {
                     self.state.outbound_requests_drained()
                 };
@@ -4461,7 +4836,7 @@ impl EventLoop {
         }
 
         #[cfg(feature = "ordered-shutdown")]
-        let notice = self.observe_publish(&request, notice);
+        let notice = self.publish_ledger.observe_publish(&request, notice);
 
         if self.broker_only_session_resume && request_allocates_client_packet_id(&request) {
             if replay {
@@ -7179,8 +7554,7 @@ mod tests {
     }
 
     fn mark_local_session(eventloop: &mut EventLoop) {
-        eventloop.session_client_id = Some(eventloop.options.client_id());
-        eventloop.session_store_key = Some(eventloop.options.session_store_key());
+        eventloop.session = SessionOwnership::Installed(SessionIdentity::new(&eventloop.options));
     }
 
     #[derive(Debug)]
@@ -9621,7 +9995,7 @@ mod tests {
             Disconnect::new(DisconnectReasonCode::NormalDisconnection),
             None,
         ));
-        eventloop.session_client_id = Some("test-client".to_owned());
+        mark_local_session(&mut eventloop);
         eventloop.session_store.loaded = true;
         eventloop.broker_only_session_resume = true;
 
@@ -11968,7 +12342,7 @@ mod tests {
 
         assert!(eventloop.pending_is_empty());
         assert!(eventloop.broker_only_session_resume);
-        assert_eq!(eventloop.session_client_id, None);
+        assert!(eventloop.session.installed().is_none());
     }
 
     #[tokio::test]
@@ -12494,16 +12868,14 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, ConnectionError::SessionStore(_)));
-        assert!(eventloop.session_store.clear_pending);
+        assert!(eventloop.session_store.clear_pending(&eventloop.options));
         assert_eq!(store.load_count(), 0);
 
-        let err = eventloop
-            .load_persisted_session_if_needed()
-            .await
-            .unwrap_err();
-
-        assert!(matches!(err, ConnectionError::SessionStore(_)));
-        assert!(eventloop.session_store.clear_pending);
+        assert!(matches!(
+            eventloop.load_persisted_session_if_needed().await,
+            Err(ConnectionError::SessionStore(_))
+        ));
+        assert!(eventloop.session_store.clear_pending(&eventloop.options));
         assert!(eventloop.pending_is_empty());
         assert_eq!(store.load_count(), 0);
     }
@@ -12646,7 +13018,7 @@ mod tests {
         let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
 
         eventloop.reset_session_state();
-        assert!(eventloop.session_store.clear_pending);
+        assert!(eventloop.session_store.clear_pending(&eventloop.options));
 
         let mut subscribe = subscribe();
         subscribe.pkid = 7;
@@ -12656,7 +13028,7 @@ mod tests {
 
         eventloop.save_persisted_session().await.unwrap();
 
-        assert!(!eventloop.session_store.clear_pending);
+        assert!(!eventloop.session_store.clear_pending(&eventloop.options));
         assert!(store.current().is_some());
 
         eventloop.queued.clear();
@@ -13306,46 +13678,52 @@ mod tests {
 
         eventloop.reset_session_state();
 
-        assert_eq!(eventloop.session_client_id, None);
+        assert!(eventloop.session.installed().is_none());
     }
 
     #[test]
-    fn client_id_guard_keeps_state_when_client_id_is_unchanged() {
+    fn reconnect_keeps_state_when_session_identity_is_unchanged() {
         let mut eventloop = build_eventloop_with_pending(false);
         mark_local_session(&mut eventloop);
 
-        eventloop.reset_session_state_if_client_id_changed();
+        eventloop.prepare_session_for_connect();
 
         assert_eq!(eventloop.pending_len(), 1);
-        assert_eq!(eventloop.session_client_id.as_deref(), Some("test-client"));
+        assert_eq!(
+            eventloop
+                .session
+                .installed()
+                .map(|identity| identity.key.client_id()),
+            Some("test-client")
+        );
     }
 
     #[test]
-    fn session_key_guard_resets_state_when_store_scope_changes() {
+    fn reconnect_resets_state_when_store_scope_changes() {
         let mut eventloop = build_eventloop_with_pending(false);
         eventloop.options.set_session_store_scope("scope-a");
         mark_local_session(&mut eventloop);
         eventloop.options.set_session_store_scope("scope-b");
 
-        eventloop.reset_session_state_if_client_id_changed();
+        eventloop.prepare_session_for_connect();
 
         assert!(eventloop.pending_is_empty());
-        assert_eq!(eventloop.session_client_id, None);
-        assert_eq!(eventloop.session_store_key, None);
+        assert!(eventloop.session.installed().is_none());
+        assert!(eventloop.session.identity().matches(&eventloop.options));
         assert!(!eventloop.session_store.loaded);
     }
 
     #[test]
-    fn client_id_guard_resets_state_when_client_id_changes() {
+    fn reconnect_resets_state_when_client_id_changes() {
         let mut eventloop = build_eventloop_with_pending(false);
         mark_local_session(&mut eventloop);
         eventloop.options.set_client_id("other-client".to_owned());
 
-        eventloop.reset_session_state_if_client_id_changed();
+        eventloop.prepare_session_for_connect();
 
         assert!(eventloop.pending_is_empty());
-        assert_eq!(eventloop.session_client_id, None);
-        assert_eq!(eventloop.session_store_key, None);
+        assert!(eventloop.session.installed().is_none());
+        assert!(eventloop.session.identity().matches(&eventloop.options));
     }
 
     // MQTT-3.1.0-1: After a Network Connection is established by a Client to a Server,
@@ -13964,7 +14342,10 @@ mod tests {
 
         assert_eq!(eventloop.options.client_id(), "server-assigned-client");
         assert_eq!(
-            eventloop.session_client_id.as_deref(),
+            eventloop
+                .session
+                .installed()
+                .map(|identity| identity.key.client_id()),
             Some("server-assigned-client")
         );
     }
@@ -14025,7 +14406,13 @@ mod tests {
             event,
             Event::Incoming(Packet::ConnAck(ref connack)) if connack.session_present
         ));
-        assert_eq!(eventloop.session_client_id.as_deref(), Some("test-client"));
+        assert_eq!(
+            eventloop
+                .session
+                .installed()
+                .map(|identity| identity.key.client_id()),
+            Some("test-client")
+        );
 
         // Second poll: network read fails (peer dropped), clean() moves
         // outgoing_pub to pending.
@@ -17017,7 +17404,11 @@ mod tests {
                 properties: None,
             };
             let reconciliation = eventloop
-                .reconcile_connack_session_and_persisted_state(&connack, None)
+                .reconcile_connack_session_and_persisted_state(
+                    &connack,
+                    SessionLoad::Ready,
+                    &mut None,
+                )
                 .await
                 .unwrap();
             eventloop.record_established_redirect(reconciliation.resumed_local_session());

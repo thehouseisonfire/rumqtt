@@ -40,6 +40,8 @@ enum StoreOperation {
 struct FaultStoreState {
     session: Option<PersistedSession>,
     failures: VecDeque<StoreOperation>,
+    stall_save: bool,
+    defer_clear: bool,
     calls: Vec<StoreOperation>,
 }
 
@@ -54,6 +56,8 @@ impl FaultSessionStore {
             state: Arc::new(Mutex::new(FaultStoreState {
                 session,
                 failures: VecDeque::new(),
+                stall_save: false,
+                defer_clear: false,
                 calls: Vec::new(),
             })),
         }
@@ -102,6 +106,9 @@ impl SessionStore for FaultSessionStore {
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionStoreError>> + Send + 'a>> {
         Box::pin(async move {
             self.begin(StoreOperation::Save)?;
+            if self.state.lock().unwrap().stall_save {
+                std::future::pending::<()>().await;
+            }
             self.state.lock().unwrap().session = Some(session.clone());
             Ok(())
         })
@@ -113,6 +120,9 @@ impl SessionStore for FaultSessionStore {
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionStoreError>> + Send + 'a>> {
         Box::pin(async move {
             self.begin(StoreOperation::Clear)?;
+            if self.state.lock().unwrap().defer_clear {
+                task::yield_now().await;
+            }
             self.state.lock().unwrap().session = None;
             Ok(())
         })
@@ -1797,26 +1807,1906 @@ async fn restored_version_two_checkpoint_replays_qos1_with_a_high_packet_identif
     assert_eq!(store.current().unwrap().encode().unwrap(), bytes);
 }
 
-fn checkpoint_with_invalid_publish(
-    client_id: &str,
-    pkid: u16,
-    qos: PersistedQoS,
-) -> PersistedSession {
-    let mut checkpoint = persisted_qos1_session_with_pkid(client_id, pkid);
-    let PersistedRequest::Publish(publish) = &mut checkpoint.replay[0] else {
-        unreachable!()
+fn checkpoint_publish_mut(
+    checkpoint: &mut PersistedSession,
+    index: usize,
+) -> &mut PersistedPublish {
+    let PersistedRequest::Publish(publish) = &mut checkpoint.replay[index] else {
+        panic!("expected a PUBLISH at replay index {index}");
     };
-    publish.qos = qos;
-    publish.properties = Some(PersistedPublishProperties {
-        payload_format_indicator: Some(2),
+    publish
+}
+
+fn publish_properties_with_format(indicator: u8) -> PersistedPublishProperties {
+    PersistedPublishProperties {
+        payload_format_indicator: Some(indicator),
         message_expiry_interval: None,
         response_topic: None,
         correlation_data: None,
         user_properties: Vec::new(),
         subscription_identifiers: Vec::new(),
         content_type: None,
-    });
+    }
+}
+
+fn checkpoint_with_invalid_publish(
+    client_id: &str,
+    pkid: u16,
+    qos: PersistedQoS,
+) -> PersistedSession {
+    let mut checkpoint = persisted_qos1_session_with_pkid(client_id, pkid);
+    let publish = checkpoint_publish_mut(&mut checkpoint, 0);
+    publish.qos = qos;
+    publish.properties = Some(publish_properties_with_format(2));
     checkpoint
+}
+
+fn checkpoint_with_surviving_publish(client_id: &str) -> PersistedSession {
+    let mut checkpoint = checkpoint_with_invalid_publish(client_id, 7, PersistedQoS::AtLeastOnce);
+    checkpoint
+        .replay
+        .extend(persisted_qos1_session(client_id).replay);
+    checkpoint
+}
+
+fn replay_options(checkpoint: PersistedSession) -> (FaultSessionStore, MqttOptions, ReplayPeers) {
+    let mut options = MqttOptions::new(checkpoint.client_id.clone(), "origin.example");
+    let store = FaultSessionStore::new(Some(checkpoint));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    options
+        .set_clean_start(false)
+        .set_session_expiry_interval(Some(PERSISTENT_SESSION_EXPIRY))
+        .set_session_store(store.clone())
+        .set_socket_connector(move |_, _| {
+            let (socket, peer) = tokio::io::duplex(4096);
+            tx.send(peer).unwrap();
+            async move { Ok(socket) }
+        });
+    (store, options, ReplayPeers(rx))
+}
+
+struct ReplayPeers(tokio::sync::mpsc::UnboundedReceiver<tokio::io::DuplexStream>);
+
+impl ReplayPeers {
+    async fn connect(&mut self, behavior: ConnectBehavior) -> TestBroker {
+        TestBroker::from_socket(self.0.recv().await.unwrap(), behavior).await
+    }
+
+    async fn redirect(&mut self) -> TestBroker {
+        self.redirect_with_reason(RedirectReason::UseAnotherServer)
+            .await
+    }
+
+    async fn redirect_with_reason(&mut self, reason: RedirectReason) -> TestBroker {
+        let mut broker = self.connect(ConnectBehavior::StallAfterConnect).await;
+        // CONNACK with a Server Reference for the redirect target.
+        let mut frame = *b"\x20\x14\x00\x9c\x11\x1c\x00\x0etarget.example";
+        if reason == RedirectReason::ServerMoved {
+            frame[3] = 0x9d;
+        }
+        broker.framed.raw_connack(&frame).await.unwrap();
+        broker
+    }
+
+    #[cfg(feature = "ordered-shutdown")]
+    async fn refuse_target_and_resume_origin(&mut self, driver: &mut EventLoop) -> TestBroker {
+        let (error, _target) = tokio::join!(
+            driver.poll(),
+            self.connect(ConnectBehavior::RefuseBadUserNamePassword)
+        );
+        assert_matches!(error, Err(ConnectionError::Redirect(_)));
+        let (event, broker) = tokio::join!(driver.poll(), self.resume());
+        assert_matches!(event, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+        broker
+    }
+
+    async fn resume(&mut self) -> TestBroker {
+        self.connect(ConnectBehavior::Accept {
+            session_saved: true,
+        })
+        .await
+    }
+}
+
+fn redirect_to_checkpoint(options: &mut MqttOptions, target: Arc<FaultSessionStore>) {
+    options
+        .set_session_store_scope("origin")
+        .set_redirect_policy(RedirectPolicy::new(
+            std::num::NonZeroUsize::new(1).unwrap(),
+            move |context| {
+                let profile = RedirectTargetProfile::isolated(
+                    context.references[0].clone(),
+                    Transport::tcp(),
+                )
+                .unwrap()
+                .client_id(RedirectClientId::Reuse)
+                .session(RedirectSession::Reuse {
+                    store_scope: "target".into(),
+                })
+                .session_store_arc(target.clone());
+                RedirectDecision::follow(profile)
+            },
+        ));
+}
+
+async fn cancel_connect_and_clean(driver: &mut EventLoop, peers: &mut ReplayPeers) {
+    tokio::select! {
+        event = driver.poll() => panic!("unexpected event during CONNECT: {event:?}"),
+        _broker = peers.connect(ConnectBehavior::StallAfterConnect) => {}
+    }
+    driver.clean();
+    let session = driver.diagnostics().session;
+    assert!(!session.local_session_state_matches_client_id);
+    assert!(!session.session_store_loaded);
+}
+
+async fn check_filtered_replay_identity_change(change_identity: impl FnOnce(&mut MqttOptions)) {
+    let (store, options, mut peers) = replay_options(checkpoint_with_surviving_publish("first"));
+    let (client, mut driver) = AsyncClient::builder(options).build();
+    let notice = client
+        .try_publish_tracked("first/only", "queued", PublishOptions::at_least_once())
+        .unwrap();
+
+    time::timeout(TEST_TIMEOUT, async {
+        cancel_connect_and_clean(&mut driver, &mut peers).await;
+        assert_eq!(driver.pending_len(), 1);
+        change_identity(&mut driver.options);
+        // Keep the store instance unchanged and supply the checkpoint for the new key.
+        let checkpoint = persisted_qos1_session_with_pkid(&driver.options.client_id(), 9);
+        store.state.lock().unwrap().session = Some(checkpoint);
+        let (result, mut broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+        assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Load]);
+        assert_eq!(driver.pending_len(), 1);
+        assert_matches!(
+            notice.wait_async().await,
+            Err(PublishNoticeError::SessionReset)
+        );
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Publish(9)))
+        );
+        let publish = broker.read_publish().await.unwrap();
+        assert!(publish.dup);
+        assert_eq!(publish.pkid, 9);
+        assert!(driver.pending_is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn filtered_replay_client_id_change_discards_pending_work_after_cancelled_connect() {
+    check_filtered_replay_identity_change(|options| {
+        options.set_client_id("second".into());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn filtered_replay_scope_change_discards_pending_work_after_cancelled_connect() {
+    check_filtered_replay_identity_change(|options| {
+        options.set_session_store_scope("other");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn filtered_replay_same_identity_keeps_pending_work_after_cancelled_connect() {
+    let (store, options, mut peers) = replay_options(checkpoint_with_surviving_publish("first"));
+    let (client, mut driver) = AsyncClient::builder(options).build();
+    let notice = client
+        .try_publish_tracked("first/only", "queued", PublishOptions::at_least_once())
+        .unwrap();
+
+    time::timeout(TEST_TIMEOUT, async {
+        cancel_connect_and_clean(&mut driver, &mut peers).await;
+        let (result, mut broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+        assert_eq!(
+            store.calls(),
+            [
+                StoreOperation::Load,
+                StoreOperation::Load,
+                StoreOperation::Save
+            ]
+        );
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Publish(1)))
+        );
+        let replay = broker.read_publish().await.unwrap();
+        assert!(replay.dup);
+        assert_eq!(replay.pkid, 1);
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Publish(_)))
+        );
+        let queued = broker.read_publish().await.unwrap();
+        assert!(!queued.dup);
+        assert_eq!(queued.topic.as_ref(), b"first/only");
+        broker.ack(queued.pkid).await;
+        assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubAck(_))));
+        assert_matches!(
+            notice.wait_async().await,
+            Ok(PublishResult::Qos1(ack)) if ack.pkid == queued.pkid
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn live_store_replacement_keeps_negotiated_publish_admission() {
+    use rumqttc::mqttbytes::v5::PublishProperties;
+
+    let (store, options, mut peers) = replay_options(persisted_qos1_session("live"));
+    store.state.lock().unwrap().session = None;
+    let builder = AsyncClient::builder(options)
+        .publish_admission_policy(PublishAdmissionPolicy::RequireNegotiatedCapabilities);
+    #[cfg(feature = "bounded-publish")]
+    let builder = builder.publish_budget(PublishBudgetLimits {
+        max_outstanding: 1,
+        // Admission reserves the maximum topic length for an alias-only publish.
+        max_bytes: usize::from(u16::MAX) + 1024,
+    });
+    let (client, mut driver) = builder.build();
+    let alias = |id| {
+        PublishOptions::at_least_once().properties(PublishProperties {
+            topic_alias: Some(id),
+            ..Default::default()
+        })
+    };
+    time::timeout(TEST_TIMEOUT, async {
+        let (event, mut broker) = tokio::join!(driver.poll(), async {
+            let mut broker = peers.connect(ConnectBehavior::StallAfterConnect).await;
+            // Maximum QoS 1, Topic Alias Maximum 2.
+            broker
+                .framed
+                .raw_connack(&[0x20, 8, 0, 0, 5, 0x24, 1, 0x22, 0, 2])
+                .await
+                .unwrap();
+            broker
+        });
+        assert_matches!(event, Ok(Event::Incoming(Packet::ConnAck(_))));
+        client.try_publish("sent", "first", alias(1)).unwrap();
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Publish(_)))
+        );
+        let sent = broker.read_publish().await.unwrap();
+        broker.ack(sent.pkid).await;
+        assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubAck(_))));
+
+        let queued = client
+            .try_publish_tracked("queued", "second", alias(2))
+            .unwrap();
+        driver
+            .options
+            .set_session_store(FaultSessionStore::new(None));
+        driver.reset_session_state();
+        assert_matches!(
+            queued.wait_async().await,
+            Err(PublishNoticeError::SessionReset)
+        );
+        assert_matches!(
+            client.try_publish("test", "rejected", PublishOptions::exactly_once()),
+            Err(ClientError::PublishAdmissionRejected {
+                reason: PublishAdmissionError::MaximumQos {
+                    maximum: QoS::AtLeastOnce,
+                    ..
+                },
+                ..
+            })
+        );
+        assert_matches!(
+            client.try_publish("", "unsent", alias(2)),
+            Err(ClientError::PublishAdmissionRejected {
+                reason: PublishAdmissionError::TopicAliasUnmapped(2),
+                ..
+            })
+        );
+        client.try_publish("", "accepted", alias(1)).unwrap();
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Publish(_)))
+        );
+        let accepted = broker.read_publish().await.unwrap();
+        assert_eq!(accepted.payload.as_ref(), b"accepted");
+        broker.ack(accepted.pkid).await;
+        assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubAck(_))));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn checkpoint_after_connected_reset_replays_each_publish_once() {
+    let (store, options, mut peers) = replay_options(persisted_qos1_session("reset"));
+    store.state.lock().unwrap().session = None;
+    let builder = AsyncClient::builder(options);
+    #[cfg(feature = "bounded-publish")]
+    let builder = builder.publish_budget(PublishBudgetLimits {
+        max_outstanding: 1,
+        max_bytes: 1024,
+    });
+    let (client, mut driver) = builder.build();
+    time::timeout(TEST_TIMEOUT, async {
+        let (event, mut broker) = tokio::join!(
+            driver.poll(),
+            peers.connect(ConnectBehavior::Accept {
+                session_saved: false
+            })
+        );
+        assert_matches!(event, Ok(Event::Incoming(Packet::ConnAck(_))));
+        driver.reset_session_state();
+        let notice = client
+            .try_publish_tracked("reset", "once", PublishOptions::at_least_once())
+            .unwrap();
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Publish(_)))
+        );
+        let original = broker.read_publish().await.unwrap();
+        drop(broker);
+        assert!(driver.poll().await.is_err());
+        assert_eq!(driver.pending_len(), 1);
+        assert_eq!(store.current().unwrap().replay.len(), 1);
+        let calls = store.calls();
+
+        let (event, mut broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(event, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+        assert_eq!(store.calls(), calls);
+        assert_eq!(driver.pending_len(), 1);
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Publish(_)))
+        );
+        let replay = broker.read_publish().await.unwrap();
+        assert!(replay.dup);
+        assert_eq!(replay.pkid, original.pkid);
+        broker.ack(replay.pkid).await;
+        assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubAck(_))));
+        assert_matches!(notice.wait_async().await, Ok(PublishResult::Qos1(_)));
+        assert!(driver.pending_is_empty());
+        assert!(store.current().unwrap().replay.is_empty());
+        #[cfg(feature = "bounded-publish")]
+        assert_eq!(client.publish_budget_snapshot().unwrap().outstanding, 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fresh_session_after_cancelled_connect_preserves_only_channel_requests() {
+    for clean in [false, true] {
+        let (store, options, mut peers) = replay_options(persisted_qos1_session("fresh"));
+        store.state.lock().unwrap().session = None;
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let notice = tokio::select! {
+                event = driver.poll() => panic!("unexpected event during CONNECT: {event:?}"),
+                _broker = peers.connect(ConnectBehavior::StallAfterConnect) => {
+                    client
+                        .try_publish_tracked("fresh", "queued", PublishOptions::at_least_once())
+                        .unwrap()
+                }
+            };
+            if clean {
+                driver.clean();
+            }
+            let (result, mut broker) = tokio::join!(
+                driver.poll(),
+                peers.connect(ConnectBehavior::Accept {
+                    session_saved: false
+                })
+            );
+            assert_matches!(
+                result, Ok(Event::Incoming(Packet::ConnAck(ack))) if !ack.session_present
+            );
+            if clean {
+                assert_matches!(
+                    notice.wait_async().await,
+                    Err(PublishNoticeError::SessionReset)
+                );
+            } else {
+                assert_matches!(
+                    driver.poll().await,
+                    Ok(Event::Outgoing(Outgoing::Publish(_)))
+                );
+                let publish = broker.read_publish().await.unwrap();
+                assert!(!publish.dup);
+                broker.ack(publish.pkid).await;
+                assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubAck(_))));
+                assert_matches!(notice.wait_async().await, Ok(PublishResult::Qos1(_)));
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn filtered_replay_cancellation_cannot_authorize_resume_if_the_checkpoint_disappears() {
+    let (store, options, mut peers) = replay_options(checkpoint_with_surviving_publish("first"));
+    let (_client, mut driver) = AsyncClient::builder(options).build();
+
+    time::timeout(TEST_TIMEOUT, async {
+        cancel_connect_and_clean(&mut driver, &mut peers).await;
+        store.state.lock().unwrap().session = None;
+        let (result, _broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(
+            result,
+            Err(ConnectionError::SessionStateMismatch {
+                session_present: true,
+                ..
+            })
+        );
+        assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Load]);
+        assert_eq!(driver.diagnostics().outbound.packet_identifiers_in_use, 0);
+    })
+    .await
+    .unwrap();
+}
+
+async fn check_same_key_store_replacement(clear_first: bool) {
+    let (first, options, mut peers) = replay_options(persisted_qos1_session_with_pkid("shared", 2));
+    let second = FaultSessionStore::new(Some(persisted_qos1_session_with_pkid("shared", 8)));
+    let builder = AsyncClient::builder(options.clone());
+    #[cfg(feature = "bounded-publish")]
+    let builder = builder.publish_budget(PublishBudgetLimits {
+        max_outstanding: 1,
+        max_bytes: 1024,
+    });
+    let (_client, mut driver) = builder.build();
+    if clear_first {
+        driver.reset_session_state();
+    }
+    driver.options.set_session_store(second.clone());
+    time::timeout(TEST_TIMEOUT, async {
+        let (result, _second) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+        driver.clean();
+        assert_eq!(driver.pending_len(), 1);
+
+        driver.options = options;
+        let (result, mut broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_eq!(second.calls(), [StoreOperation::Load]);
+        if clear_first {
+            assert_eq!(first.calls(), [StoreOperation::Clear]);
+            assert_matches!(
+                result,
+                Err(ConnectionError::SessionStateMismatch { session_present: true, .. })
+            );
+            assert!(driver.pending_is_empty());
+            assert_eq!(driver.diagnostics().outbound.packet_identifiers_in_use, 0);
+            assert!(first.current().is_none());
+        } else {
+            assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+            assert_eq!(first.calls(), [StoreOperation::Load]);
+            assert_eq!(driver.diagnostics().outbound.packet_identifiers_in_use, 1);
+            assert_matches!(driver.poll().await, Ok(Event::Outgoing(Outgoing::Publish(2))));
+            let publish = broker.read_publish().await.unwrap();
+            assert!(publish.dup);
+            assert_eq!(publish.pkid, 2);
+            assert!(driver.pending_is_empty());
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn same_key_store_replacement_retires_channel_work_before_reserving_replay() {
+    let (store, options, mut peers) = replay_options(persisted_qos1_session("shared"));
+    store.state.lock().unwrap().session = None;
+    let builder = AsyncClient::builder(options);
+    #[cfg(feature = "bounded-publish")]
+    let builder = builder.publish_budget(PublishBudgetLimits {
+        max_outstanding: 1,
+        max_bytes: 1024,
+    });
+    let (client, mut driver) = builder.build();
+    time::timeout(TEST_TIMEOUT, async {
+        let (publish, subscription) = tokio::select! {
+            event = driver.poll() => panic!("unexpected event during CONNECT: {event:?}"),
+            _broker = peers.connect(ConnectBehavior::StallAfterConnect) => (
+                client.try_publish_tracked("original/only", "queued", PublishOptions::at_least_once()).unwrap(),
+                client.try_subscribe_tracked("original/#", QoS::AtLeastOnce).unwrap(),
+            )
+        };
+        assert!(driver.pending_is_empty());
+        assert_eq!(driver.diagnostics().queues.requests_rx_len, 1);
+        assert_eq!(driver.diagnostics().queues.control_requests_rx_len, 1);
+        let replacement = persisted_qos1_session_with_pkid("shared", 9);
+        driver.options.set_session_store(MemorySessionStore::new(Some(replacement)));
+        let (result, mut broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+        assert_matches!(publish.wait_async().await, Err(PublishNoticeError::SessionReset));
+        assert_matches!(subscription.wait_async().await, Err(SubscribeNoticeError::SessionReset));
+        assert_matches!(driver.poll().await, Ok(Event::Outgoing(Outgoing::Publish(9))));
+        let replay = broker.read_publish().await.unwrap();
+        assert!(replay.dup);
+        assert_eq!(replay.pkid, 9);
+        broker.ack(9).await;
+        assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubAck(_))));
+        #[cfg(feature = "bounded-publish")]
+        assert_eq!(client.publish_budget_snapshot().unwrap().outstanding, 0);
+        assert_eq!(store.calls(), [StoreOperation::Load]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn same_key_store_replacement_before_explicit_reset_retires_only_old_requests() {
+    let mut options = MqttOptions::new("shared", "origin.example");
+    options.set_session_store(MemorySessionStore::new(None));
+    let (client, mut driver) = AsyncClient::builder(options).build();
+    let old = client
+        .try_publish_tracked("original", "old", PublishOptions::at_least_once())
+        .unwrap();
+    driver
+        .options
+        .set_session_store(MemorySessionStore::new(None));
+    driver.reset_session_state();
+    assert_matches!(
+        time::timeout(SETUP_TIMEOUT, old.wait_async())
+            .await
+            .unwrap(),
+        Err(PublishNoticeError::SessionReset)
+    );
+    client
+        .try_publish("replacement", "new", PublishOptions::at_least_once())
+        .unwrap();
+    assert_eq!(driver.diagnostics().queues.requests_rx_len, 1);
+}
+
+#[tokio::test]
+async fn same_key_store_replacement_loads_only_the_selected_checkpoint() {
+    check_same_key_store_replacement(false).await;
+}
+
+#[tokio::test]
+async fn same_key_store_replacement_invalidates_replay_before_retrying_clear() {
+    check_same_key_store_replacement(true).await;
+}
+
+#[test]
+fn pending_checkpoint_clear_follows_the_store_scope_and_client_id() {
+    let mut options = MqttOptions::new("first", "origin.example");
+    options.set_session_store(FaultSessionStore::new(None));
+    let (_client, mut driver) = AsyncClient::builder(options.clone()).build();
+    driver.reset_session_state();
+    assert!(driver.diagnostics().session.session_store_clear_pending);
+
+    driver.options.set_session_store_scope("other");
+    assert!(!driver.diagnostics().session.session_store_clear_pending);
+    driver
+        .options
+        .clear_session_store_scope()
+        .set_client_id("second".into());
+    assert!(!driver.diagnostics().session.session_store_clear_pending);
+    driver
+        .options
+        .set_client_id("first".into())
+        .set_session_store(FaultSessionStore::new(None));
+    assert!(!driver.diagnostics().session.session_store_clear_pending);
+
+    driver.options = options;
+    assert!(driver.diagnostics().session.session_store_clear_pending);
+}
+
+#[tokio::test]
+async fn failed_target_clear_never_clears_the_filtered_origin_checkpoint() {
+    let (origin, mut options, mut peers) =
+        replay_options(checkpoint_with_surviving_publish("redirect"));
+    let target = Arc::new(FaultSessionStore::new(Some(persisted_qos1_session(
+        "redirect",
+    ))));
+    target.fail_next(StoreOperation::Clear);
+    redirect_to_checkpoint(&mut options, target.clone());
+    let (_client, mut driver) = AsyncClient::builder(options).build();
+
+    time::timeout(TEST_TIMEOUT, async {
+        let (result, _origin) = tokio::join!(driver.poll(), peers.redirect());
+        assert_matches!(result, Ok(Event::Redirect(_)));
+        let (result, _target) = tokio::join!(
+            driver.poll(),
+            peers.connect(ConnectBehavior::Accept {
+                session_saved: false
+            })
+        );
+        assert_matches!(
+            result,
+            Err(ConnectionError::Redirect(error))
+                if matches!(error.failure, RedirectFailure::FollowFailed(_))
+        );
+        assert_eq!(
+            target.calls(),
+            [StoreOperation::Load, StoreOperation::Clear]
+        );
+        assert!(!driver.diagnostics().session.session_store_clear_pending);
+
+        // Revisiting the target must retry its mandatory clear before it can load stale bytes.
+        let (result, _origin) = tokio::join!(driver.poll(), peers.redirect());
+        assert_matches!(result, Ok(Event::Redirect(_)));
+        assert!(driver.diagnostics().session.session_store_clear_pending);
+        let (result, _target) = tokio::join!(
+            driver.poll(),
+            peers.connect(ConnectBehavior::RefuseBadUserNamePassword)
+        );
+        assert_matches!(result, Err(ConnectionError::Redirect(_)));
+        assert_eq!(
+            target.calls(),
+            [
+                StoreOperation::Load,
+                StoreOperation::Clear,
+                StoreOperation::Clear
+            ]
+        );
+        assert!(target.current().is_none());
+
+        let (result, mut broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+        assert_eq!(
+            origin.calls(),
+            [
+                StoreOperation::Load,
+                StoreOperation::Load,
+                StoreOperation::Load,
+                StoreOperation::Save
+            ]
+        );
+        assert_eq!(origin.current().unwrap().replay.len(), 1);
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Publish(1)))
+        );
+        let publish = broker.read_publish().await.unwrap();
+        assert!(publish.dup);
+        assert_eq!(publish.pkid, 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "bounded-publish")]
+#[tokio::test]
+async fn rejected_redirect_releases_filtered_target_budget_before_restoring_origin() {
+    let (origin, mut options, mut peers) =
+        replay_options(persisted_qos1_session_with_pkid("redirect", 5));
+    let target = Arc::new(FaultSessionStore::new(Some(
+        checkpoint_with_surviving_publish("redirect"),
+    )));
+    redirect_to_checkpoint(&mut options, target.clone());
+    let (client, mut driver) = AsyncClient::builder(options)
+        .publish_budget(PublishBudgetLimits {
+            max_outstanding: 1,
+            max_bytes: 1024,
+        })
+        .build();
+
+    time::timeout(TEST_TIMEOUT, async {
+        let (result, _origin) = tokio::join!(driver.poll(), peers.redirect());
+        assert_matches!(result, Ok(Event::Redirect(_)));
+        let (result, _target) = tokio::join!(driver.poll(), peers.redirect());
+        assert_matches!(
+            result,
+            Err(ConnectionError::Redirect(error))
+                if matches!(error.failure, RedirectFailure::AttemptLimit)
+        );
+        assert_eq!(target.calls(), [StoreOperation::Load]);
+        assert_eq!(driver.pending_len(), 1);
+        let budget = client.publish_budget_snapshot().unwrap();
+        assert_eq!(budget.outstanding, 1);
+        assert!(!budget.recovery_pending);
+
+        let (result, mut broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+        assert_eq!(origin.calls(), [StoreOperation::Load]);
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Publish(5)))
+        );
+        let publish = broker.read_publish().await.unwrap();
+        assert!(publish.dup);
+        assert_eq!(publish.pkid, 5);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "ordered-shutdown")]
+async fn assert_shutdown_publish_failure(
+    driver: &mut EventLoop,
+    notice: DisconnectNotice,
+    expected: PublishNoticeError,
+) {
+    assert_matches!(
+        driver.poll().await,
+        Err(ConnectionError::OrderedDisconnect(DisconnectNoticeError::Publish(error))) if error == expected
+    );
+    assert_matches!(
+        notice.wait_async().await,
+        Err(DisconnectNoticeError::Publish(error)) if error == expected
+    );
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn fresh_session_records_replay_loss_before_ordered_shutdown() {
+    for checkpoint in [
+        persisted_qos1_session("ordered"),
+        checkpoint_with_surviving_publish("ordered"),
+    ] {
+        let (_, options, mut peers) = replay_options(checkpoint);
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let (event, _broker) = tokio::join!(
+                driver.poll(),
+                peers.connect(ConnectBehavior::Accept { session_saved: false })
+            );
+            assert_matches!(event, Ok(Event::Incoming(Packet::ConnAck(ack))) if !ack.session_present);
+            let notice = client.try_disconnect_after_queued().unwrap();
+            assert_shutdown_publish_failure(&mut driver, notice, PublishNoticeError::SessionReset).await;
+        }).await.unwrap();
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn retry_records_missing_replay_before_shutdown_admitted_during_connect() {
+    for partial in [false, true] {
+        let mut initial = checkpoint_with_surviving_publish("ordered");
+        initial
+            .replay
+            .extend(persisted_qos1_session_with_pkid("ordered", 2).replay);
+        let (store, mut options, mut peers) = replay_options(initial);
+        options.set_broker_session_resume_policy(BrokerSessionResumePolicy::AllowBrokerOnly);
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            tokio::select! {
+                event = driver.poll() => panic!("unexpected event during CONNECT: {event:?}"),
+                _broker = peers.connect(ConnectBehavior::StallAfterConnect) => {}
+            }
+            store.state.lock().unwrap().session = partial.then(|| persisted_qos1_session("ordered"));
+            let (event, (notice, _broker)) = tokio::join!(driver.poll(), async {
+                // The replacement checkpoint has already been loaded.
+                let mut broker = peers.connect(ConnectBehavior::StallAfterConnect).await;
+                let notice = client.try_disconnect_after_queued().unwrap();
+                broker.framed.connack(ConnAck {
+                    code: ConnectReturnCode::Success,
+                    session_present: true,
+                    properties: None,
+                }).await.unwrap();
+                (notice, broker)
+            });
+            assert_matches!(event, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+            if partial {
+                assert_matches!(driver.poll().await, Ok(Event::Outgoing(Outgoing::Publish(1))));
+            }
+            assert_shutdown_publish_failure(&mut driver, notice, PublishNoticeError::SessionReset).await;
+        }).await.unwrap();
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn ordered_shutdown_accepts_origin_replay_completed_after_redirect_rollback() {
+    let mut release = persisted_qos1_session("redirect");
+    release.replay = vec![PersistedRequest::PubRel(PersistedPubRel { pkid: 1 })];
+    let mut with_properties = persisted_qos1_session("redirect");
+    let publish = checkpoint_publish_mut(&mut with_properties, 0);
+    publish.dup = false;
+    publish.properties = Some(PersistedPublishProperties {
+        correlation_data: Some(vec![1, 2, 3]),
+        user_properties: vec![("source".into(), "origin".into())],
+        ..publish_properties_with_format(0)
+    });
+    for expiry in [Some(PERSISTENT_SESSION_EXPIRY), Some(0), None] {
+        for checkpoint in [
+            persisted_qos1_session("redirect"),
+            checkpoint_with_surviving_publish("redirect"),
+            with_properties.clone(),
+            release.clone(),
+        ] {
+            let (_, mut options, mut peers) = replay_options(checkpoint);
+            options.set_session_expiry_interval(expiry);
+            redirect_to_checkpoint(&mut options, Arc::new(FaultSessionStore::new(None)));
+            let (client, mut driver) = AsyncClient::builder(options).build();
+            time::timeout(TEST_TIMEOUT, async {
+                let (result, _origin) = tokio::join!(driver.poll(), peers.redirect());
+                assert_matches!(result, Ok(Event::Redirect(_)));
+                let mut broker = peers.refuse_target_and_resume_origin(&mut driver).await;
+                match driver.poll().await.unwrap() {
+                    Event::Outgoing(Outgoing::Publish(1)) => {
+                        let publish = broker.read_publish().await.unwrap();
+                        assert!(publish.dup);
+                        broker.ack(publish.pkid).await;
+                        assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubAck(_))));
+                    }
+                    Event::Outgoing(Outgoing::PubRel(1)) => {
+                        assert_matches!(broker.read_packet().await, Some(Packet::PubRel(rel)) if rel.pkid == 1);
+                        broker.pubcomp(1).await;
+                        assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubComp(_))));
+                    }
+                    event => panic!("unexpected replay event: {event:?}"),
+                }
+                let notice = client.try_disconnect_after_queued().unwrap();
+                assert_matches!(
+                    driver.poll().await,
+                    Ok(Event::Outgoing(Outgoing::Disconnect))
+                );
+                notice.wait_async().await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn redirect_rollback_requires_the_zero_expiry_origin_to_reload_its_publish() {
+    let mut changed = persisted_qos1_session("redirect");
+    checkpoint_publish_mut(&mut changed, 0).topic = b"replacement".to_vec();
+    for replacement in [None, Some(changed)] {
+        let (store, mut options, mut peers) = replay_options(persisted_qos1_session("redirect"));
+        options
+            .set_session_expiry_interval(Some(0))
+            .set_broker_session_resume_policy(BrokerSessionResumePolicy::AllowBrokerOnly);
+        redirect_to_checkpoint(&mut options, Arc::new(FaultSessionStore::new(None)));
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let (result, _origin) = tokio::join!(driver.poll(), peers.redirect());
+            assert_matches!(result, Ok(Event::Redirect(_)));
+            let replaced = replacement.is_some();
+            store.state.lock().unwrap().session = replacement;
+            let _broker = peers.refuse_target_and_resume_origin(&mut driver).await;
+            assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Load]);
+            if replaced {
+                assert_matches!(
+                    driver.poll().await,
+                    Ok(Event::Outgoing(Outgoing::Publish(1)))
+                );
+            }
+            let notice = client.try_disconnect_after_queued().unwrap();
+            assert_shutdown_publish_failure(&mut driver, notice, PublishNoticeError::SessionReset)
+                .await;
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn ordered_shutdown_rejects_origin_replay_left_behind_on_redirect() {
+    for reason in [
+        RedirectReason::UseAnotherServer,
+        RedirectReason::ServerMoved,
+    ] {
+        let (_, mut options, mut peers) = replay_options(persisted_qos1_session("redirect"));
+        redirect_to_checkpoint(&mut options, Arc::new(FaultSessionStore::new(None)));
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let (result, _origin) = tokio::join!(driver.poll(), peers.redirect_with_reason(reason));
+            assert_matches!(result, Ok(Event::Redirect(_)));
+            let (event, _target) = tokio::join!(
+                driver.poll(),
+                peers.connect(ConnectBehavior::Accept {
+                    session_saved: false
+                })
+            );
+            assert_matches!(event, Ok(Event::Incoming(Packet::ConnAck(_))));
+            let notice = client.try_disconnect_after_queued().unwrap();
+            assert_shutdown_publish_failure(&mut driver, notice, PublishNoticeError::Redirected)
+                .await;
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn redirect_rollback_only_preserves_exchanges_in_the_origin_checkpoint() {
+    for transmitted in [false, true] {
+        let (store, mut options, mut peers) = replay_options(persisted_qos1_session("redirect"));
+        store.state.lock().unwrap().session = None;
+        redirect_to_checkpoint(&mut options, Arc::new(FaultSessionStore::new(None)));
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let (event, mut origin) = tokio::join!(
+                driver.poll(),
+                peers.connect(ConnectBehavior::Accept {
+                    session_saved: false
+                })
+            );
+            assert_matches!(event, Ok(Event::Incoming(Packet::ConnAck(_))));
+            let publish = client
+                .try_publish_tracked("origin", "payload", PublishOptions::at_least_once())
+                .unwrap();
+            if transmitted {
+                assert_matches!(
+                    driver.poll().await,
+                    Ok(Event::Outgoing(Outgoing::Publish(1)))
+                );
+                origin.read_publish().await.unwrap();
+            }
+            driver.clean();
+            let (event, _origin) = tokio::join!(driver.poll(), peers.redirect());
+            assert_matches!(event, Ok(Event::Redirect(_)));
+            assert_matches!(
+                publish.wait_async().await,
+                Err(PublishNoticeError::Redirected)
+            );
+            let mut broker = peers.refuse_target_and_resume_origin(&mut driver).await;
+            let notice = client.try_disconnect_after_queued().unwrap();
+            if transmitted {
+                assert_matches!(
+                    driver.poll().await,
+                    Ok(Event::Outgoing(Outgoing::Publish(1)))
+                );
+                let replay = broker.read_publish().await.unwrap();
+                broker.ack(replay.pkid).await;
+                assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubAck(_))));
+                assert_matches!(
+                    driver.poll().await,
+                    Ok(Event::Outgoing(Outgoing::Disconnect))
+                );
+                notice.wait_async().await.unwrap();
+            } else {
+                assert_shutdown_publish_failure(
+                    &mut driver,
+                    notice,
+                    PublishNoticeError::Redirected,
+                )
+                .await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+async fn cancel_connect_with_ordered_shutdown(
+    client: &AsyncClient,
+    driver: &mut EventLoop,
+    peers: &mut ReplayPeers,
+) -> DisconnectNotice {
+    tokio::select! {
+        event = driver.poll() => panic!("unexpected event during CONNECT: {event:?}"),
+        _broker = peers.connect(ConnectBehavior::StallAfterConnect) => {
+            client.try_disconnect_after_queued().unwrap()
+        }
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn filtered_replay_identity_change_fails_ordered_shutdown_after_cancelled_connect() {
+    for change_store in [false, true] {
+        let (store, options, mut peers) =
+            replay_options(checkpoint_with_surviving_publish("ordered"));
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let notice =
+                cancel_connect_with_ordered_shutdown(&client, &mut driver, &mut peers).await;
+            // Without clean(), the fence is still in the channel and replay was never installed.
+            assert!(driver.pending_is_empty());
+            if change_store {
+                driver
+                    .options
+                    .set_session_store(MemorySessionStore::new(None));
+            } else {
+                driver.options.set_client_id("replacement".into());
+            }
+            assert_matches!(
+                driver.poll().await,
+                Err(ConnectionError::OrderedDisconnect(
+                    DisconnectNoticeError::SessionReset
+                ))
+            );
+            assert_matches!(
+                notice.wait_async().await,
+                Err(DisconnectNoticeError::SessionReset)
+            );
+            assert_eq!(store.calls(), [StoreOperation::Load]);
+            assert!(peers.0.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn same_key_store_replacement_records_publish_failures_before_ordered_shutdown() {
+    for (clean, tracked) in [(false, false), (false, true), (true, true)] {
+        let (store, options, mut peers) = replay_options(persisted_qos1_session("ordered"));
+        store.state.lock().unwrap().session = None;
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let publish = if tracked {
+                Some(
+                    client
+                        .try_publish_tracked("old", "queued", PublishOptions::at_least_once())
+                        .unwrap(),
+                )
+            } else {
+                client
+                    .try_publish("old", "queued", PublishOptions::at_least_once())
+                    .unwrap();
+                None
+            };
+            tokio::select! {
+                event = driver.poll() => panic!("unexpected event during CONNECT: {event:?}"),
+                _broker = peers.connect(ConnectBehavior::StallAfterConnect) => {}
+            }
+            if clean {
+                driver.clean();
+            }
+            driver
+                .options
+                .set_session_store(MemorySessionStore::new(None));
+            let (result, _broker) = tokio::join!(
+                driver.poll(),
+                peers.connect(ConnectBehavior::Accept {
+                    session_saved: false
+                })
+            );
+            assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(_))));
+            if let Some(notice) = publish {
+                assert_matches!(
+                    notice.wait_async().await,
+                    Err(PublishNoticeError::SessionReset)
+                );
+            }
+            let fence = client.try_disconnect_after_queued().unwrap();
+            assert_shutdown_publish_failure(&mut driver, fence, PublishNoticeError::SessionReset)
+                .await;
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn lost_or_replaced_replay_after_cancelled_connect_fails_ordered_shutdown() {
+    let mut empty = persisted_qos1_session("ordered");
+    empty.replay.clear();
+    let invalid = checkpoint_with_invalid_publish("ordered", 7, PersistedQoS::AtLeastOnce);
+    let partial = persisted_qos1_session("ordered");
+    let mut replaced = partial.clone();
+    replaced
+        .replay
+        .extend(persisted_qos1_session_with_pkid("ordered", 3).replay);
+    let mut reused = partial.clone();
+    reused
+        .replay
+        .push(PersistedRequest::Unsubscribe(PersistedUnsubscribe {
+            pkid: u16::MAX,
+            filters: vec!["topic".into()],
+            properties: None,
+        }));
+    let mut initial = checkpoint_with_surviving_publish("ordered");
+    initial
+        .replay
+        .extend(persisted_qos1_session_with_pkid("ordered", 2).replay);
+    let mut releasing = checkpoint_with_surviving_publish("ordered");
+    releasing
+        .replay
+        .push(PersistedRequest::PubRel(PersistedPubRel { pkid: u16::MAX }));
+    let qos1 = checkpoint_with_surviving_publish("ordered");
+    let mut qos2 = qos1.clone();
+    checkpoint_publish_mut(&mut qos2, 1).qos = PersistedQoS::ExactlyOnce;
+    let mut pubrel = qos1.clone();
+    pubrel.replay[1] = PersistedRequest::PubRel(PersistedPubRel { pkid: 1 });
+    let mut changed = persisted_qos1_session("ordered");
+    checkpoint_publish_mut(&mut changed, 0).payload[0] ^= 1;
+    let mut properties = persisted_qos1_session("ordered");
+    checkpoint_publish_mut(&mut properties, 0).properties = Some(publish_properties_with_format(0));
+    for (original, replacement) in [
+        (&qos1, Some(changed)),
+        (&qos1, Some(properties)),
+        (&qos1, Some(qos2.clone())),
+        (&qos1, Some(pubrel.clone())),
+        (&qos2, Some(qos1.clone())),
+        (&pubrel, Some(qos2.clone())),
+        (&initial, None),
+        (&initial, Some(empty)),
+        (&initial, Some(invalid)),
+        (&initial, Some(partial)),
+        (&initial, Some(replaced)),
+        (&releasing, Some(reused)),
+    ] {
+        let (store, mut options, mut peers) = replay_options(original.clone());
+        options.set_broker_session_resume_policy(BrokerSessionResumePolicy::AllowBrokerOnly);
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let notice =
+                cancel_connect_with_ordered_shutdown(&client, &mut driver, &mut peers).await;
+            store.state.lock().unwrap().session = replacement;
+            assert_matches!(
+                driver.poll().await,
+                Err(ConnectionError::OrderedDisconnect(
+                    DisconnectNoticeError::SessionReset
+                ))
+            );
+            assert_matches!(
+                notice.wait_async().await,
+                Err(DisconnectNoticeError::SessionReset)
+            );
+            assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Load]);
+            assert!(peers.0.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn filtered_replay_can_advance_to_pubrel_across_cancelled_connect() {
+    let mut original = checkpoint_with_surviving_publish("ordered");
+    checkpoint_publish_mut(&mut original, 1).qos = PersistedQoS::ExactlyOnce;
+    let (store, options, mut peers) = replay_options(original);
+    let (client, mut driver) = AsyncClient::builder(options).build();
+    time::timeout(TEST_TIMEOUT, async {
+        let notice = cancel_connect_with_ordered_shutdown(&client, &mut driver, &mut peers).await;
+        let mut replacement = persisted_qos1_session("ordered");
+        replacement.replay[0] = PersistedRequest::PubRel(PersistedPubRel { pkid: 1 });
+        store.state.lock().unwrap().session = Some(replacement);
+        let (event, mut broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(event, Ok(Event::Incoming(Packet::ConnAck(_))));
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::PubRel(1)))
+        );
+        assert_matches!(broker.read_packet().await, Some(Packet::PubRel(rel)) if rel.pkid == 1);
+        broker.pubcomp(1).await;
+        assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubComp(_))));
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Disconnect))
+        );
+        notice.wait_async().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn filtered_replay_with_no_survivors_allows_broker_only_ordered_shutdown() {
+    let checkpoint = checkpoint_with_invalid_publish("ordered", 7, PersistedQoS::AtLeastOnce);
+    let (store, mut options, mut peers) = replay_options(checkpoint);
+    options.set_broker_session_resume_policy(BrokerSessionResumePolicy::AllowBrokerOnly);
+    let (client, mut driver) = AsyncClient::builder(options).build();
+    time::timeout(TEST_TIMEOUT, async {
+        let notice = cancel_connect_with_ordered_shutdown(&client, &mut driver, &mut peers).await;
+        store.state.lock().unwrap().session = None;
+        let (result, _broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+        assert!(driver.diagnostics().session.broker_only_session_resume);
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Disconnect))
+        );
+        notice.wait_async().await.unwrap();
+        assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Load]);
+        assert!(store.current().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn same_key_store_replacement_fails_ordered_shutdown_for_a_channel_publish() {
+    let (store, options, mut peers) = replay_options(persisted_qos1_session("ordered"));
+    store.state.lock().unwrap().session = None;
+    let (client, mut driver) = AsyncClient::builder(options).build();
+    time::timeout(TEST_TIMEOUT, async {
+        let publish = client
+            .try_publish_tracked("original/only", "queued", PublishOptions::at_least_once())
+            .unwrap();
+        let notice = cancel_connect_with_ordered_shutdown(&client, &mut driver, &mut peers).await;
+        driver
+            .options
+            .set_session_store(MemorySessionStore::new(None));
+        assert_matches!(
+            driver.poll().await,
+            Err(ConnectionError::OrderedDisconnect(
+                DisconnectNoticeError::SessionReset
+            ))
+        );
+        assert_matches!(
+            notice.wait_async().await,
+            Err(DisconnectNoticeError::SessionReset)
+        );
+        assert_matches!(
+            publish.wait_async().await,
+            Err(PublishNoticeError::SessionReset)
+        );
+        assert!(peers.0.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn filtered_replay_with_no_survivors_allows_ordered_shutdown_after_store_change() {
+    let checkpoint = checkpoint_with_invalid_publish("ordered", 7, PersistedQoS::AtLeastOnce);
+    let (store, options, mut peers) = replay_options(checkpoint);
+    let (client, mut driver) = AsyncClient::builder(options).build();
+    time::timeout(TEST_TIMEOUT, async {
+        let notice = cancel_connect_with_ordered_shutdown(&client, &mut driver, &mut peers).await;
+        driver
+            .options
+            .set_session_store(MemorySessionStore::new(None));
+        let (result, _broker) = tokio::join!(
+            driver.poll(),
+            peers.connect(ConnectBehavior::Accept {
+                session_saved: false
+            })
+        );
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(_))));
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Disconnect))
+        );
+        notice.wait_async().await.unwrap();
+        assert_eq!(store.calls(), [StoreOperation::Load]);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn filtered_replay_precedes_ordered_shutdown_after_cancelled_connect() {
+    for clean in [false, true] {
+        check_ordered_shutdown_after_cancelled_connect(clean).await;
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+async fn check_ordered_shutdown_after_cancelled_connect(clean: bool) {
+    let (store, options, mut peers) = replay_options(checkpoint_with_surviving_publish("ordered"));
+    let (client, mut driver) = AsyncClient::builder(options).build();
+    time::timeout(TEST_TIMEOUT, async {
+        let notice = cancel_connect_with_ordered_shutdown(&client, &mut driver, &mut peers).await;
+        if clean {
+            driver.clean();
+        }
+        assert_eq!(driver.pending_len(), usize::from(clean));
+        let (result, mut broker) = tokio::join!(driver.poll(), peers.resume());
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Publish(1)))
+        );
+        let publish = broker.read_publish().await.unwrap();
+        assert!(publish.dup);
+        assert_eq!(publish.pkid, 1);
+        assert_eq!(store.current().unwrap().replay.len(), 1);
+
+        // The fence must observe completion of the restored QoS 1 exchange.
+        assert!(
+            time::timeout(Duration::from_millis(50), driver.poll())
+                .await
+                .is_err()
+        );
+        broker.ack(1).await;
+        assert_matches!(driver.poll().await, Ok(Event::Incoming(Packet::PubAck(_))));
+        assert_matches!(
+            driver.poll().await,
+            Ok(Event::Outgoing(Outgoing::Disconnect))
+        );
+        notice.wait_async().await.unwrap();
+        assert!(store.current().unwrap().replay.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn shutdown_timeout_clears_only_a_confirmed_zero_expiry_session() {
+    for (filtered, expiry) in [
+        (false, None),
+        (true, None),
+        (true, Some(300)),
+        (true, Some(0)),
+    ] {
+        let checkpoint = if filtered {
+            checkpoint_with_surviving_publish("expiry")
+        } else {
+            persisted_qos1_session("expiry")
+        };
+        let (store, mut options, mut peers) = replay_options(checkpoint);
+        let behavior = if let Some(expiry) = expiry {
+            ConnectBehavior::AcceptExplicit {
+                session_present: true,
+                session_expiry_interval: Some(expiry),
+            }
+        } else {
+            options.set_session_expiry_interval(Some(0));
+            ConnectBehavior::StallAfterConnect
+        };
+        store.state.lock().unwrap().stall_save = true;
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        // Expire the fence only after the attempt has reached the intended await.
+        let mut attempt = Box::pin(driver.poll());
+        let _broker = tokio::select! {
+            event = &mut attempt => panic!("unexpected event during CONNECT: {event:?}"),
+            broker = peers.connect(behavior) => broker,
+        };
+        assert!(futures_util::FutureExt::now_or_never(attempt.as_mut()).is_none());
+        let notice = client
+            .try_disconnect_after_queued_with_timeout(Duration::ZERO)
+            .unwrap();
+        let event = time::timeout(TEST_TIMEOUT, attempt).await.unwrap();
+        assert_matches!(
+            event,
+            Err(ConnectionError::OrderedDisconnect(
+                DisconnectNoticeError::DisconnectTimeout
+            ))
+        );
+        assert_matches!(
+            notice.wait_async().await,
+            Err(DisconnectNoticeError::DisconnectTimeout)
+        );
+        assert_matches!(driver.poll().await, Err(ConnectionError::RequestsDone));
+        let mut expected = vec![StoreOperation::Load];
+        if expiry.is_some() {
+            expected.push(StoreOperation::Save);
+        }
+        let clear = expiry == Some(0);
+        if clear {
+            expected.push(StoreOperation::Clear);
+        }
+        assert_eq!(store.calls(), expected);
+        assert_eq!(store.current().is_none(), clear);
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn terminal_redirect_failure_clears_the_expired_target_only() {
+    for (expiry, defer_clear, fail_clear) in [
+        (60, false, false),
+        (0, false, false),
+        (0, true, false),
+        (0, false, true),
+    ] {
+        let original = persisted_qos1_session("redirect");
+        let (origin, mut options, mut peers) = replay_options(original.clone());
+        let target = Arc::new(FaultSessionStore::new(Some(
+            checkpoint_with_surviving_publish("redirect"),
+        )));
+        target.fail_next(StoreOperation::Save);
+        target.state.lock().unwrap().defer_clear = defer_clear;
+        if fail_clear {
+            target.fail_next(StoreOperation::Clear);
+        }
+        redirect_to_checkpoint(&mut options, target.clone());
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let (result, _origin) = tokio::join!(driver.poll(), peers.redirect());
+            assert_matches!(result, Ok(Event::Redirect(_)));
+            let (result, (notice, _target)) = tokio::join!(driver.poll(), async {
+                let mut broker = peers.connect(ConnectBehavior::StallAfterConnect).await;
+                let notice = client.try_disconnect_after_queued().unwrap();
+                broker
+                    .framed
+                    .raw_connack(&[0x20, 8, 1, 0, 5, 0x11, 0, 0, 0, expiry])
+                    .await
+                    .unwrap();
+                (notice, broker)
+            });
+            assert_matches!(result, Err(ConnectionError::OrderedDisconnect(
+                DisconnectNoticeError::Transport(error)))
+                if matches!(error.as_ref(), ConnectionError::Redirect(redirect)
+                    if matches!(&redirect.failure, RedirectFailure::FollowFailed(source)
+                        if matches!(source.as_ref(), ConnectionError::SessionStore(_)))));
+            assert_matches!(
+                notice.wait_async().await,
+                Err(DisconnectNoticeError::Transport(_))
+            );
+            assert_eq!(driver.options.session_store_scope(), "origin");
+            if fail_clear {
+                assert_matches!(driver.poll().await, Err(ConnectionError::SessionStore(_)));
+            }
+            assert_matches!(driver.poll().await, Err(ConnectionError::RequestsDone));
+            assert_eq!(origin.calls(), [StoreOperation::Load]);
+            assert_eq!(origin.current(), Some(original));
+            assert_eq!(target.current().is_none(), expiry == 0 && !fail_clear);
+            let mut expected = vec![StoreOperation::Load, StoreOperation::Save];
+            if expiry == 0 {
+                expected.push(StoreOperation::Clear);
+            }
+            assert_eq!(target.calls(), expected);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_qos2_reconciliation_expires_replay_only_at_zero_expiry() {
+    for filtered in [false, true] {
+        for expiry in [60, 0] {
+            let mut session = if filtered {
+                checkpoint_with_surviving_publish("expired")
+            } else {
+                persisted_qos1_session("expired")
+            };
+            checkpoint_publish_mut(&mut session, usize::from(filtered)).qos =
+                PersistedQoS::ExactlyOnce;
+            let (store, options, mut peers) = replay_options(session);
+            let builder = AsyncClient::builder(options);
+            #[cfg(feature = "bounded-publish")]
+            let builder = builder.publish_budget(PublishBudgetLimits {
+                max_outstanding: 1,
+                max_bytes: 1024,
+            });
+            let (_client, mut driver) = builder.build();
+            time::timeout(TEST_TIMEOUT, async {
+                let (result, _broker) = tokio::join!(driver.poll(), async {
+                    let mut broker = peers.connect(ConnectBehavior::StallAfterConnect).await;
+                    // Session Present, negotiated expiry, Maximum QoS 1.
+                    broker
+                        .framed
+                        .raw_connack(&[0x20, 10, 1, 0, 7, 0x11, 0, 0, 0, expiry, 0x24, 1])
+                        .await
+                        .unwrap();
+                    broker
+                });
+                assert_matches!(
+                    result,
+                    Err(ConnectionError::MqttState(
+                        StateError::QoSNotSupported { .. }
+                    ))
+                );
+                assert_eq!(driver.pending_len(), usize::from(expiry != 0));
+                assert_eq!(
+                    driver.diagnostics().outbound.packet_identifiers_in_use,
+                    usize::from(expiry != 0)
+                );
+                #[cfg(feature = "bounded-publish")]
+                assert_eq!(
+                    _client.publish_budget_snapshot().unwrap().outstanding,
+                    usize::from(expiry != 0)
+                );
+                assert_eq!(store.current().is_none(), expiry == 0);
+                let (retry, mut broker) = tokio::join!(driver.poll(), peers.resume());
+                if expiry == 0 {
+                    assert_matches!(retry, Err(ConnectionError::SessionStateMismatch { .. }));
+                    assert!(driver.pending_is_empty());
+                } else {
+                    assert_matches!(retry, Ok(Event::Incoming(Packet::ConnAck(_))));
+                    assert_matches!(
+                        driver.poll().await,
+                        Ok(Event::Outgoing(Outgoing::Publish(1)))
+                    );
+                    assert_eq!(broker.read_publish().await.unwrap().pkid, 1);
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_or_cancelled_connack_verification_expires_filtered_replay() {
+    #[derive(Debug)]
+    struct Authority {
+        cancel: bool,
+        verifying: tokio::sync::Notify,
+        failures: std::sync::atomic::AtomicUsize,
+    }
+    impl AsyncAuthenticator for Authority {
+        fn respond(&self, _: AsyncAuthContext, challenge: AsyncAuthChallenge) -> AuthFuture {
+            if matches!(challenge, AsyncAuthChallenge::Success { .. }) {
+                self.verifying.notify_one();
+                if self.cancel {
+                    return Box::pin(std::future::pending());
+                }
+                return Box::pin(async { Err(AuthError::Failed("rejected".into())) });
+            }
+            Box::pin(async { Ok(AuthAction::Complete) })
+        }
+        fn failure(&self, _: AsyncAuthContext, _: AuthError) {
+            self.failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    for cancel in [false, true] {
+        let (store, mut options, mut peers) =
+            replay_options(checkpoint_with_surviving_publish("auth"));
+        let authority = Arc::new(Authority {
+            cancel,
+            verifying: tokio::sync::Notify::new(),
+            failures: std::sync::atomic::AtomicUsize::new(0),
+        });
+        options
+            .set_authentication_method(Some("test".into()))
+            .set_async_authenticator(authority.clone());
+        let (_client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let (result, _broker) = tokio::join!(async {
+                if cancel {
+                    tokio::select! {
+                        event = driver.poll() => panic!("unexpected event during verification: {event:?}"),
+                        () = authority.verifying.notified() => None,
+                    }
+                } else {
+                    Some(driver.poll().await)
+                }
+            }, async {
+                let mut broker = peers.connect(ConnectBehavior::StallAfterConnect).await;
+                broker.framed.raw_connack(b"\x20\x0f\x01\x00\x0c\x11\x00\x00\x00\x00\x15\x00\x04test").await.unwrap();
+                broker
+            });
+            if !cancel {
+                assert_matches!(result, Some(Err(ConnectionError::MqttState(StateError::AuthError(_)))));
+            }
+            assert_eq!(authority.failures.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!(driver.pending_is_empty());
+            assert_eq!(driver.diagnostics().outbound.packet_identifiers_in_use, 0);
+            assert!(!driver.diagnostics().connected);
+            if cancel {
+                assert!(driver.diagnostics().session.session_store_clear_pending);
+                // Cleanup must still target the previous store after an option change.
+                driver.options.clear_session_store();
+                let (_event, _peer) = tokio::join!(
+                    driver.poll(),
+                    peers.connect(ConnectBehavior::Accept { session_saved: false })
+                );
+            }
+            assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Save, StoreOperation::Clear]);
+            assert!(store.current().is_none());
+        }).await.unwrap();
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn terminal_filtered_save_failure_clears_only_zero_expiry_sessions() {
+    for (expiry, defer_clear, fail_clear) in [
+        (300, false, false),
+        (0, false, false),
+        (0, true, false),
+        (0, false, true),
+    ] {
+        let (store, options, mut peers) =
+            replay_options(checkpoint_with_surviving_publish("expiry"));
+        store.fail_next(StoreOperation::Save);
+        store.state.lock().unwrap().defer_clear = defer_clear;
+        if fail_clear {
+            store.fail_next(StoreOperation::Clear);
+        }
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        time::timeout(TEST_TIMEOUT, async {
+            let notice = client.try_disconnect_after_queued().unwrap();
+            let (result, _broker) = tokio::join!(
+                driver.poll(),
+                peers.connect(ConnectBehavior::AcceptExplicit {
+                    session_present: true,
+                    session_expiry_interval: Some(expiry),
+                })
+            );
+            assert_matches!(
+                result,
+                Err(ConnectionError::OrderedDisconnect(DisconnectNoticeError::Persistence(error)))
+                    if error.to_string().contains("injected Save failure")
+            );
+            assert_matches!(
+                notice.wait_async().await,
+                Err(DisconnectNoticeError::Persistence(_))
+            );
+            if expiry == 0 {
+                assert_eq!(
+                    store.calls(),
+                    [
+                        StoreOperation::Load,
+                        StoreOperation::Save,
+                        StoreOperation::Clear
+                    ]
+                );
+            } else {
+                assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Save]);
+            }
+            assert_eq!(
+                store.current().is_none(),
+                expiry == 0 && !defer_clear && !fail_clear
+            );
+            if fail_clear {
+                assert_matches!(driver.poll().await, Err(ConnectionError::SessionStore(error))
+                    if error.to_string().contains("injected Clear failure"));
+            }
+            assert_matches!(driver.poll().await, Err(ConnectionError::RequestsDone));
+            assert_eq!(store.current().is_none(), expiry == 0 && !fail_clear);
+            assert_eq!(
+                driver.diagnostics().session.session_store_clear_pending,
+                fail_clear
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn filtered_checkpoint_records_the_negotiated_expiry_before_replay() {
+    for expiry in [Some(300), Some(0), None] {
+        let (store, mut options, mut peers) =
+            replay_options(checkpoint_with_surviving_publish("expiry"));
+        options.set_session_expiry_interval(Some(120));
+        let (_client, mut driver) = AsyncClient::builder(options).build();
+        let (result, _broker) = time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                driver.poll(),
+                peers.connect(ConnectBehavior::AcceptExplicit {
+                    session_present: true,
+                    session_expiry_interval: expiry
+                })
+            )
+        })
+        .await
+        .unwrap();
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(_))));
+        assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Save]);
+        assert!(!driver.diagnostics().session.session_store_clear_pending);
+        let saved = store.current().unwrap();
+        assert_eq!(saved.session_expiry_interval, expiry.or(Some(120)));
+        assert_eq!(saved.replay.len(), 1);
+    }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn fresh_session_closes_before_a_cancelled_terminal_clear() {
+    let (store, options, mut peers) = replay_options(persisted_qos1_session("ordered"));
+    store.state.lock().unwrap().defer_clear = true;
+    let (client, mut driver) = AsyncClient::builder(options).build();
+    time::timeout(TEST_TIMEOUT, async {
+        let notice = client.try_disconnect_after_queued().unwrap();
+        let mut attempt = Box::pin(driver.poll());
+        let mut broker = tokio::select! {
+            event = &mut attempt => panic!("unexpected event during CONNECT: {event:?}"),
+            broker = peers.connect(ConnectBehavior::Accept { session_saved: false }) => broker,
+        };
+        assert!(futures_util::FutureExt::now_or_never(attempt.as_mut()).is_none());
+        assert_matches!(
+            notice.wait_async().await,
+            Err(DisconnectNoticeError::SessionReset)
+        );
+        let error = broker.framed.readb(&mut VecDeque::new()).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+        assert!(store.current().is_some());
+        drop(attempt);
+        assert_matches!(driver.poll().await, Err(ConnectionError::RequestsDone));
+        assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Clear]);
+        assert!(store.current().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[tokio::test]
+async fn fresh_session_fails_ordered_shutdown_only_if_filtered_replay_had_surviving_work() {
+    for has_survivor in [true, false] {
+        let checkpoint = if has_survivor {
+            checkpoint_with_surviving_publish("ordered")
+        } else {
+            checkpoint_with_invalid_publish("ordered", 7, PersistedQoS::AtLeastOnce)
+        };
+        let (store, options, mut peers) = replay_options(checkpoint);
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        let (result, (notice, mut broker)) = time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(driver.poll(), async {
+                let mut broker = peers.connect(ConnectBehavior::StallAfterConnect).await;
+                let notice = client.try_disconnect_after_queued().unwrap();
+                broker
+                    .framed
+                    .connack(ConnAck {
+                        code: ConnectReturnCode::Success,
+                        session_present: false,
+                        properties: None,
+                    })
+                    .await
+                    .unwrap();
+                (notice, broker)
+            })
+        })
+        .await
+        .unwrap();
+        assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if !ack.session_present);
+        assert_eq!(store.calls(), [StoreOperation::Load, StoreOperation::Clear]);
+        assert!(driver.pending_is_empty());
+        if has_survivor {
+            assert_matches!(
+                time::timeout(SETUP_TIMEOUT, notice.wait_async())
+                    .await
+                    .unwrap(),
+                Err(DisconnectNoticeError::SessionReset)
+            );
+            assert!(!driver.diagnostics().connected);
+            assert_matches!(driver.poll().await, Err(ConnectionError::RequestsDone));
+            let closed = time::timeout(SETUP_TIMEOUT, broker.framed.readb(&mut VecDeque::new()))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(closed.kind(), ErrorKind::ConnectionAborted);
+        } else {
+            assert_matches!(
+                time::timeout(TEST_TIMEOUT, driver.poll()).await.unwrap(),
+                Ok(Event::Outgoing(Outgoing::Disconnect))
+            );
+            time::timeout(SETUP_TIMEOUT, notice.wait_async())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "bounded-publish")]
+#[tokio::test]
+async fn failed_redirect_keeps_publish_admission_closed_until_filtered_origin_reloads() {
+    for reuse_session in [false, true] {
+        let (store, mut options, mut peers) =
+            replay_options(checkpoint_with_surviving_publish("redirect"));
+        options
+            .set_session_store_scope("origin")
+            .set_redirect_policy(RedirectPolicy::new(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                move |context| {
+                    let mut profile = RedirectTargetProfile::isolated(
+                        context.references[0].clone(),
+                        Transport::tcp(),
+                    )
+                    .unwrap();
+                    if reuse_session {
+                        profile = profile.client_id(RedirectClientId::Reuse).session(
+                            RedirectSession::Reuse {
+                                store_scope: "origin".into(),
+                            },
+                        );
+                    }
+                    RedirectDecision::follow(profile)
+                },
+            ));
+        let (client, mut driver) = AsyncClient::builder(options)
+            .publish_budget(PublishBudgetLimits {
+                max_outstanding: 1,
+                max_bytes: 1024,
+            })
+            .build();
+
+        time::timeout(TEST_TIMEOUT, async {
+            let (result, _origin) = tokio::join!(driver.poll(), peers.redirect());
+            assert_matches!(result, Ok(Event::Redirect(_)));
+            let (result, _target) = tokio::join!(
+                driver.poll(),
+                peers.connect(ConnectBehavior::RefuseBadUserNamePassword)
+            );
+            assert_matches!(result, Err(ConnectionError::Redirect(_)));
+            // A target sharing the origin's store also loads the provisional session.
+            let mut calls = vec![StoreOperation::Load];
+            if reuse_session {
+                calls.push(StoreOperation::Load);
+            }
+            assert_eq!(store.calls(), calls);
+            assert_matches!(
+                client.try_publish("new", "new", PublishOptions::at_least_once()),
+                Err(ClientError::PublishBudget {
+                    reason: PublishBudgetError::RecoveryPending,
+                    ..
+                })
+            );
+            let (result, mut broker) = tokio::join!(driver.poll(), peers.resume());
+            assert_matches!(result, Ok(Event::Incoming(Packet::ConnAck(ack))) if ack.session_present);
+            calls.extend([StoreOperation::Load, StoreOperation::Save]);
+            assert_eq!(store.calls(), calls);
+            let budget = client.publish_budget_snapshot().unwrap();
+            assert!(!budget.recovery_pending);
+            assert_eq!(budget.outstanding, 1);
+            assert_matches!(
+                driver.poll().await,
+                Ok(Event::Outgoing(Outgoing::Publish(1)))
+            );
+            let publish = broker.read_publish().await.unwrap();
+            assert!(publish.dup);
+            assert_eq!(publish.pkid, 1);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn fresh_session_clears_a_filtered_checkpoint_without_saving_or_replaying_it() {
+    let (listener, port) = reserve_listener().await;
+    let store = FaultSessionStore::new(Some(checkpoint_with_surviving_publish("expired-replay")));
+    store.fail_next(StoreOperation::Save);
+    let mut options = MqttOptions::new("expired-replay", ("127.0.0.1", port));
+    options
+        .set_clean_start(false)
+        .set_session_expiry_interval(Some(PERSISTENT_SESSION_EXPIRY))
+        .set_session_store(store.clone());
+    let builder = AsyncClient::builder(options);
+    #[cfg(feature = "bounded-publish")]
+    let builder = builder.publish_budget(PublishBudgetLimits {
+        max_outstanding: 1,
+        max_bytes: 1024,
+    });
+    let (client, mut eventloop) = builder.build();
+    #[cfg(not(feature = "bounded-publish"))]
+    let _client = client;
+
+    let broker = task::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        TestBroker::from_socket(socket, ConnectBehavior::RefuseBadUserNamePassword).await;
+        TestBroker::from_listener(
+            listener,
+            ConnectBehavior::Accept {
+                session_saved: false,
+            },
+        )
+        .await
+    });
+    // A refusal cannot establish whether the old session still exists.
+    assert_matches!(
+        time::timeout(TEST_TIMEOUT, eventloop.poll()).await.unwrap(),
+        Err(ConnectionError::ConnectionRefused(
+            ConnectReturnCode::BadUserNamePassword
+        ))
+    );
+    assert_eq!(store.calls(), [StoreOperation::Load]);
+    assert!(!eventloop.diagnostics().session.session_store_loaded);
+    assert!(eventloop.pending_is_empty());
+    #[cfg(feature = "bounded-publish")]
+    {
+        let budget = client.publish_budget_snapshot().unwrap();
+        assert!(budget.recovery_pending);
+        assert_eq!((budget.outstanding, budget.retained_bytes), (0, 0));
+    }
+
+    let event = time::timeout(TEST_TIMEOUT, eventloop.poll())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_matches!(event, Event::Incoming(Packet::ConnAck(ack)) if !ack.session_present);
+    let _broker = broker.await.unwrap();
+    assert_eq!(
+        store.calls(),
+        [
+            StoreOperation::Load,
+            StoreOperation::Load,
+            StoreOperation::Clear
+        ]
+    );
+    assert!(store.current().is_none());
+    assert!(eventloop.pending_is_empty());
+    assert_eq!(
+        eventloop.diagnostics().outbound.packet_identifiers_in_use,
+        0
+    );
+    #[cfg(feature = "bounded-publish")]
+    {
+        let budget = client.publish_budget_snapshot().unwrap();
+        assert!(!budget.recovery_pending);
+        assert_eq!((budget.outstanding, budget.retained_bytes), (0, 0));
+    }
 }
 
 #[tokio::test]
@@ -1871,16 +3761,19 @@ async fn invalid_restored_qos1_and_control_requests_are_removed_before_resuming(
     let (_client, mut eventloop) = builder.build();
 
     time::timeout(TEST_TIMEOUT, async {
+        let broker = task::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut first = TestBroker::from_socket(socket, ConnectBehavior::Accept { session_saved: true }).await;
+            assert!(first.read_packet().await.is_none(), "failed save must block replay");
+            let mut broker = TestBroker::from_listener(listener, ConnectBehavior::Accept { session_saved: true }).await;
+            broker.read_publish().await.unwrap()
+        });
         assert_matches!(eventloop.poll().await, Err(ConnectionError::SessionStore(_)));
         assert_eq!(store.current(), Some(checkpoint));
         assert_eq!(store.calls(), vec![StoreOperation::Load, StoreOperation::Save]);
         assert!(eventloop.pending_is_empty());
         assert_eq!(eventloop.diagnostics().outbound.packet_identifiers_in_use, 0);
 
-        let broker = task::spawn(async move {
-            let mut broker = TestBroker::from_listener(listener, ConnectBehavior::Accept { session_saved: true }).await;
-            broker.read_publish().await.unwrap()
-        });
         assert_matches!(eventloop.poll().await.unwrap(), Event::Incoming(Packet::ConnAck(ack)) if ack.session_present);
         assert_eq!(eventloop.pending_len(), 1);
         assert_eq!(eventloop.diagnostics().outbound.packet_identifiers_in_use, 1);
@@ -2536,6 +4429,7 @@ async fn accept_redirect_test_connection(
 
 async fn receive_broker_redirect(
     throttle: Duration,
+    store: Option<MemorySessionStore>,
 ) -> (
     AsyncClient,
     EventLoop,
@@ -2557,6 +4451,9 @@ async fn receive_broker_redirect(
                 Ok(socket)
             }
         });
+    if let Some(store) = store {
+        options.set_session_store(store);
+    }
     let (client, mut eventloop) = AsyncClient::builder(options).build();
     let mut origin = accept_redirect_test_connection(&mut eventloop, &peers, false).await;
     // Deliver a notification from the batch before the event loop resolves
@@ -2587,32 +4484,134 @@ async fn receive_broker_redirect(
     (client, eventloop, peers)
 }
 
+fn temporary_target_policy() -> RedirectPolicy {
+    RedirectPolicy::new(std::num::NonZeroUsize::new(2).unwrap(), |context| {
+        let reference = &context.references[0];
+        let mut profile =
+            RedirectTargetProfile::isolated(reference.clone(), Transport::tcp()).unwrap();
+        if reference.raw() == "target.example" {
+            profile = profile
+                .client_id(RedirectClientId::Reuse)
+                .session(RedirectSession::Reuse {
+                    store_scope: "shared".into(),
+                });
+        }
+        RedirectDecision::follow(profile)
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_redirect_does_not_overwrite_a_replacement_store() {
+    let (_client, mut eventloop, peers) = receive_broker_redirect(Duration::ZERO, None).await;
+    let store = FaultSessionStore::new(Some(persisted_qos1_session_with_pkid(
+        "redirect-controls",
+        9,
+    )));
+    eventloop
+        .options
+        .set_session_store(store.clone())
+        .set_redirect_policy(temporary_target_policy());
+
+    assert_matches!(eventloop.poll().await.unwrap(), Event::Redirect(_));
+    assert!(store.calls().is_empty());
+    let mut target = accept_redirect_test_connection(&mut eventloop, &peers, true).await;
+    assert_eq!(store.calls(), [StoreOperation::Load]);
+    assert_matches!(
+        eventloop.poll().await.unwrap(),
+        Event::Outgoing(Outgoing::Publish(9))
+    );
+    let replay = target.read_publish().await.unwrap();
+    assert!(replay.dup);
+    assert_eq!(replay.pkid, 9);
+    target.ack(replay.pkid).await;
+    assert_matches!(
+        eventloop.poll().await.unwrap(),
+        Event::Incoming(Packet::PubAck(_))
+    );
+    assert!(store.current().unwrap().replay.is_empty());
+}
+
+async fn fail_isolated_redirect(
+    eventloop: &mut EventLoop,
+    peers: &flume::Receiver<tokio::io::DuplexStream>,
+    target: &mut TestBroker,
+) {
+    target
+        .send_packet(Packet::Disconnect(Disconnect {
+            reason_code: DisconnectReasonCode::UseAnotherServer,
+            properties: Some(DisconnectProperties {
+                server_reference: Some("isolated.example".into()),
+                session_expiry_interval: None,
+                reason_string: None,
+                user_properties: Vec::new(),
+            }),
+        }))
+        .await;
+    assert_matches!(eventloop.poll().await.unwrap(), Event::Redirect(_));
+    let (error, ()) = tokio::join!(eventloop.poll(), async {
+        drop(peers.recv_async().await.unwrap());
+    });
+    assert_matches!(error, Err(ConnectionError::Redirect(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn chained_redirect_rollback_reloads_the_origin_after_a_store_change() {
+    for scope in ["shared", "replacement"] {
+        let original = MemorySessionStore::new(None);
+        let (_client, mut driver, peers) =
+            receive_broker_redirect(Duration::ZERO, Some(original.clone())).await;
+        driver
+            .options
+            .set_redirect_policy(temporary_target_policy());
+        assert_matches!(driver.poll().await.unwrap(), Event::Redirect(_));
+
+        // The first hop allowed reuse, but CONNECT now belongs to a different store.
+        let replacement = MemorySessionStore::new(Some(persisted_qos1_session_with_pkid(
+            "redirect-controls",
+            9,
+        )));
+        driver
+            .options
+            .set_session_store(replacement.clone())
+            .set_session_store_scope(scope);
+        let mut target = accept_redirect_test_connection(&mut driver, &peers, true).await;
+        assert_matches!(
+            driver.poll().await.unwrap(),
+            Event::Outgoing(Outgoing::Publish(9))
+        );
+        assert_eq!(target.read_publish().await.unwrap().pkid, 9);
+        fail_isolated_redirect(&mut driver, &peers, &mut target).await;
+
+        assert_eq!(
+            driver.options.broker().tcp_address(),
+            Some(("origin.example", 1883))
+        );
+        assert_eq!(driver.options.session_store_scope(), "shared");
+        // Only a reload of the origin can supply this packet identifier.
+        *original.session.lock().unwrap() = Some(persisted_qos1_session("redirect-controls"));
+        let mut origin = accept_redirect_test_connection(&mut driver, &peers, true).await;
+        assert_matches!(
+            driver.poll().await.unwrap(),
+            Event::Outgoing(Outgoing::Publish(1))
+        );
+        let replay = origin.read_publish().await.unwrap();
+        assert!(replay.dup);
+        assert_eq!(replay.pkid, 1);
+        assert!(driver.pending_is_empty());
+        assert_eq!(replacement.current().unwrap().replay.len(), 1);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn temporary_target_replay_requires_confirmed_session_continuity() {
     for resumed in [false, true] {
         for chained in [false, true] {
-            let (client, mut eventloop, peers) = receive_broker_redirect(Duration::ZERO).await;
             let store = MemorySessionStore::new(None);
+            let (client, mut eventloop, peers) =
+                receive_broker_redirect(Duration::ZERO, Some(store.clone())).await;
             eventloop
                 .options
-                .set_session_store(store.clone())
-                .set_redirect_policy(RedirectPolicy::new(
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                    |context| {
-                        let reference = &context.references[0];
-                        let mut profile =
-                            RedirectTargetProfile::isolated(reference.clone(), Transport::tcp())
-                                .unwrap();
-                        if reference.raw() == "target.example" {
-                            profile = profile.client_id(RedirectClientId::Reuse).session(
-                                RedirectSession::Reuse {
-                                    store_scope: "shared".into(),
-                                },
-                            );
-                        }
-                        RedirectDecision::follow(profile)
-                    },
-                ));
+                .set_redirect_policy(temporary_target_policy());
             assert_matches!(eventloop.poll().await.unwrap(), Event::Redirect(_));
             let mut target = accept_redirect_test_connection(&mut eventloop, &peers, resumed).await;
             client
@@ -2628,22 +4627,7 @@ async fn temporary_target_replay_requires_confirmed_session_continuity() {
                 resumed
             );
             if chained {
-                target
-                    .send_packet(Packet::Disconnect(Disconnect {
-                        reason_code: DisconnectReasonCode::UseAnotherServer,
-                        properties: Some(DisconnectProperties {
-                            server_reference: Some("isolated.example".into()),
-                            session_expiry_interval: None,
-                            reason_string: None,
-                            user_properties: Vec::new(),
-                        }),
-                    }))
-                    .await;
-                assert_matches!(eventloop.poll().await.unwrap(), Event::Redirect(_));
-                let (error, ()) = tokio::join!(eventloop.poll(), async {
-                    drop(peers.recv_async().await.unwrap());
-                });
-                assert_matches!(error, Err(ConnectionError::Redirect(_)));
+                fail_isolated_redirect(&mut eventloop, &peers, &mut target).await;
             } else {
                 drop(target);
                 assert!(eventloop.poll().await.is_err());
@@ -2690,7 +4674,7 @@ async fn unfollowed_redirect_keeps_the_reconnect_throttle() {
             |_| RedirectDecision::Reject,
         )),
     ] {
-        let (client, mut eventloop, peers) = receive_broker_redirect(throttle).await;
+        let (client, mut eventloop, peers) = receive_broker_redirect(throttle, None).await;
         if let Some(policy) = policy {
             eventloop.options.set_redirect_policy(policy);
         }
@@ -2726,7 +4710,8 @@ async fn unfollowed_redirect_keeps_the_reconnect_throttle() {
 async fn shutdown_from_redirect_callback(
     request_shutdown: impl Fn(&AsyncClient) -> DisconnectNotice + Send + Sync + 'static,
 ) -> (Result<Event, ConnectionError>, DisconnectNoticeError) {
-    let (client, mut eventloop, peers) = receive_broker_redirect(Duration::from_millis(100)).await;
+    let (client, mut eventloop, peers) =
+        receive_broker_redirect(Duration::from_millis(100), None).await;
     let _subscription = client
         .try_subscribe_tracked("redirect/controls", QoS::AtMostOnce)
         .unwrap();
@@ -2823,7 +4808,7 @@ async fn ordered_disconnect_keeps_shutdown_errors_across_connect_redirects() {
 
     for (preserve_session, immediate) in [(true, false), (false, false), (false, true)] {
         let (client, mut eventloop, peers) =
-            receive_broker_redirect(Duration::from_millis(100)).await;
+            receive_broker_redirect(Duration::from_millis(100), None).await;
         let observation = ConnectionObservation::default();
         eventloop.set_connection_observation(observation.clone());
         let (notice_tx, notice_rx) = flume::bounded(1);
@@ -2952,7 +4937,7 @@ async fn ordered_disconnect_keeps_shutdown_errors_across_connect_redirects() {
 async fn ordered_disconnect_flushes_after_redirect_resolution_on_a_fresh_session() {
     for follow in [true, false] {
         let (client, mut eventloop, peers) =
-            receive_broker_redirect(Duration::from_millis(100)).await;
+            receive_broker_redirect(Duration::from_millis(100), None).await;
         let (notice_tx, notice_rx) = flume::bounded(1);
         let callback_client = client.clone();
         eventloop.options.set_redirect_policy(RedirectPolicy::new(

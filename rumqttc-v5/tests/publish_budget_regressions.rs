@@ -1,4 +1,7 @@
 #![cfg(feature = "bounded-publish")]
+#[path = "support/authority.rs"]
+mod authority;
+
 use futures_util::FutureExt;
 use rumqttc::{
     AsyncClient, Client, ClientError, Event, EventLoop, Incoming, MqttOptions, Outgoing,
@@ -281,8 +284,18 @@ fn persistent_client(
 
 #[tokio::test]
 async fn cancelling_filtered_checkpoint_save_releases_reservations_before_retry() {
+    async fn resume(rx: &mut mpsc::UnboundedReceiver<DuplexStream>) -> DuplexStream {
+        let mut stream = rx.recv().await.unwrap();
+        assert_eq!(frame(&mut stream).await[0], 0x10);
+        stream
+            .write_all(b"\x20\x0a\x01\x00\x07\x15\x00\x04test")
+            .await
+            .unwrap();
+        stream
+    }
+
     #[derive(Debug)]
-    struct Store(AtomicBool);
+    struct Store(Arc<AtomicBool>);
     impl SessionStore for Store {
         fn load<'a>(
             &'a self,
@@ -321,10 +334,14 @@ async fn cancelling_filtered_checkpoint_save_releases_reservations_before_retry(
     }
 
     let (mut options, mut rx) = memory_options();
+    let authority = Arc::new(authority::Authority::default());
+    let first_save = Arc::new(AtomicBool::new(true));
     options
         .set_clean_start(false)
         .set_session_expiry_interval(Some(60))
-        .set_session_store(Store(AtomicBool::new(true)));
+        .set_authentication_method(Some("test".into()))
+        .set_async_authenticator(authority.clone())
+        .set_session_store(Store(first_save.clone()));
     let (client, mut driver) = AsyncClient::builder(options)
         .publish_budget(PublishBudgetLimits {
             max_outstanding: 1,
@@ -336,8 +353,16 @@ async fn cancelling_filtered_checkpoint_save_releases_reservations_before_retry(
     let reserved = client.publish_budget_snapshot().unwrap();
     assert!(reserved.recovery_pending);
     assert_eq!((reserved.outstanding, reserved.retained_bytes), (1, 5));
-    assert!(rx.try_recv().is_err());
+    assert!(first_save.load(Ordering::Relaxed));
+    let mut peer = tokio::time::timeout(DEADLINE, resume(&mut rx))
+        .await
+        .unwrap();
+    assert!(restore.as_mut().now_or_never().is_none());
+    assert!(!first_save.load(Ordering::Relaxed));
     drop(restore);
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(authority.failures.lock().unwrap().len(), 1);
+    assert_eq!(authority.successes.load(Ordering::Relaxed), 0);
     let cancelled = client.publish_budget_snapshot().unwrap();
     assert!(cancelled.recovery_pending);
     assert_eq!((cancelled.outstanding, cancelled.retained_bytes), (0, 0));
@@ -345,7 +370,17 @@ async fn cancelling_filtered_checkpoint_save_releases_reservations_before_retry(
     assert_eq!(driver.diagnostics().outbound.packet_identifiers_in_use, 0);
 
     let (event, _peer) = tokio::time::timeout(DEADLINE, async {
-        tokio::join!(driver.poll(), handshake(&mut rx, true))
+        tokio::join!(
+            async {
+                loop {
+                    match driver.poll().await? {
+                        Event::Auth(_) => continue,
+                        event => break Ok::<_, rumqttc::ConnectionError>(event),
+                    }
+                }
+            },
+            resume(&mut rx)
+        )
     })
     .await
     .unwrap();
@@ -354,6 +389,8 @@ async fn cancelling_filtered_checkpoint_save_releases_reservations_before_retry(
         Event::Incoming(Incoming::ConnAck(_))
     ));
     assert_eq!(driver.pending_len(), 1);
+    assert_eq!(authority.failures.lock().unwrap().len(), 1);
+    assert_eq!(authority.successes.load(Ordering::Relaxed), 1);
     let restored = client.publish_budget_snapshot().unwrap();
     assert!(!restored.recovery_pending);
     assert_eq!((restored.outstanding, restored.retained_bytes), (1, 5));

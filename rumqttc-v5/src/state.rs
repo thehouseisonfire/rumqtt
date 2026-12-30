@@ -1474,10 +1474,14 @@ impl MqttState {
     }
 
     pub(crate) fn reset_session_state(&mut self) {
-        self.reset_session_state_with_reason(NoticeFailureReason::SessionReset);
+        self.reset_session_state_with_reason(NoticeFailureReason::SessionReset, false);
     }
 
-    pub(crate) fn reset_session_state_with_reason(&mut self, reason: NoticeFailureReason) {
+    pub(crate) fn reset_session_state_with_reason(
+        &mut self,
+        reason: NoticeFailureReason,
+        keep_connection: bool,
+    ) {
         self.ack_tracking.reset_session();
         self.fail_pending_notices(reason);
 
@@ -1506,6 +1510,22 @@ impl MqttState {
         reset.events = events;
         reset.ack_tracking = std::mem::take(&mut self.ack_tracking);
         reset.auth = auth;
+        if keep_connection {
+            // An explicit session reset can leave the transport in service.
+            // No new CONNACK will arrive to restore connection-scoped state.
+            reset.connack_received = self.connack_received;
+            reset.ping = self.ping;
+            reset.last_incoming = self.last_incoming;
+            reset.last_outgoing = self.last_outgoing;
+            std::mem::swap(&mut reset.topic_aliases, &mut self.topic_aliases);
+            reset.retain_available = self.retain_available;
+            reset.maximum_qos = self.maximum_qos;
+            reset.max_outgoing_packet_size = self.max_outgoing_packet_size;
+            reset.wildcard_subscription_available = self.wildcard_subscription_available;
+            reset.subscription_identifiers_available = self.subscription_identifiers_available;
+            reset.shared_subscription_available = self.shared_subscription_available;
+            reset.max_outgoing_inflight = self.max_outgoing_inflight;
+        }
         *self = reset;
     }
 
@@ -4009,7 +4029,7 @@ const fn persisted_ack_mode(ack_mode: AckMode) -> PersistedAckMode {
     }
 }
 
-const fn persisted_qos(qos: QoS) -> PersistedQoS {
+pub const fn persisted_qos(qos: QoS) -> PersistedQoS {
     match qos {
         QoS::AtMostOnce => PersistedQoS::AtMostOnce,
         QoS::AtLeastOnce => PersistedQoS::AtLeastOnce,

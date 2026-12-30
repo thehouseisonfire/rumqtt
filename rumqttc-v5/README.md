@@ -183,6 +183,10 @@ is admissible before CONNACK; `QoS` 1/2, retained, and Topic Alias publishes
 return `ClientError::PublishAdmissionPending` with a waiter until capabilities
 are known. Negotiated rejections use `PublishAdmissionRejected`, and Topic Alias
 mapping changes occur only after successful request-channel admission.
+If you replace the session store and call `reset_session_state()` while
+connected, the current broker limits still apply. Aliases established on
+the connection remain available. Aliases queued only in discarded requests
+are unavailable.
 
 Async stream adapter
 ------------------------------
@@ -449,6 +453,21 @@ for complete examples.
   `session-store-file/adapter/examples/persistent_session_file_store_v5.rs`
   for a complete example using the supported file-store adapter.
 
+- The event loop associates pending work with the Client Identifier, store
+  scope, and store instance. After cancelling `poll()` during CONNECT, retrying
+  with the same identity preserves pending work **when the broker resumes the
+  session**. If the broker starts a fresh session (`Session Present = 0`),
+  requests still in the client channels remain queued. Calling `clean()` moves
+  those requests into the pending queue, which a fresh session discards.
+  Tracked publishes moved by `clean()` then receive `PublishNoticeError::SessionReset`.
+
+  Changing any part of the identity before reconnecting discards the previous session's
+  pending work, including requests still in the client channels. The event loop
+  releases their publish budget before loading the replacement checkpoint.
+  Tracked publishes receive `PublishNoticeError::SessionReset`.
+  Clone the existing options or reuse the same `Arc` with `set_session_store_arc`
+  to keep the store identity when reconfiguring the client.
+
 - For restart-safe local session resume, configure a `SessionStore`.
   MQTT-3.2.2-4 requires a client that lacks Session State to close a connection
   that returns `Session Present = 1`; MQTT-3.1.2-23 requires Client and Server
@@ -470,15 +489,23 @@ for complete examples.
 - An invalid persisted `QoS` 2 PUBLISH can still have an outstanding exchange at
   the broker. If CONNACK reports `Session Present = 1`, the client closes the
   connection and returns `ConnectionError::SessionRestore` with
-  `SessionRestoreError::UnreplayableQoS2Publish { pkid }`. The checkpoint stays
-  intact, including other pending work. This also applies with `AllowBrokerOnly`.
+  `SessionRestoreError::UnreplayableQoS2Publish { pkid }`. With nonzero expiry,
+  the checkpoint stays intact, including other pending work. This also applies
+  with `AllowBrokerOnly`.
   A fresh session (`Session Present = 0`) clears the old checkpoint. To explicitly
   abandon the old session, reconnect with Clean Start enabled. Resetting only
   the local state cannot release identifiers held by the broker.
 
 - If the broker lowers `Maximum QoS` or disables retained publishes and this
-  prevents `QoS` 2 replay, the client rejects the resumed connection and keeps
-  the exchange for a later compatible connection.
+  prevents `QoS` 2 replay, the client rejects the resumed connection. Nonzero
+  expiry keeps the exchange available for a later compatible connection.
+
+- If the broker resumes a session with zero expiry, closing the connection
+  ends that session. This includes failure or cancellation while saving the
+  checkpoint, validating replay or verifying authentication after CONNACK.
+  The client discards expired replay and clears the corresponding checkpoint.
+  Keep polling to finish asynchronous cleanup, even after a redirect rolls
+  back to a different store.
 
 - If session reconciliation fails after CONNACK, the client calls the active
   authenticator's `failure` callback once and queues an authentication failure
@@ -486,12 +513,39 @@ for complete examples.
   original session error.
 
 - When recovery filters invalid `QoS` 1 publishes or subscription requests,
-  the client checks replay limits and reserves the publish budget before
-  saving the filtered checkpoint. It queues replay only after the save
-  succeeds, reusing the loaded payload buffers.
+  the client checks replay limits and reserves the publish budget before CONNECT.
+  A fresh session clears the old checkpoint without saving a replacement.
+  If a fresh session or an identity change discards publishes that survived
+  filtering, an ordered shutdown requested during CONNECT fails with
+  `DisconnectNoticeError::SessionReset`. In that case a fresh CONNACK can
+  still be delivered, but the transport is closed. Shutdown also fails if a retry after
+  cancellation loses a previously observed exchange, even with `AllowBrokerOnly`.
+  Reusing a packet identifier for a different publish cannot satisfy the
+  original request. A `QoS` 2 PUBLISH can progress to PUBREL on the same identifier.
+  If shutdown is requested after the loss, the notice reports
+  `DisconnectNoticeError::Publish(PublishNoticeError::SessionReset)`.
+  A checkpoint that had no surviving publishes from the start does not
+  prevent ordered shutdown.
+  On a resumed session, the client saves the filtered checkpoint with the
+  negotiated session expiry before queuing replay. Restored requests precede
+  work queued during CONNECT, including ordered shutdown after a cancelled
+  `poll()` and `clean()`. A failed save closes the connection and releases
+  the reservations. With nonzero expiry the next attempt can reload. With
+  zero expiry the client must clear the checkpoint before reuse. If the save
+  fails or times out during ordered shutdown, keep polling until `RequestsDone`
+  to finish any asynchronous clear. A clear failure is reported separately
+  after a failed save.
   With `owned-session-store`, worker-backed stores can override
   `SessionStore::save_shared` to serialize the checkpoint off-thread. Releasing
   the shared snapshot before returning lets the client reuse its buffers.
+
+- On return from a failed redirect, the client releases the target's
+  provisional reservations before restoring the original session. Bounded
+  publish admission stays closed while the origin checkpoint reloads.
+  If a mandatory clear fails, the client retries it before loading the same
+  store, scope, and Client Identifier again. Reuse the same `Arc` when
+  supplying a store through `RedirectTargetProfile::session_store_arc` so
+  the client can recognize that store on later attempts.
 
 - Applications that intentionally rely on broker-retained messages after local
   state loss can opt into non-strict MQTT 5 compatibility mode with
@@ -500,7 +554,8 @@ for complete examples.
   forwarding APIs to that same policy; no deprecation is introduced.
   This accepts broker-only session reuse for a stable `ClientID`, but the client
   cannot reconcile `QoS` 1/2 packets or other in-flight operations that were lost
-  with the previous process or `EventLoop`.
+  with the previous process or `EventLoop`. The client skips checkpoint saves
+  while operating in broker-only mode.
 
 - Bounded clients apply backpressure through the client request channel. If the
   same task that drives `eventloop.poll()` awaits `publish()`, `subscribe()`,
@@ -700,7 +755,8 @@ precedence and no redirect policy or target transition is applied.
 A redirect profile can allow session reuse. Each successful CONNACK must also
 confirm resumption of the local session for its pending work to follow the
 client back to the origin. A redirect during CONNECT leaves that decision to
-the next target.
+the next target. Changing the client ID, store scope, or store instance breaks
+that continuity. On rollback the client reloads the origin's own checkpoint.
 
 When a temporary target starts a fresh session under the origin's client ID
 and store scope, the client clears the shared checkpoint and keeps the
@@ -709,6 +765,14 @@ target that needs its own durable checkpoint. If the origin later reports
 Session Present without matching local state, the default strict policy
 returns `SessionStateMismatch`. A successful `Server Moved` commits the
 target as the new endpoint and permits normal checkpointing.
+
+Ordered shutdown still covers origin publishes held for redirect rollback.
+If the target fails and the origin resumes, those exchanges can finish on
+the origin. A redirect before session acceptance leaves the durable checkpoint
+available for reload even if CONNECT omitted expiry or requested zero.
+A permanent move or shutdown on an isolated target that leaves
+them unfinished reports `Publish(Redirected)`. Individual tracked operations
+still receive their `Redirected` notices when the sessions separate.
 
 ## Protocol compatibility and session observations
 

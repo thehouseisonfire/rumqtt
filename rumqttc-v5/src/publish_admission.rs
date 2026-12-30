@@ -221,17 +221,7 @@ pub struct ConnectionCleanupGuard<'a> {
 
 impl Drop for ConnectionCleanupGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .state
-            .take()
-            .expect("cleanup guard owns admission state");
-        state.capabilities = None;
-        state.aliases.clear();
-        #[cfg(not(feature = "bounded-publish"))]
-        {
-            state.revision = state.revision.wrapping_add(1);
-        }
-        drop(state);
+        drop(self.state.take());
         self.admission.notify_waiters();
     }
 }
@@ -512,13 +502,33 @@ impl ManagedPublishAdmission {
     }
 
     pub(crate) fn begin_connection_cleanup(&self) -> ConnectionCleanupGuard<'_> {
+        self.begin_session_reset(None)
+    }
+
+    // Hold admission closed until old requests and their reservations have
+    // been retired. A live connection keeps its negotiated limits and only
+    // the aliases committed by the event loop, excluding queued bindings.
+    pub(crate) fn begin_session_reset(
+        &self,
+        live_aliases: Option<HashMap<u16, Bytes>>,
+    ) -> ConnectionCleanupGuard<'_> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(aliases) = live_aliases {
+            state.aliases = aliases;
+        } else {
+            state.capabilities = None;
+            state.aliases.clear();
+        }
+        #[cfg(not(feature = "bounded-publish"))]
+        {
+            state.revision = state.revision.wrapping_add(1);
+        }
         ConnectionCleanupGuard {
             admission: self,
-            state: Some(
-                self.state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ),
+            state: Some(state),
         }
     }
 

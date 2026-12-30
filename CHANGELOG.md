@@ -566,9 +566,42 @@
   shared checkpoint.
 - MQTT 5: Standalone property readers return `InsufficientBytes(1)` without
   consuming input when the Property Length prefix is incomplete.
-- MQTT 5: Reuse loaded payloads for session replay and commit any filtered
-  checkpoint before queuing restored requests. Worker-backed stores can use
-  `SessionStore::save_shared` with the `owned-session-store` feature.
+- MQTT 5: Clear stale checkpoints directly when the broker starts a fresh
+  session and report `SessionReset` if ordered shutdown loses pending replay.
+  On resume, save the filtered checkpoint with the negotiated expiry and
+  replay its requests before work queued during CONNECT, including ordered
+  shutdown. Worker-backed stores can use `SessionStore::save_shared` with
+  the `owned-session-store` feature to reuse loaded payloads.
+- MQTT 5: Keep failed checkpoint clears scoped to their store and key across
+  redirects. Release the failed target's publish reservations before restoring
+  the origin and keep bounded publish admission closed while reloading it.
+- MQTT 5: Prevent pending requests from crossing client IDs, store scopes, or
+  store instances on reconnect, including after a cancelled CONNECT. Retire
+  requests in both channels and release their publish reservations before
+  loading the replacement checkpoint. A pending redirect can no longer
+  overwrite a newly selected store with the previous session's checkpoint.
+  Rolling back a redirect chain restores only work owned by the original session.
+- MQTT 5: After an explicit reset on a live connection, reuse successfully
+  checkpointed work on reconnect so each publish is replayed and charged
+  against the publish budget only once.
+- MQTT 5: Fail ordered shutdown with `SessionReset` when an identity change
+  discards queued publishes or a retry loses any previously observed publish
+  after a cancelled CONNECT. Record discarded publish failures even before
+  shutdown is requested. Broker-only resumption no longer saves a partial
+  checkpoint that could authorize a later strict resume.
+- MQTT 5: Ordered shutdown remembers lost publishes from filtered checkpoints,
+  even when the loss precedes the shutdown request. A failed redirect no longer
+  counts origin replay as lost when it is restored and acknowledged. Retries
+  detect replacement publishes that reuse an identifier and allow QoS 2
+  PUBLISH to advance to PUBREL.
+- MQTT 5: Keep negotiated publish limits and established topic aliases when
+  resetting a session after replacing its store on a live connection.
+  A redirect before session acceptance preserves replay obligations even
+  when CONNECT requests zero expiry or omits it.
+- MQTT 5: Close the transport when a fresh CONNACK fails ordered shutdown.
+  Discard expired replay and clear its checkpoint if a zero-expiry resume
+  fails or is cancelled during persistence, replay validation or authentication.
+  Redirect rollback keeps cleanup scoped to the failed target.
 - MQTT 5: Add allocator-free `DisconnectRef::compact_encoded_len` and
   `DisconnectRef::encode_compact` for reason-only DISCONNECT packets.
 - MQTT 5: Preserve the Rust and native authentication error when the broker sends

@@ -739,6 +739,22 @@ impl PublishNoticeTx {
     }
 }
 
+#[cfg(feature = "ordered-shutdown")]
+impl PublishNoticeTx {
+    // The application notice ends at the redirect boundary. Ordered shutdown
+    // follows the exchange instead and will observe its restored envelope.
+    pub(crate) fn park_for_redirect(mut self) {
+        #[cfg(feature = "bounded-publish")]
+        let observation = self.observation.take();
+        #[cfg(not(feature = "bounded-publish"))]
+        let observation = self.1.take();
+        if let Some(observation) = observation {
+            observation.park();
+        }
+        self.error(PublishNoticeError::Redirected);
+    }
+}
+
 #[derive(Debug)]
 pub struct SubscribeNoticeTx(NoticeTx<SubAck, SubscribeNoticeError>);
 

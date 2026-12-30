@@ -1,10 +1,256 @@
 #![allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 
+use crate::{PersistedQoS, PersistedRequest};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use super::{
-    Arc, ConnectionError, Event, EventLoop, PublishNoticeTx, Request, RequestEnvelope, StateError,
+    Arc, ConnectionError, Event, EventLoop, Request, RequestEnvelope, SessionOwnership, StateError,
     TrackedNoticeTx, VecDeque,
 };
+
+pub(super) type ReplayPublishes = std::collections::HashMap<u16, ReplayExchange>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplayExchange {
+    Publish { qos: PersistedQoS, fingerprint: u64 },
+    PubRel,
+}
+
+impl ReplayExchange {
+    // The driver only compares these in memory across attempts. Hash borrowed
+    // fields so cancellation can release the payload and its budget reservation.
+    // DUP is normalized on restore and Topic Alias belongs to the connection.
+    fn publish(
+        qos: PersistedQoS,
+        retain: bool,
+        topic: &[u8],
+        payload: &[u8],
+        properties: impl Hash,
+    ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        (retain, topic, payload, properties).hash(&mut hasher);
+        Self::Publish {
+            qos,
+            fingerprint: hasher.finish(),
+        }
+    }
+
+    fn from_checkpoint(request: &PersistedRequest) -> Option<(u16, Self)> {
+        match request {
+            PersistedRequest::Publish(p) => Some((
+                p.pkid,
+                Self::publish(
+                    p.qos,
+                    p.retain,
+                    &p.topic,
+                    &p.payload,
+                    p.properties.as_ref().map(|props| {
+                        (
+                            props.payload_format_indicator,
+                            props.message_expiry_interval,
+                            props.response_topic.as_deref(),
+                            props.correlation_data.as_deref(),
+                            &props.user_properties,
+                            &props.subscription_identifiers,
+                            props.content_type.as_deref(),
+                        )
+                    }),
+                ),
+            )),
+            PersistedRequest::PubRel(release) => Some((release.pkid, Self::PubRel)),
+            PersistedRequest::Subscribe(_) | PersistedRequest::Unsubscribe(_) => None,
+        }
+    }
+
+    fn from_request(request: &Request) -> Option<(u16, Self)> {
+        match request {
+            Request::Publish(p) => Some((
+                p.pkid,
+                Self::publish(
+                    crate::state::persisted_qos(p.qos),
+                    p.retain,
+                    &p.topic,
+                    &p.payload,
+                    p.properties.as_ref().map(|props| {
+                        (
+                            props.payload_format_indicator,
+                            props.message_expiry_interval,
+                            props.response_topic.as_deref(),
+                            props.correlation_data.as_deref(),
+                            &props.user_properties,
+                            &props.subscription_identifiers,
+                            props.content_type.as_deref(),
+                        )
+                    }),
+                ),
+            )),
+            Request::PubRel(release) => Some((release.pkid, Self::PubRel)),
+            _ => None,
+        }
+    }
+
+    fn can_resume_as(self, next: Self) -> bool {
+        self == next
+            || matches!(
+                (self, next),
+                (
+                    Self::Publish {
+                        qos: PersistedQoS::ExactlyOnce,
+                        ..
+                    },
+                    Self::PubRel
+                )
+            )
+    }
+}
+
+fn replay_publishes(replay: &[PersistedRequest]) -> ReplayPublishes {
+    replay
+        .iter()
+        .filter_map(ReplayExchange::from_checkpoint)
+        .collect()
+}
+
+impl RequestEnvelope {
+    pub(super) const fn is_ordered_fence(&self) -> bool {
+        matches!(
+            self.request,
+            Request::DisconnectAfterQueued(_) | Request::DisconnectAfterQueuedWithTimeout(_, _)
+        )
+    }
+}
+
 impl EventLoop {
+    pub(super) fn reconcile_provisional_replay(
+        &mut self,
+        replay: &[PersistedRequest],
+    ) -> Result<(), ConnectionError> {
+        if self.update_provisional_publishes(replay) && self.requests_rx.gate().has_fence() {
+            return Err(crate::DisconnectNoticeError::SessionReset.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_provisional_publishes(&mut self, replay: &[PersistedRequest]) -> bool {
+        let SessionOwnership::Provisional { publishes, .. } = &mut self.session else {
+            return false;
+        };
+        let current = replay_publishes(replay);
+        let lost = publishes.iter().any(|(id, previous)| {
+            current
+                .get(id)
+                .is_none_or(|next| !previous.can_resume_as(*next))
+        });
+        if lost {
+            self.publish_ledger
+                .record_failure(crate::PublishNoticeError::SessionReset);
+        }
+        *publishes = current;
+        lost
+    }
+
+    pub(super) fn restore_provisional_publishes(&mut self, parked: ReplayPublishes) {
+        let SessionOwnership::Provisional { publishes, .. } = &mut self.session else {
+            unreachable!("redirect restoration starts with a reset session");
+        };
+        *publishes = parked;
+    }
+
+    pub(super) fn has_parked_publishes(&self) -> bool {
+        self.active_redirect
+            .as_ref()
+            .is_some_and(|active| !active.parked_publishes.is_empty())
+    }
+
+    pub(super) fn ordered_publishes_complete(&self) -> Result<bool, crate::DisconnectNoticeError> {
+        let complete = self.publish_ledger.result()?;
+        // Shutdown on the temporary target would strand the origin's replay.
+        if self.has_parked_publishes() {
+            return Err(crate::DisconnectNoticeError::Publish(
+                crate::PublishNoticeError::Redirected,
+            ));
+        }
+        Ok(complete)
+    }
+
+    pub(super) fn park_origin_publish_replay(&mut self) {
+        let Some(active) = &mut self.active_redirect else {
+            return;
+        };
+        // Only the first isolated hop can park the origin. An unrelated
+        // target may have its own exchange with the same packet identifier.
+        if !active.session_preserved || !self.session.identity().matches(&active.previous_options) {
+            return;
+        }
+        if let SessionOwnership::Provisional { publishes, .. } = &mut self.session {
+            active.parked_publishes = std::mem::take(publishes);
+            return;
+        }
+        // A zero expiry prevents an in-memory snapshot after connection
+        // loss. A redirect before CONNACK acceptance has not expired the
+        // checkpoint we just loaded. Keep its exchanges for the rollback reload.
+        let reload = matches!(self.session, SessionOwnership::Restored(_))
+            && active.origin_session.is_none();
+        let parked = &mut active.parked_publishes;
+        if let Some(origin) = &active.origin_session {
+            *parked = replay_publishes(&origin.checkpoint.replay);
+        } else if !reload {
+            return;
+        }
+        self.pending.extend(self.queued.drain());
+        self.pending.retain_mut(|envelope| {
+            if !envelope.replay {
+                return true;
+            }
+            let Some((id, exchange)) = ReplayExchange::from_request(&envelope.request) else {
+                return true;
+            };
+            if reload {
+                parked.insert(id, exchange);
+            } else if parked.get(&id) != Some(&exchange) {
+                return true;
+            }
+            if let Some(TrackedNoticeTx::Publish(notice)) = envelope.notice.take() {
+                notice.park_for_redirect();
+            }
+            false
+        });
+    }
+
+    /// Keep an unprocessed fence across a reset if it has no lost work.
+    pub(super) fn take_fence_on_session_reset(&mut self) -> Option<RequestEnvelope> {
+        if self.disconnect_complete || !self.requests_rx.gate().has_fence() {
+            return None;
+        }
+        // Fresh controls staged during a redirect are outside the publish fence.
+        if self.session.has_provisional_replay()
+            || self.ordered_packet.is_some()
+            || self
+                .pending
+                .iter()
+                .chain(self.queued.iter())
+                .any(|envelope| {
+                    !envelope.meta.staged_redirect_control && !envelope.is_ordered_fence()
+                })
+        {
+            self.fail_ordered_on_session_reset();
+            return None;
+        }
+        self.take_pending_fence()
+    }
+
+    pub(super) fn take_pending_fence(&mut self) -> Option<RequestEnvelope> {
+        if !self.requests_rx.gate().has_fence() {
+            return None;
+        }
+        self.pending.extend(self.queued.drain());
+        let index = self
+            .pending
+            .iter()
+            .position(RequestEnvelope::is_ordered_fence)?;
+        self.pending.remove(index)
+    }
+
     pub(super) fn restore_ordered_fence_after_cleanup(&mut self) {
         let gate = self.requests_rx.gate();
         let Some(sequence) = gate.snapshot().0 else {
@@ -17,10 +263,7 @@ impl EventLoop {
         let mut fences = VecDeque::new();
         let mut requests = VecDeque::new();
         for envelope in self.pending.drain(..) {
-            if matches!(
-                envelope.request,
-                Request::DisconnectAfterQueued(_) | Request::DisconnectAfterQueuedWithTimeout(_, _)
-            ) {
+            if envelope.is_ordered_fence() {
                 fences.push_back(envelope);
             } else {
                 requests.push_back(envelope);
@@ -62,11 +305,6 @@ impl EventLoop {
             if self.terminal_error.is_some() {
                 return self.pop_terminal_event_or_error();
             }
-            if let Some(checkpoint) = self.terminal_checkpoint.as_mut() {
-                let result = checkpoint.await;
-                self.terminal_checkpoint = None;
-                result?;
-            }
             return self.poll_inner().await;
         }
         let gate = Arc::clone(self.requests_rx.gate());
@@ -107,7 +345,12 @@ impl EventLoop {
             Ok(event) => return Ok(event),
             Err(error) => error,
         };
-        if self.disconnect_complete && self.shutdown_phase == crate::ShutdownPhase::Completed {
+        // Session reset can finish the fence before a reconnect even starts.
+        // Do not resolve it or record the failure a second time.
+        if self.disconnect_complete
+            && (self.shutdown_phase == crate::ShutdownPhase::Completed
+                || matches!(error, ConnectionError::OrderedDisconnect(_)))
+        {
             return Err(error);
         }
         let resumable =
@@ -201,23 +444,27 @@ impl EventLoop {
         self.discard_shutdown_work(immediate);
         self.disconnect_complete = true;
         let preserve_deferred_events = self.pending_connection_error.take().is_some();
-        let checkpoint_required = matches!(reason, crate::DisconnectNoticeError::DisconnectTimeout)
-            && self.session_store.loaded;
+        let timed_out = matches!(reason, crate::DisconnectNoticeError::DisconnectTimeout);
         let mut error = if immediate {
             ConnectionError::RequestsDone
         } else {
             ConnectionError::OrderedDisconnect(reason)
         };
-        if checkpoint_required {
-            self.prepare_terminal_checkpoint();
-            if let Some(checkpoint) = self.terminal_checkpoint.as_mut()
-                && let Some(result) = futures_util::FutureExt::now_or_never(checkpoint.as_mut())
-            {
-                self.terminal_checkpoint = None;
-                if let Err(checkpoint_error) = result {
-                    error = checkpoint_error;
-                }
+        // An interrupted handshake already captured its own store and key.
+        // Never replace that operation with a checkpoint for the redirect origin.
+        if self.session_store.deferred.is_none() {
+            if timed_out {
+                self.prepare_terminal_checkpoint();
+            } else if self.session_store.clear_pending(&self.options) {
+                self.session_store.defer_clear(&self.options);
+                self.session_store.start_deferred();
             }
+        }
+        if timed_out
+            && let Some(Err(cleanup)) =
+                futures_util::FutureExt::now_or_never(self.session_store.finish_deferred())
+        {
+            error = cleanup;
         }
         // A cancelled read or authentication transition can have committed
         // application notifications before its final write completed. Close and
@@ -247,21 +494,21 @@ impl EventLoop {
     }
 
     fn prepare_terminal_checkpoint(&mut self) {
-        if self.effective_session_expiry_interval.unwrap_or(0) == 0 {
-            if let Some(store) = self.options.session_store() {
-                let key = self.options.session_store_key();
-                self.session_store.clear_pending = true;
-                self.terminal_checkpoint = Some(Box::pin(async move {
-                    store
-                        .clear(&key)
-                        .await
-                        .map_err(ConnectionError::SessionStore)
-                }));
-            }
+        // A pending clear belongs to this store and key even if installation
+        // was cancelled. Otherwise leave an unconfirmed checkpoint untouched.
+        let clear = self.session_store.clear_pending(&self.options);
+        if !clear
+            && (!self.session_store.loaded || matches!(self.session, SessionOwnership::Restored(_)))
+        {
+            return;
+        }
+        if clear || self.effective_session_expiry_interval.unwrap_or(0) == 0 {
+            self.session_store.defer_clear(&self.options);
             return;
         }
         let save = self.persisted_session_save();
-        self.terminal_checkpoint = Some(Box::pin(async move { save.save().await.map(|_| ()) }));
+        self.session_store
+            .defer(Box::pin(async move { save.save().await.map(|_| None) }));
     }
 
     pub(super) fn ensure_ordered_deadline(&self) -> Result<(), ConnectionError> {
@@ -275,22 +522,6 @@ impl EventLoop {
             return Err(ConnectionError::DisconnectTimeout);
         }
         Ok(())
-    }
-
-    pub(super) fn observe_publish(
-        &self,
-        request: &Request,
-        notice: Option<TrackedNoticeTx>,
-    ) -> Option<TrackedNoticeTx> {
-        if !matches!(request, Request::Publish(_) | Request::PubRel(_)) {
-            return notice;
-        }
-        let mut publish_notice = match notice {
-            Some(TrackedNoticeTx::Publish(notice)) => notice,
-            _ => PublishNoticeTx::internal(),
-        };
-        publish_notice.observe(&self.publish_ledger);
-        Some(TrackedNoticeTx::Publish(publish_notice))
     }
 
     pub(super) fn finish_ordered(&mut self, result: Result<(), crate::DisconnectNoticeError>) {

@@ -1,6 +1,6 @@
 use super::{
-    Arc, ConnectionError, Disconnect, DisconnectReasonCode, Event, EventLoop, NoticeFailureReason,
-    Packet, time,
+    Arc, ConnectionError, Disconnect, DisconnectReasonCode, Event, EventLoop, Packet,
+    SessionStoreResetAction, time,
 };
 use rumqttc_core::session_recovery::{RecoveryPhase, SessionRecoveryGate};
 
@@ -53,24 +53,9 @@ impl EventLoop {
             .unwrap_or_else(|| Disconnect::new(DisconnectReasonCode::NormalDisconnection));
         self.recovery_close_candidate(disconnect).await?;
         self.pending_disconnect = None;
-        for envelope in self
-            .requests_rx
-            .drain()
-            .chain(self.control_requests_rx.drain())
-        {
-            if let Some(notice) = envelope.notice {
-                Self::fail_tracked_notice(notice, NoticeFailureReason::SessionReset);
-            }
-        }
         #[cfg(feature = "bounded-publish")]
         self.begin_publish_recovery();
-        {
-            let admission = self.publish_admission.clone();
-            let _cleanup = admission
-                .as_ref()
-                .map(|admission| admission.begin_connection_cleanup());
-            self.reset_session_state();
-        }
+        self.reset_session_and_channels(SessionStoreResetAction::Clear);
         // The owner may abandon directly after dropping the approval poll.
         #[cfg(feature = "async-redirect")]
         if self.redirect_approval_interrupted() {
@@ -222,7 +207,8 @@ impl EventLoop {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionError, EventLoop, NoticeFailureReason};
+    use super::{ConnectionError, EventLoop};
+    use crate::NoticeFailureReason;
     use crate::eventloop::RequestEnvelope;
     use crate::notice::{PublishNoticeTx, TrackedNoticeTx};
     use crate::redirect::parse_server_references;
@@ -375,7 +361,7 @@ mod tests {
         assert!(eventloop.state.outbound_requests_drained());
         assert!(eventloop.state.events.is_empty());
         assert!(eventloop.network.is_none());
-        assert!(!eventloop.session_store.clear_pending);
+        assert!(!eventloop.session_store.clear_pending(&eventloop.options));
         let snapshot = observation.snapshot();
         assert!(snapshot.abandonment_committed && snapshot.checkpoint_cleared);
         assert!(!snapshot.fresh_established);

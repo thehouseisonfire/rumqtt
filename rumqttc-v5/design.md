@@ -91,10 +91,83 @@ quota, negotiated Receive Maximum, or other connection-local counters. Version
 1 canonical checkpoints are intentionally incompatible and are rejected rather
 than migrated or reinterpreted.
 
-Recovery checks stored subscription filters, options and properties before
-reserving packet identifiers. If any request has invalid fields, the client
-saves the filtered checkpoint before exposing the remaining replay work.
-A failed save leaves recovery retryable.
+The event loop binds pending work to a Client Identifier, store scope, and
+store instance. This ownership is provisional until the client installs a
+checkpoint, establishes a fresh session, or successfully saves the live
+session after an explicit reset. The last case means the event loop already
+holds the checkpoint's requests and reservations. Reloading it would duplicate
+them. Cancelling CONNECT preserves the identity so a retry can recognize
+pending work, but provisional ownership alone cannot authorize a session resume.
+An installed checkpoint awaiting CONNACK remains distinct from a session
+confirmed by the broker. A redirect or shutdown deadline during CONNECT
+cannot expire that checkpoint based on the requested interval alone.
+
+Before clearing or loading a checkpoint, the client compares the configured
+identity with the owner of the pending work. A change retires requests in the
+normal and control channels as well as scheduled and pending work. The event
+loop serializes this transition with publish admission and releases the old
+reservations before loading the replacement checkpoint. A fresh CONNACK for
+the same identity preserves requests still in the channels and discards
+pending requests, including those moved there by `clean()`. Discarded
+publishes count toward ordered shutdown even if the fence is admitted later.
+When an explicit reset retains a live connection, the protocol state and
+publish admission keep its negotiated limits. The admission guard replaces
+queued alias bindings with the event loop's committed outgoing mappings
+before waking producers.
+
+Recovery filters invalid QoS 1 publishes and subscription requests before
+checking replay limits and reserving the publish budget. The connection attempt
+holds the filtered checkpoint until CONNACK. If a redirect interrupts this
+load, returning to the origin keeps publish admission gated until recovery
+resolves. A fresh session clears the stale checkpoint directly. With ordered
+shutdown enabled, the provisional owner tracks surviving exchanges by packet
+identifier. Each entry records the protocol stage and, for PUBLISH, the QoS
+and a process-local 64-bit fingerprint of the topic, retain flag, payload
+and persisted properties. DUP can change during recovery and Topic Alias
+belongs to the connection. The driver excludes both from the fingerprint.
+This lets a cancelled attempt release its payloads and reservations. Ordinary
+loads with no filtering or prior obligations skip fingerprinting.
+
+Before CONNECT, each previous exchange must match the retry or advance from
+QoS 2 PUBLISH to PUBREL. A different publish using the same identifier counts
+as lost work. The fingerprint is a best-effort comparison under the store's
+single-owner contract. Discarding the identity or losing an exchange fails
+an admitted fence with `SessionReset`. The publish ledger records the loss
+before replacing the entries, so a later fence observes `Publish(SessionReset)`.
+
+On the first isolated redirect, the origin retains the exchange records for
+its provisional publishes or the publishes in its rollback checkpoint.
+When zero expiry precludes an in-memory snapshot, a checkpoint loaded before
+CONNECT supplies the exchanges to verify on reload.
+Only matching replay transfers to that checkpoint. Individual notices end
+with `Redirected`, while the ledger resumes tracking the exchanges on rollback.
+Subsequent hops cannot replace the origin's exchanges. A permanent move or
+shutdown on the isolated target leaves that replay unfinished and fails
+ordered shutdown with `Publish(Redirected)`.
+
+On resume the client saves the replacement with
+the CONNACK session expiry (or the CONNECT value when omitted) before queuing
+replay or reserving packet identifiers. Restored requests retain checkpoint
+order and precede requests drained by `clean()` during CONNECT. This keeps an
+ordered shutdown fence behind the exchanges it must wait for. Failure or
+cancellation releases the provisional budget.
+
+The connection attempt owns the transport through session reconciliation,
+replay validation and authentication. If a fresh CONNACK fails an ordered
+fence, the attempt closes the transport before awaiting the checkpoint clear.
+The driver can still deliver CONNACK without marking a connection established.
+
+For a matching resume with zero expiry, the broker session ends when the
+transport closes, including during the handshake. Failure or cancellation
+discards replay, releases packet identifiers and reservations, and schedules
+a clear for the attempt's store and key. This applies even if the filtered
+save already succeeded. Redirect rollback can restore the origin while the
+clear still targets the expired session. The next poll finishes outstanding
+storage work before another CONNECT or `RequestsDone`. A handshake error is
+reported before a separate cleanup error.
+
+An unreplayable QoS 2 PUBLISH prevents resumption because the
+broker may still own its packet identifier.
 
 ## Topic Alias Lifecycle
 
@@ -162,7 +235,7 @@ The automated recovery matrix treats these boundaries as distinct named cases:
 | Matching local state, `Session Present = 0` | Reset before admitting work | Clear, then checkpoint only newly admitted work | No stale replay; fresh PUBLISH uses `DUP=0` |
 | Missing local state, strict policy, `Session Present = 1` | Reject the CONNACK | No checkpoint is invented | No client-owned packet identifier is used |
 | Missing local state, broker-only compatibility policy | Continue without reconstructed ownership | No synthetic local checkpoint | Reject operations that allocate client packet identifiers |
-| Changed Client Identifier or store scope | Treat as a distinct session identity | Leave the old key untouched | Never replay old-identity packets |
+| Client ID, scope, or store changed | Reset local state | Keep old checkpoint | No replay from the old session |
 
 Abrupt transport loss and graceful-disconnect timeout apply the effective
 CONNECT/CONNACK expiry because no client DISCONNECT reaches the broker. A
@@ -179,6 +252,11 @@ the old bytes may remain on disk, but they cannot be loaded, replayed, or
 followed by fresh packet-identifier allocation until a later clear succeeds.
 Retries operate on the last complete checkpoint; partial checkpoints are never
 accepted.
+
+The event loop tracks pending clears by store instance and `SessionStoreKey`.
+Changing the store, scope, or Client Identifier leaves the previous clear
+pending for that identity. A weak reference identifies the store without
+keeping its worker or resources alive.
 
 ## Broker Redirect Boundaries
 
@@ -210,9 +288,11 @@ redirect chain.
 
 A target is transactional: it is not committed until its successful CONNACK.
 Failure restores the previous connection options and reports both the redirect
-and target connection error. `Use Another Server` remains temporary and
-restores its predecessor after the target connection ends. `Server Moved`
-commits its target for the remaining lifetime of that `EventLoop`.
+and target connection error. A failed connection attempt releases provisional
+publish reservations before redirect handling can restore the origin's replay.
+`Use Another Server` restores the previous options after the target
+connection ends. `Server Moved` commits its target for the remaining lifetime
+of that `EventLoop`.
 
 An isolated target is a new security and session identity. Recognized CONNECT,
 enhanced-authentication, proxy, and websocket-header credentials are cleared;
@@ -221,9 +301,12 @@ fresh Client Identifier and clean zero-expiry session are used; and the old
 checkpoint remains stored under its old key. Pending tracked operations fail
 with redirect-specific notice errors rather than crossing the boundary.
 Applications can explicitly supply authentication, reuse a Client Identifier,
-or select a session-store scope. Live MQTT state is preserved only when both
-Client Identifier and store scope remain identical and session reuse was
-explicitly selected.
+or select a session-store scope. Preserving live MQTT state requires explicit
+session reuse and the same Client Identifier, store scope, and store instance.
+Each redirect snapshot keeps the identity that produced it. A change of
+identity breaks continuity for the rest of the chain, even if a later CONNACK
+resumes the replacement session. Rollback checks snapshot ownership before
+restoring replay or pending manual acknowledgements.
 
 ## Reason Codes and Completion
 

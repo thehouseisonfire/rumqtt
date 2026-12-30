@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rumqttc::{
-    AsyncClient, ConnectionError, EventLoop, MqttOptions, PersistedAckMode, PersistedPublish,
-    PersistedQoS, PersistedRequest, PersistedSession, SessionRestoreError, SessionStore,
-    SessionStoreError, SessionStoreKey,
+    AsyncClient, ConnectionError, Event, EventLoop, Incoming, MqttOptions, PersistedAckMode,
+    PersistedPublish, PersistedQoS, PersistedRequest, PersistedSession, SessionRestoreError,
+    SessionStore, SessionStoreError, SessionStoreKey,
 };
+use tokio::io::{AsyncWriteExt, DuplexStream};
 
 const PAYLOAD_SIZE: usize = 1 << 20;
 
@@ -100,7 +101,7 @@ fn client_for_checkpoint(
         .set_session_expiry_interval(Some(60))
         .set_session_store(store)
         .set_socket_connector(|_, _| async {
-            Err::<tokio::io::DuplexStream, _>(std::io::Error::other("stop after recovery"))
+            Err::<DuplexStream, _>(std::io::Error::other("unexpected connection attempt"))
         });
     if let Some(window) = window {
         options.set_outgoing_inflight_upper_limit(window);
@@ -116,6 +117,19 @@ fn client_for_checkpoint(
         builder
     };
     builder.build()
+}
+
+async fn resume_session(eventloop: &mut EventLoop) -> Result<Event, ConnectionError> {
+    let (socket, mut peer) = tokio::io::duplex(1024);
+    let socket = Mutex::new(Some(socket));
+    eventloop.options.set_socket_connector(move |_, _| {
+        let socket = socket.lock().unwrap().take().unwrap();
+        async move { Ok(socket) }
+    });
+    peer.write_all(&[0x20, 3, 1, 0, 0]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), eventloop.poll())
+        .await
+        .unwrap()
 }
 
 #[derive(Debug)]
@@ -167,7 +181,7 @@ async fn recovery_reuses_loaded_payloads_and_waits_for_the_filtered_checkpoint()
         let (_client, mut eventloop) =
             client_for_checkpoint(Some(2), FilteredCheckpoint { loaded, fail_save });
         PAYLOAD_ALLOCATIONS.set(0);
-        let result = eventloop.poll().await;
+        let result = resume_session(&mut eventloop).await;
         assert_eq!(
             PAYLOAD_ALLOCATIONS.get(),
             0,
@@ -181,7 +195,9 @@ async fn recovery_reuses_loaded_payloads_and_waits_for_the_filtered_checkpoint()
                 0
             );
         } else {
-            assert!(matches!(result, Err(ConnectionError::Io(_))));
+            assert!(
+                matches!(result, Ok(Event::Incoming(Incoming::ConnAck(ack))) if ack.session_present)
+            );
             assert_eq!(eventloop.pending_len(), if filter { 1 } else { 2 });
         }
     }
@@ -231,14 +247,11 @@ async fn recovery_removes_publishes_that_exceed_the_protocol_limit_before_chargi
         let _client = client;
 
         PAYLOAD_ALLOCATIONS.set(0);
-        let result = tokio::time::timeout(Duration::from_secs(3), eventloop.poll())
-            .await
-            .unwrap();
+        let result = resume_session(&mut eventloop).await;
         let allocations = PAYLOAD_ALLOCATIONS.get();
-        assert!(matches!(result,
-            Err(ConnectionError::Io(error))
-                if error.to_string() == "stop after recovery"
-        ));
+        assert!(
+            matches!(result, Ok(Event::Incoming(Incoming::ConnAck(ack))) if ack.session_present)
+        );
         assert_eq!(allocations, 0);
         assert_eq!(eventloop.pending_len(), 1);
         assert_eq!(
