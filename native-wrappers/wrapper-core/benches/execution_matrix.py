@@ -67,6 +67,7 @@ def linux_thread_names(process: psutil.Process) -> dict[str, int]:
 
 def broker_start(executable: str, config: Path, port: int, log, *, host: str = "127.0.0.1") -> subprocess.Popen:
     broker = subprocess.Popen([executable, "-c", str(config)], stdout=log, stderr=log)
+    last_error = None
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         if broker.poll() is not None:
@@ -74,11 +75,12 @@ def broker_start(executable: str, config: Path, port: int, log, *, host: str = "
         try:
             with socket.create_connection((host, port), timeout=0.1):
                 return broker
-        except OSError:
+        except OSError as error:
+            last_error = error
             time.sleep(0.01)
     broker.kill()
     broker.wait()
-    raise TimeoutError("Mosquitto startup timed out")
+    raise TimeoutError(f"Mosquitto startup timed out probing {host}:{port}: {last_error}") from last_error
 
 
 def stop(process: subprocess.Popen) -> None:
@@ -354,7 +356,8 @@ def run_case(
                 if peer_broker is not None:
                     stop(peer_broker)
     (args.output / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(f"{label}: {result['status']}", flush=True)
+    detail = f" ({result['error']})" if "error" in result else ""
+    print(f"{label}: {result['status']}{detail}", flush=True)
     return result
 
 

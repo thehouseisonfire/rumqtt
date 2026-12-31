@@ -78,6 +78,10 @@ jobs:
           execution_binary=target/execution-release/rumqttc-native-execution-benchmark
           case "$RUNNER_OS" in
             Windows)
+              # The TCP smoke suite starts 56,000 clients per consumer at the 1,000-client tier.
+              # Allow for ports still in TIME_WAIT from earlier cases on this hosted runner.
+              netsh int ipv4 set dynamicport tcp start=4096 num=61440
+              netsh int ipv4 show dynamicport tcp
               execution_binary=target/execution-release/Release/rumqttc-native-execution-benchmark.exe
               python_library=target/release/rumqttc_python.dll
               c_library=target/release/rumqttc.dll
