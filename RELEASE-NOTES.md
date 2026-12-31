@@ -1,6 +1,5 @@
-# rumqttc-next 0.35.1-alpha
+# rumqttc-next 0.35.1-alpha-1
 
-MQTT 5 clients now allocate outgoing QoS 1 and QoS 2 publish tracking as
-needed. Idle and QoS 0-only clients use less memory when the broker omits
-Receive Maximum. Clients reuse tracking storage between bursts and reclaim
-larger buffers during reconnect cleanup.
+This prerelease fixes payload corruption when a broker sends a single
+MQTT 5 PUBLISH for multiple overlapping subscriptions. Applications now
+receive the original payload and all matching Subscription Identifiers.
