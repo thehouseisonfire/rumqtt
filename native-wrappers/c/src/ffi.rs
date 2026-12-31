@@ -610,6 +610,7 @@ enum CallbackCompletion {
     Store(Arc<StoreCompletion>),
     Resolver(Arc<ResolverCompletion>),
     Redirect(Arc<redirect::RedirectCompletion>),
+    Retry(Arc<reconnect::RetryCompletion>),
     Auth(Arc<AuthCompletion>),
     Transport(Arc<transport::TransportOperation>),
     WebSocket(Arc<websocket::WebSocketCompletion>),

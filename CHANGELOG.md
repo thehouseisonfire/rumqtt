@@ -267,6 +267,14 @@
 
 ### Added
 
+- Wrapper-core and C clients can asynchronously approve, delay or stop eligible
+  classified retries in MQTT 3.1.1 and MQTT 5. Callbacks receive sanitized
+  failure details and retry counts. Timeout or abandonment stops retries.
+  Pending decisions and minimum delays apply to one-shot requests. Native
+  session recovery, redirects, budgets and shutdown deadlines remain in force.
+  The C API is additive. Exhaustive wrapper-core `CommonConfig` literals need
+  `retry_decision: None` and `ErrorCode` matches need the new decision outcomes.
+
 - Wrapper-core and C clients can pause automatic reconnects, resume at the
   original backoff deadline, request one waiting retry, and query the pause
   setting. Both MQTT versions support these controls with either retry policy.
@@ -406,8 +414,7 @@
   Existing C layouts and statuses are preserved. Rust `CommonConfig` and
   `DiagnosticsSnapshot` gain fields and `ErrorCode` gains a variant; exhaustive
   literals/matches need updating. Include deterministic policy tests, native C
-  recovery/exhaustion consumers and a retry example. Custom decisions and
-  scheduling controls remain follow-up work.
+  recovery/exhaustion consumers and a retry example.
   Persistence failures remain terminal even when their nested cause resembles
   a retryable transport failure.
 - Native wrappers: Add typed, bounded runtime configuration updates in wrapper-core
@@ -561,6 +568,14 @@
   defaulted Rust config/snapshot fields; exhaustive struct literals need updating.
 
 ### Fixed
+
+- Wrapper-core and C clients reject retry replies once ordered shutdown
+  resolves, including while the final checkpoint is pending. A rejected
+  publish can release a payload whose destructor completes or drops a retry
+  responder without deadlocking admission. Rust responders moved out of
+  their `Arc` retain their one-shot reply and abandonment behavior. Deferred
+  replies use the same monotonic clock as the driver, so a caller's paused
+  or advanced Tokio clock cannot shorten a delay or expire a live decision.
 
 - Rust MQTT 3.1.1 and MQTT 5 clients now release the transport on successful
   ordered, graceful, and immediate disconnects, even when the application

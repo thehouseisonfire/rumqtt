@@ -315,6 +315,24 @@ impl ShutdownCoordinator {
         self.reconnect_action(false)
     }
 
+    // The admission gate may already be held by a caller dropping a payload.
+    // The committed record excludes tentative Closing transitions that can
+    // still roll back. Recovery precludes retries during ordered shutdown.
+    pub(crate) fn retry_reply_allowed(&self, recovering: impl FnOnce() -> bool) -> bool {
+        match *self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            ShutdownRecord::Running => true,
+            ShutdownRecord::Ordered => !recovering() && !self.ordered_cleanup_required(),
+            ShutdownRecord::Graceful { .. }
+            | ShutdownRecord::Immediate { .. }
+            | ShutdownRecord::Closed { .. }
+            | ShutdownRecord::Failed => false,
+        }
+    }
+
     pub(crate) fn reconnect_action(&self, initial_cycle: bool) -> PollErrorAction {
         match &*self
             .record
@@ -452,8 +470,23 @@ impl ShutdownCoordinator {
             .and_then(|ordered| ordered.result.clone())
     }
 
+    pub(crate) fn ordered_cleanup_required(&self) -> bool {
+        // A resolved fence no longer needs a timer, but terminal checkpoint
+        // cleanup may still be running. Neither state permits another retry.
+        self.ordered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|ordered| {
+                ordered.result.is_some()
+                    || ordered
+                        .deadline
+                        .is_some_and(|deadline| deadline <= std::time::Instant::now())
+            })
+    }
+
     #[cfg(feature = "ordered-shutdown")]
-    pub(crate) fn ordered_deadline(&self) -> Option<std::time::Instant> {
+    fn ordered_deadline(&self) -> Option<std::time::Instant> {
         self.ordered
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -616,6 +649,27 @@ mod tests {
 
     #[cfg(feature = "ordered-shutdown")]
     #[test]
+    fn retry_replies_require_an_unresolved_ordered_fence_without_active_recovery() {
+        let (shutdown, operations) = coordinator();
+        let admission = operations.allocate().unwrap();
+        shutdown.transition_to_closing().unwrap();
+        shutdown.commit_ordered(
+            &admission,
+            crate::ordered::OrderedAdmission {
+                sequence: 1,
+                deadline: None,
+                notice: Box::pin(std::future::pending()),
+            },
+            crate::ErrorContext::default(),
+        );
+        assert!(shutdown.retry_reply_allowed(|| false));
+        assert!(!shutdown.retry_reply_allowed(|| true));
+        shutdown.finish_ordered(Ok(crate::Completion::OrderedShutdown));
+        assert!(!shutdown.retry_reply_allowed(|| false));
+    }
+
+    #[cfg(feature = "ordered-shutdown")]
+    #[test]
     fn immediate_abort_preserves_a_native_result_ready_before_its_observer_runs() {
         for result in [
             Ok(()),
@@ -721,7 +775,10 @@ mod tests {
         let (shutdown, operations) = coordinator();
         let admission = operations.allocate().unwrap();
         shutdown.transition_to_closing().unwrap();
+        // Tentative admission can still roll back, even during recovery.
+        assert!(shutdown.retry_reply_allowed(|| true));
         shutdown.commit_graceful(&admission);
+        assert!(!shutdown.retry_reply_allowed(|| false));
         assert!(shutdown.should_drain_admitted_work());
         assert_eq!(shutdown.poll_error_action(), PollErrorAction::Fail);
         assert_eq!(shutdown.reconnect_action(true), PollErrorAction::Reconnect);

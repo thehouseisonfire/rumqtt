@@ -37,6 +37,20 @@ fn classified(config: &mut ClientConfig, budget: RetryBudget, delay: Duration) {
     });
 }
 
+fn pending_subscription(client: &NativeClient) -> Admission {
+    client
+        .handle()
+        .try_admit(Command::Subscribe(SubscribeCommand {
+            filters: vec![Subscription {
+                filter: "pending".into(),
+                qos: QoS::AtLeastOnce,
+                protocol: SubscriptionProtocolOptions::VersionNeutral,
+            }],
+            protocol: SubscribeProtocolOptions::VersionNeutral,
+        }))
+        .unwrap()
+}
+
 #[test]
 fn exhaustion_resolves_pending_operations_and_first_connection_without_replacing_wait_timeout() {
     for mqtt5 in [false, true] {
@@ -54,17 +68,7 @@ fn exhaustion_resolves_pending_operations_and_first_connection_without_replacing
             });
             let mut client = start(config).unwrap();
             let mut events = client.take_events().unwrap();
-            let operation = client
-                .handle()
-                .try_admit(Command::Subscribe(SubscribeCommand {
-                    filters: vec![Subscription {
-                        filter: "pending".into(),
-                        qos: QoS::AtLeastOnce,
-                        protocol: SubscriptionProtocolOptions::VersionNeutral,
-                    }],
-                    protocol: SubscribeProtocolOptions::VersionNeutral,
-                }))
-                .unwrap();
+            let operation = pending_subscription(&client);
             assert_eq!(
                 operation
                     .completion
@@ -274,6 +278,10 @@ fn authentication_refusal_is_terminal_under_classified_policy() {
         });
         let mut config = config(mqtt5, port);
         classified(&mut config, RetryBudget::Unlimited, Duration::ZERO);
+        config.common.retry_decision = Some(RetryDecisionConfig {
+            timeout: DEADLINE,
+            decide: Arc::new(|_, _| panic!("unexpected retry decision")),
+        });
         let mut client = start(config).unwrap();
         let mut events = client.take_events().unwrap();
         let error = loop {
@@ -410,6 +418,10 @@ fn established_redirect_obeys_the_next_cycle_budget_and_backoff() {
             RetryBudget::Limited(limit),
             Duration::from_millis(100),
         );
+        config.common.retry_decision = Some(RetryDecisionConfig {
+            timeout: DEADLINE,
+            decide: Arc::new(|_, _| panic!("unexpected retry decision")),
+        });
         let ProtocolConfig::V5(v5) = &mut config.protocol else {
             unreachable!()
         };
@@ -483,11 +495,12 @@ fn established_redirect_obeys_the_next_cycle_budget_and_backoff() {
 
 #[test]
 fn one_shared_worker_keeps_other_clients_progressing_during_backoff_and_idle_reset() {
-    check_shared_worker(false);
-    check_shared_worker(true);
+    check_shared_worker(false, false);
+    check_shared_worker(true, false);
+    check_shared_worker(true, true);
 }
 
-fn check_shared_worker(paused: bool) {
+fn check_shared_worker(paused: bool, deciding: bool) {
     let context = ExecutionContext::new(ExecutionOptions {
         worker_threads: 1,
         ..ExecutionOptions::default()
@@ -503,10 +516,16 @@ fn check_shared_worker(paused: bool) {
         }),
         mode: TransportMode::Base,
     });
+    let requests = deciding.then(|| deferred(&mut outage, DEADLINE));
     let mut delayed = NativeClient::start_in(outage, &context).unwrap();
     let mut delayed_events = delayed.take_events().unwrap();
     until(&mut delayed_events, |event| {
         matches!(event, WrapperEvent::Disconnected { .. })
+    });
+    let token = requests.map(|rx| {
+        let (context, token) = rx.recv_timeout(DEADLINE).unwrap();
+        assert_eq!(context.phase, ConnectionPhase::Attempt);
+        token
     });
     if paused {
         delayed.handle().pause_reconnect().unwrap();
@@ -542,6 +561,12 @@ fn check_shared_worker(paused: bool) {
     healthy.closer().close(DEADLINE).unwrap();
     assert_eq!(delayed.handle().reconnect_paused(), paused);
     delayed.closer().close_now(DEADLINE).unwrap();
+    if let Some(token) = token {
+        assert_eq!(
+            token.complete(RetryDecision::Retry).unwrap_err().code(),
+            ErrorCode::InvalidState
+        );
+    }
     broker.join().unwrap();
     context.request_shutdown();
     context.join(DEADLINE).unwrap();
@@ -550,12 +575,13 @@ fn check_shared_worker(paused: bool) {
 #[cfg(feature = "ordered-shutdown")]
 #[test]
 fn ordered_deadline_interrupts_backoff_and_drives_native_terminal_cleanup() {
-    check_ordered_deadline(false);
-    check_ordered_deadline(true);
+    check_ordered_deadline(false, false);
+    check_ordered_deadline(true, false);
+    check_ordered_deadline(true, true);
 }
 
 #[cfg(feature = "ordered-shutdown")]
-fn check_ordered_deadline(paused: bool) {
+fn check_ordered_deadline(paused: bool, deciding: bool) {
     for mqtt5 in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -567,11 +593,17 @@ fn check_ordered_deadline(paused: bool) {
         let mut config = config(mqtt5, port);
         persistent(&mut config);
         classified(&mut config, RetryBudget::Unlimited, Duration::from_secs(30));
+        let requests = deciding.then(|| deferred(&mut config, DEADLINE));
         let mut client = start(config).unwrap();
         let mut events = connected(&mut client);
         let operation = publish(&client, b"pending fence");
         until(&mut events, |event| {
             matches!(event, WrapperEvent::Disconnected { .. })
+        });
+        let token = requests.map(|rx| {
+            let (context, token) = rx.recv_timeout(DEADLINE).unwrap();
+            assert_eq!(context.phase, ConnectionPhase::Established);
+            token
         });
         if paused {
             client.handle().pause_reconnect().unwrap();
@@ -596,6 +628,12 @@ fn check_ordered_deadline(paused: bool) {
         }
         assert!(operation.completion.wait_timeout(DEADLINE).is_err());
         assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
+        if let Some(token) = token {
+            assert_eq!(
+                token.complete(RetryDecision::Retry).unwrap_err().code(),
+                ErrorCode::InvalidState
+            );
+        }
         broker.join().unwrap();
     }
 }
@@ -794,5 +832,372 @@ fn resume_wakes_a_paused_driver_after_the_original_deadline() {
             assert_eq!(handle.reconnect_diagnostics().retries_since_reset, 1);
             client.closer().close_now(DEADLINE).unwrap();
         }
+    }
+}
+
+fn deferred(
+    config: &mut ClientConfig,
+    timeout: Duration,
+) -> std::sync::mpsc::Receiver<(RetryContext, Arc<RetryResponder>)> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    config.common.retry_decision = Some(RetryDecisionConfig {
+        timeout,
+        decide: Arc::new(move |context, responder| sender.send((context, responder)).unwrap()),
+    });
+    receiver
+}
+
+fn failing(mqtt5: bool, limit: u64, delay: Duration) -> ClientConfig {
+    let mut config = config(mqtt5, 1883);
+    classified(&mut config, RetryBudget::Limited(limit), delay);
+    config.common.connector = Some(TransportConnectorConfig {
+        connector: Arc::new(FailingConnector {
+            calls: Arc::default(),
+            gate: Mutex::new(None),
+        }),
+        mode: TransportMode::Base,
+    });
+    config
+}
+
+fn termination(events: &mut EventConsumer) -> Error {
+    let WrapperEvent::DriverTerminated(error) = until(events, |event| {
+        matches!(event, WrapperEvent::DriverTerminated(_))
+    }) else {
+        unreachable!()
+    };
+    assert!(!error.retryable());
+    error
+}
+
+#[test]
+fn moved_retry_responder_preserves_completion_and_abandonment() {
+    for mqtt5 in [false, true] {
+        for answer in [false, true] {
+            let mut config = failing(mqtt5, 1, Duration::ZERO);
+            let requests = deferred(&mut config, DEADLINE * 2);
+            let mut client = start(config).unwrap();
+            let mut events = client.take_events().unwrap();
+            let (_, reply) = requests.recv_timeout(DEADLINE).unwrap();
+            let moved = Arc::into_inner(reply).expect("sole responder");
+            let expected = if answer {
+                moved.complete(RetryDecision::Stop).unwrap();
+                assert_eq!(
+                    moved.complete(RetryDecision::Retry).unwrap_err().code(),
+                    ErrorCode::InvalidState
+                );
+                ErrorCode::RetryStopped
+            } else {
+                ErrorCode::RetryDecisionAbandoned
+            };
+            drop(moved);
+            assert_eq!(termination(&mut events).code(), expected);
+            assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
+        }
+    }
+}
+
+#[test]
+fn rejected_publish_can_drop_the_last_retry_responder_during_admission() {
+    for mqtt5 in [false, true] {
+        for explicit in [false, true] {
+            reject_publish_with_responder(mqtt5, explicit);
+        }
+    }
+}
+
+fn reject_publish_with_responder(mqtt5: bool, explicit: bool) {
+    struct Payload {
+        reply: Arc<RetryResponder>,
+        explicit: bool,
+    }
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            if self.explicit {
+                self.reply.complete(RetryDecision::Stop).unwrap();
+            }
+        }
+    }
+
+    impl AsRef<[u8]> for Payload {
+        fn as_ref(&self) -> &[u8] {
+            b"payload"
+        }
+    }
+
+    let mut config = failing(mqtt5, 1, Duration::ZERO);
+    let requests = deferred(&mut config, DEADLINE * 2);
+    let mut client = start(config).unwrap();
+    let mut events = client.take_events().unwrap();
+    let (_, reply) = requests.recv_timeout(DEADLINE).unwrap();
+    // Keep the client on the publishing thread so even teardown cannot
+    // block this test's timeout if admission recursively takes its lock.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let publisher = std::thread::spawn(move || {
+        let result = client.handle().try_admit(Command::Publish(PublishCommand {
+            topic: "invalid\0topic".into(),
+            payload: bytes::Bytes::from_owner(Payload { reply, explicit }),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            protocol: PublishProtocolOptions::VersionNeutral,
+        }));
+        tx.send((client, result.is_err())).unwrap();
+    });
+    let (client, rejected) = rx
+        .recv_timeout(DEADLINE)
+        .expect("publish admission stalled");
+    publisher.join().unwrap();
+    assert!(rejected);
+    assert_eq!(
+        termination(&mut events).code(),
+        if explicit {
+            ErrorCode::RetryStopped
+        } else {
+            ErrorCode::RetryDecisionAbandoned
+        }
+    );
+    assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
+}
+
+#[test]
+fn paused_reply_runtime_cannot_shorten_the_host_delay() {
+    for mqtt5 in [false, true] {
+        let mut config = failing(mqtt5, 2, Duration::ZERO);
+        let requests = deferred(&mut config, DEADLINE);
+        let mut client = start(config).unwrap();
+        let mut events = client.take_events().unwrap();
+        let (_, reply) = requests.recv_timeout(DEADLINE).unwrap();
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let delay = Duration::from_millis(50);
+        // The driver's clock advances while the caller's Tokio clock stands still.
+        std::thread::sleep(delay * 2);
+        let began = Instant::now();
+        {
+            let _entered = caller.enter();
+            reply.complete(RetryDecision::Delay(delay)).unwrap();
+        }
+        let (_, next) = requests.recv_timeout(DEADLINE).unwrap();
+        assert!(began.elapsed() >= delay);
+        next.complete(RetryDecision::Stop).unwrap();
+        assert_eq!(termination(&mut events).code(), ErrorCode::RetryStopped);
+    }
+}
+
+#[test]
+fn advanced_reply_runtime_cannot_expire_a_live_decision() {
+    for mqtt5 in [false, true] {
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        caller.block_on(async { tokio::time::advance(DEADLINE * 10).await });
+        for answer in [true, false] {
+            let mut config = failing(mqtt5, 1, Duration::from_secs(30));
+            let requests = deferred(&mut config, DEADLINE * 2);
+            let mut client = start(config).unwrap();
+            let mut events = client.take_events().unwrap();
+            let (_, reply) = requests.recv_timeout(DEADLINE).unwrap();
+            let expected = {
+                let _entered = caller.enter();
+                let handle = client.handle();
+                assert!(handle.reconnect_diagnostics().remaining_delay.unwrap() > Duration::ZERO);
+                handle.request_reconnect_attempt().unwrap();
+                if answer {
+                    reply.complete(RetryDecision::Stop).unwrap();
+                    ErrorCode::RetryStopped
+                } else {
+                    drop(reply);
+                    ErrorCode::RetryDecisionAbandoned
+                }
+            };
+            assert_eq!(termination(&mut events).code(), expected);
+            assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
+        }
+    }
+}
+
+#[test]
+fn decisions_preserve_budget_pause_backoff_and_host_minimum() {
+    for mqtt5 in [false, true] {
+        let mut config = failing(mqtt5, 2, Duration::from_millis(100));
+        let requests = deferred(&mut config, DEADLINE);
+        let began = Instant::now();
+        let mut client = start(config).unwrap();
+        let mut events = client.take_events().unwrap();
+        let handle = client.handle();
+        let (context, first) = requests.recv_timeout(DEADLINE).unwrap();
+        assert_eq!(
+            context.protocol,
+            if mqtt5 {
+                ProtocolVersion::V5
+            } else {
+                ProtocolVersion::V4
+            }
+        );
+        assert_eq!(context.phase, ConnectionPhase::Attempt);
+        assert_eq!(context.cycles_started, 1);
+        assert_eq!(context.retries_since_reset, 0);
+        assert_eq!(context.budget, RetryBudget::Limited(2));
+        assert_eq!(context.reset_count, 0);
+        assert_eq!(context.broker_reason, None);
+        handle.pause_reconnect().unwrap();
+        first.complete(RetryDecision::Retry).unwrap();
+        assert_eq!(
+            first.complete(RetryDecision::Stop).unwrap_err().code(),
+            ErrorCode::InvalidState
+        );
+        assert!(requests.recv_timeout(Duration::from_millis(15)).is_err());
+        handle.resume_reconnect().unwrap();
+        let (context, second) = requests.recv_timeout(DEADLINE).unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(100));
+        assert_eq!(context.cycles_started, 2);
+        assert_eq!(context.retries_since_reset, 1);
+        assert!(first.complete(RetryDecision::Retry).is_err());
+        handle.pause_reconnect().unwrap();
+        handle.request_reconnect_attempt().unwrap();
+        assert!(requests.recv_timeout(Duration::from_millis(15)).is_err());
+        assert!(
+            second
+                .complete(RetryDecision::Delay(Duration::MAX))
+                .is_err()
+        );
+        let began = Instant::now();
+        second
+            .complete(RetryDecision::Delay(Duration::from_millis(50)))
+            .unwrap();
+        assert_eq!(
+            termination(&mut events).code(),
+            ErrorCode::ReconnectExhausted
+        );
+        assert!(began.elapsed() >= Duration::from_millis(50));
+        assert_eq!(handle.reconnect_diagnostics().cycles_started, 3);
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[test]
+fn unanswered_or_stopped_decisions_do_not_retry() {
+    for mqtt5 in [false, true] {
+        for expected in [
+            ErrorCode::RetryStopped,
+            ErrorCode::RetryDecisionAbandoned,
+            ErrorCode::RetryDecisionTimeout,
+        ] {
+            let mut config = failing(mqtt5, 3, Duration::ZERO);
+            let timeout = if expected == ErrorCode::RetryDecisionTimeout {
+                Duration::from_millis(100)
+            } else {
+                DEADLINE
+            };
+            let requests = deferred(&mut config, timeout);
+            let mut client = start(config).unwrap();
+            let mut events = client.take_events().unwrap();
+            let (context, reply) = requests.recv_timeout(DEADLINE).unwrap();
+            client.handle().request_reconnect_attempt().unwrap();
+            let operation = pending_subscription(&client);
+            let mut retained = None;
+            match expected {
+                ErrorCode::RetryStopped => reply.complete(RetryDecision::Stop).unwrap(),
+                ErrorCode::RetryDecisionAbandoned => drop(reply),
+                _ => retained = Some(reply),
+            }
+            assert_eq!(termination(&mut events).code(), expected);
+            let failure = terminal(&operation).unwrap_err();
+            assert_eq!(failure.code(), expected);
+            assert_eq!(failure.delivery_status(), DeliveryStatus::Ambiguous);
+            assert_eq!(
+                client
+                    .handle()
+                    .connection()
+                    .try_wait()
+                    .unwrap()
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            let snapshot = client.handle().reconnect_diagnostics();
+            assert_eq!(snapshot.cycles_started, 1);
+            assert_eq!(snapshot.last_failure.unwrap().code(), context.code);
+            drop(client);
+            if let Some(reply) = retained {
+                assert_eq!(
+                    reply.complete(RetryDecision::Retry).unwrap_err().code(),
+                    ErrorCode::InvalidState
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reentrant_decision_can_observe_and_request_but_cannot_override_stop() {
+    for mqtt5 in [false, true] {
+        let mut config = failing(mqtt5, 1, Duration::ZERO);
+        let (release, gate) = tokio::sync::oneshot::channel();
+        config.common.connector = Some(TransportConnectorConfig {
+            connector: Arc::new(FailingConnector {
+                calls: Arc::default(),
+                gate: Mutex::new(Some(gate)),
+            }),
+            mode: TransportMode::Base,
+        });
+        let client_ref = Arc::new(Mutex::new(None::<ClientHandle>));
+        let slot = Arc::clone(&client_ref);
+        config.common.retry_decision = Some(RetryDecisionConfig {
+            timeout: DEADLINE,
+            decide: Arc::new(move |_, reply| {
+                let handle = slot.lock().unwrap().take().unwrap();
+                assert_eq!(
+                    handle.reconnect_diagnostics().phase,
+                    ReconnectPhase::Waiting
+                );
+                handle.request_reconnect_attempt().unwrap();
+                reply.complete(RetryDecision::Stop).unwrap();
+            }),
+        });
+        let mut client = start(config).unwrap();
+        *client_ref.lock().unwrap() = Some(client.handle());
+        release.send(()).unwrap();
+        assert_eq!(
+            termination(&mut client.take_events().unwrap()).code(),
+            ErrorCode::RetryStopped
+        );
+        assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
+        assert_eq!(Arc::strong_count(&client_ref), 1);
+    }
+}
+
+#[test]
+fn native_session_recovery_preserves_a_pending_decision() {
+    for mqtt5 in [false, true] {
+        let mut config = failing(mqtt5, 1, Duration::ZERO);
+        let requests = deferred(&mut config, DEADLINE);
+        let client = start(config).unwrap();
+        let (_, token) = requests.recv_timeout(DEADLINE).unwrap();
+        let recovery = client.handle().try_admit(Command::RecoverSession).unwrap();
+        let deadline = Instant::now() + DEADLINE;
+        while !recovery
+            .completion
+            .recovery_snapshot()
+            .unwrap()
+            .checkpoint_cleared
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
+        token.complete(RetryDecision::Stop).unwrap();
+        assert_eq!(
+            terminal(&recovery).unwrap_err().code(),
+            ErrorCode::RetryStopped
+        );
+        assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
+        assert!(requests.try_recv().is_err());
     }
 }

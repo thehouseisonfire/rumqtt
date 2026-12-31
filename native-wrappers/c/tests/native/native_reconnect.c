@@ -1,5 +1,6 @@
 #include "native_common.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -183,6 +184,134 @@ static void authentication(rumqttc_protocol_t protocol) {
   CHECK(rumqttc_client_destroy_timeout_ms(client, NATIVE_DEADLINE_MS, NULL));
 }
 
+enum outcome { STOP, EXHAUST, TIMEOUT_REPLY, ABANDON, CANCEL, AUTH };
+
+struct retry_owner {
+  rumqttc_protocol_t protocol;
+  enum outcome outcome;
+  atomic_uint calls;
+  atomic_uint destroyed;
+  rumqttc_callback_completion_t *token;
+};
+
+static void retry_destroy(void *data) {
+  struct retry_owner *owner = data;
+  REQUIRE(atomic_fetch_add(&owner->destroyed, 1) == 0);
+}
+
+static void retry_decide(void *data, const rumqttc_retry_context_t *request,
+                         rumqttc_callback_completion_t *completion) {
+  struct retry_owner *owner = data;
+  unsigned index = atomic_load(&owner->calls);
+  REQUIRE(request->struct_size >= sizeof(*request));
+  REQUIRE(request->protocol == owner->protocol);
+  REQUIRE(request->phase == RUMQTTC_CONNECTION_PHASE_ATTEMPT);
+  REQUIRE(request->cycles_started == index + 1 && request->retries_since_reset == index);
+  REQUIRE(request->reset_count == 0 && request->remaining_backoff_ms == 0);
+  REQUIRE(request->budget_kind == RUMQTTC_RECONNECT_BUDGET_FINITE);
+  REQUIRE(request->retry_limit == 2 && index < 2);
+  REQUIRE(request->broker_reason_present);
+  REQUIRE(request->broker_reason == (owner->protocol == RUMQTTC_PROTOCOL_V4 ? 3u : 0x89u));
+  REQUIRE(request->native_failure.present);
+  REQUIRE(request->native_failure.code == RUMQTTC_NATIVE_FAILURE_BROKER_REFUSED);
+  REQUIRE(request->error_code.len == strlen("BROKER_REJECTED"));
+  REQUIRE(!memcmp(request->error_code.data, "BROKER_REJECTED", request->error_code.len));
+  REQUIRE(rumqttc_callback_retry_complete(completion, RUMQTTC_RETRY_STOP, 1) ==
+          RUMQTTC_INVALID_ARGUMENT);
+  if (index == 1) {
+    CHECK(rumqttc_callback_retry_complete(completion, RUMQTTC_RETRY_ALLOW, 0));
+    REQUIRE(rumqttc_callback_retry_complete(completion, RUMQTTC_RETRY_STOP, 0) ==
+            RUMQTTC_INVALID_STATE);
+  } else if (owner->outcome != ABANDON) {
+    CHECK(rumqttc_callback_completion_retain(completion, &owner->token));
+  }
+  atomic_fetch_add(&owner->calls, 1);
+}
+
+static void retry_decisions(rumqttc_protocol_t protocol, enum outcome outcome) {
+  rumqttc_retry_vtable_t vtable = {sizeof(vtable), retry_decide, retry_destroy, {0, 0}};
+  rumqttc_reconnect_options_t options = RUMQTTC_RECONNECT_OPTIONS_INIT;
+  rumqttc_reconnect_diagnostics_t diagnostics = RUMQTTC_RECONNECT_DIAGNOSTICS_INIT;
+  rumqttc_config_t *config = NULL;
+  rumqttc_client_t *client = NULL;
+  struct retry_owner owner = {protocol, outcome, 0, 0, NULL};
+  struct retry_owner cleared = {protocol, outcome, 0, 0, NULL};
+  uint64_t timeout = outcome == TIMEOUT_REPLY ? 100 : NATIVE_DEADLINE_MS;
+  char id[80];
+  REQUIRE(snprintf(id, sizeof(id), "native-reconnect-%s-%u-%u",
+                   outcome == AUTH ? "auth" : "decision", (unsigned)outcome, (unsigned)protocol) > 0);
+  CHECK(rumqttc_config_new(protocol, &config, NULL));
+  CHECK(rumqttc_config_set_broker(config, native_string("127.0.0.1"), native_test_port(), NULL));
+  CHECK(rumqttc_config_set_client_id(config, native_string(id), NULL));
+  /* ERROR_OUT_FAILURE: rumqttc_config_set_retry_decision */
+  REQUIRE(rumqttc_config_set_retry_decision(config, &vtable, &owner, timeout, NULL) == RUMQTTC_INVALID_STATE);
+  options.initial_delay_ms = options.maximum_delay_ms = 0;
+  options.budget_kind = RUMQTTC_RECONNECT_BUDGET_FINITE;
+  options.retry_limit = 2;
+  CHECK(rumqttc_config_set_reconnect_policy(config, &options, NULL));
+  REQUIRE(rumqttc_config_set_retry_decision(config, &vtable, &owner, 0, NULL) == RUMQTTC_INVALID_ARGUMENT);
+  REQUIRE(!atomic_load(&owner.destroyed));
+  CHECK(rumqttc_config_set_retry_decision(config, &vtable, &cleared, timeout, NULL));
+  /* ERROR_OUT_FAILURE: rumqttc_config_clear_retry_decision */
+  REQUIRE(rumqttc_config_clear_retry_decision(NULL, NULL) == RUMQTTC_INVALID_ARGUMENT);
+  /* ERROR_OUT_SUCCESS: rumqttc_config_clear_retry_decision */
+  CHECK(rumqttc_config_clear_retry_decision(config, NULL));
+  REQUIRE(atomic_load(&cleared.destroyed) == 1);
+  /* ERROR_OUT_SUCCESS: rumqttc_config_set_retry_decision */
+  CHECK(rumqttc_config_set_retry_decision(config, &vtable, &owner, timeout, NULL));
+  CHECK(rumqttc_client_start(config, &client, NULL));
+  rumqttc_config_destroy(config);
+
+  uint64_t began = native_monotonic_ms();
+  if (outcome != AUTH) {
+    while (!atomic_load(&owner.calls)) {
+      REQUIRE(native_monotonic_ms() - began < NATIVE_DEADLINE_MS);
+      native_sleep_ms(1);
+    }
+  }
+  if (outcome == CANCEL) {
+    CHECK(rumqttc_client_close_now_timeout_ms(client, NATIVE_DEADLINE_MS, NULL));
+  } else {
+    if (outcome == EXHAUST || outcome == STOP) {
+      CHECK(rumqttc_client_pause_reconnect(client, NULL));
+      CHECK(rumqttc_client_request_reconnect_attempt(client, NULL));
+      began = native_monotonic_ms();
+      if (outcome == EXHAUST) {
+        CHECK(rumqttc_callback_retry_complete(owner.token, RUMQTTC_RETRY_DELAY, 50));
+        CHECK(rumqttc_client_resume_reconnect(client, NULL));
+      } else {
+        CHECK(rumqttc_callback_retry_complete(owner.token, RUMQTTC_RETRY_STOP, 0));
+      }
+      REQUIRE(rumqttc_callback_retry_complete(owner.token, RUMQTTC_RETRY_ALLOW, 0) == RUMQTTC_INVALID_STATE);
+    }
+    rumqttc_event_t *event = native_wait_event(client, RUMQTTC_EVENT_DRIVER_TERMINATED);
+    rumqttc_error_t *error = NULL;
+    CHECK(rumqttc_event_disconnected(event, NULL, &error));
+    if (outcome == EXHAUST) {
+      REQUIRE(native_monotonic_ms() - began >= 49);
+      expect_code(error, "RECONNECT_EXHAUSTED");
+    } else if (outcome == STOP) {
+      expect_code(error, "RETRY_STOPPED");
+    } else if (outcome == TIMEOUT_REPLY) {
+      expect_code(error, "RETRY_DECISION_TIMEOUT");
+    } else if (outcome == ABANDON) {
+      expect_code(error, "RETRY_DECISION_ABANDONED");
+    }
+    rumqttc_error_destroy(error);
+    rumqttc_event_destroy(event);
+  }
+  CHECK(rumqttc_client_reconnect_diagnostics(client, &diagnostics, NULL));
+  REQUIRE(diagnostics.cycles_started == (outcome == EXHAUST ? 3u : 1u));
+  CHECK(rumqttc_client_destroy_timeout_ms(client, NATIVE_DEADLINE_MS, NULL));
+  REQUIRE(atomic_load(&owner.calls) == (outcome == AUTH ? 0u : outcome == EXHAUST ? 2u : 1u));
+  if (owner.token) {
+    REQUIRE(!atomic_load(&owner.destroyed));
+    REQUIRE(rumqttc_callback_retry_complete(owner.token, RUMQTTC_RETRY_ALLOW, 0) == RUMQTTC_INVALID_STATE);
+    rumqttc_callback_completion_destroy(owner.token);
+  }
+  REQUIRE(atomic_load(&owner.destroyed) == 1);
+}
+
 int main(void) {
   for (rumqttc_protocol_t protocol = RUMQTTC_PROTOCOL_V4;
        protocol <= RUMQTTC_PROTOCOL_V5; ++protocol) {
@@ -191,6 +320,8 @@ int main(void) {
     recovery(protocol);
     authentication(protocol);
     scheduling(protocol);
+    for (enum outcome result = STOP; result <= AUTH; ++result)
+      retry_decisions(protocol, result);
   }
   return 0;
 }

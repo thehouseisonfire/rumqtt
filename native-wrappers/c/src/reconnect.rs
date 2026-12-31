@@ -1,14 +1,19 @@
+use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rumqttc_wrapper_core::{
-    Completion, ReconnectConfig, ReconnectDiagnostics, ReconnectJitter, ReconnectPolicy,
-    RetryBudget,
+    Completion, ConnectionPhase, ProtocolVersion, ReconnectConfig, ReconnectDiagnostics,
+    ReconnectJitter, ReconnectPolicy, RetryBudget, RetryContext, RetryDecision,
+    RetryDecisionConfig, RetryResponder,
 };
 
 use super::{
-    boundary, client_ref, completion_ref, config_update, core_error, error_ref, observe_completion,
-    rumqttc_client, rumqttc_completion, rumqttc_config, rumqttc_error, struct_size, write_optional,
+    CallbackCompletion, boundary, client_ref, completion_ref, config_update, core_error, error_ref,
+    observe_completion, rumqttc_callback_completion, rumqttc_client, rumqttc_completion,
+    rumqttc_config, rumqttc_error, rumqttc_native_failure_details_t, rumqttc_string_view_t,
+    struct_size, view_string, write_optional,
 };
 use crate::error::ErrorHandle;
 
@@ -95,6 +100,9 @@ pub unsafe extern "C" fn rumqttc_config_set_reconnect_policy(
 ) -> u32 {
     config_update(config, error_out, |config| {
         config.common.reconnect = unsafe { parse(options) }?;
+        if matches!(config.common.reconnect, ReconnectPolicy::Legacy) {
+            config.common.retry_decision = None;
+        }
         Ok(())
     })
 }
@@ -106,6 +114,7 @@ pub unsafe extern "C" fn rumqttc_config_clear_reconnect_policy(
 ) -> u32 {
     config_update(config, error_out, |config| {
         config.common.reconnect = ReconnectPolicy::Legacy;
+        config.common.retry_decision = None;
         Ok(())
     })
 }
@@ -163,6 +172,187 @@ pub unsafe extern "C" fn rumqttc_client_reconnect_paused(
         let paused = unsafe { client_ref(client) }?.handle.reconnect_paused();
         unsafe { *paused_out = u8::from(paused) };
         Ok(())
+    })
+}
+
+#[repr(C)]
+pub struct rumqttc_retry_context_t {
+    pub struct_size: u32,
+    pub protocol: u32,
+    pub phase: u32,
+    pub budget_kind: u32,
+    pub cycles_started: u64,
+    pub retries_since_reset: u64,
+    pub retry_limit: u64,
+    pub reset_count: u64,
+    pub remaining_backoff_ms: u64,
+    pub broker_reason_present: u32,
+    pub broker_reason: u32,
+    pub error_code: rumqttc_string_view_t,
+    pub native_failure: rumqttc_native_failure_details_t,
+}
+
+impl From<RetryContext> for rumqttc_retry_context_t {
+    fn from(value: RetryContext) -> Self {
+        let mut native_failure = rumqttc_native_failure_details_t {
+            struct_size: struct_size::<rumqttc_native_failure_details_t>(),
+            ..Default::default()
+        };
+        if let Some(details) = &value.native_failure {
+            native_failure.fill(details);
+        }
+        let (budget_kind, retry_limit) = match value.budget {
+            RetryBudget::Limited(limit) => (0, limit),
+            RetryBudget::Unlimited => (1, 0),
+        };
+        Self {
+            struct_size: struct_size::<Self>(),
+            protocol: match value.protocol {
+                ProtocolVersion::V4 => 1,
+                ProtocolVersion::V5 => 2,
+            },
+            phase: match value.phase {
+                ConnectionPhase::Attempt => 1,
+                ConnectionPhase::Established => 2,
+            },
+            budget_kind,
+            cycles_started: value.cycles_started,
+            retries_since_reset: value.retries_since_reset,
+            retry_limit,
+            reset_count: value.reset_count,
+            remaining_backoff_ms: milliseconds(value.remaining_backoff),
+            broker_reason_present: u32::from(value.broker_reason.is_some()),
+            broker_reason: u32::from(value.broker_reason.unwrap_or_default()),
+            error_code: view_string(value.code.as_str()),
+            native_failure,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rumqttc_retry_vtable_t {
+    pub struct_size: u32,
+    pub decide: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const rumqttc_retry_context_t,
+            *mut rumqttc_callback_completion,
+        ),
+    >,
+    pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub reserved: [u64; 2],
+}
+
+struct RetryOwner {
+    data: usize,
+    vtable: rumqttc_retry_vtable_t,
+}
+
+impl Drop for RetryOwner {
+    fn drop(&mut self) {
+        unsafe { self.vtable.destroy.expect("validated destructor")(self.data as *mut c_void) };
+    }
+}
+
+pub(super) struct RetryCompletion {
+    responder: Arc<RetryResponder>,
+    _owner: Arc<RetryOwner>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rumqttc_config_set_retry_decision(
+    config: *mut rumqttc_config,
+    vtable: *const rumqttc_retry_vtable_t,
+    data: *mut c_void,
+    timeout_ms: u64,
+    error_out: *mut *mut rumqttc_error,
+) -> u32 {
+    config_update(config, error_out, |config| {
+        if !matches!(config.common.reconnect, ReconnectPolicy::Classified(_)) {
+            return Err(ErrorHandle::state(
+                "retry decisions require classified reconnect",
+            ));
+        }
+        if vtable.is_null()
+            || unsafe { (*vtable).struct_size } < struct_size::<rumqttc_retry_vtable_t>()
+        {
+            return Err(ErrorHandle::argument("missing or short retry vtable"));
+        }
+        let vtable = unsafe { *vtable };
+        let Some(decide) = vtable.decide else {
+            return Err(ErrorHandle::argument("retry callback is NULL"));
+        };
+        let timeout = Duration::from_millis(timeout_ms);
+        if vtable.destroy.is_none()
+            || vtable.reserved != [0; 2]
+            || timeout.is_zero()
+            || std::time::Instant::now().checked_add(timeout).is_none()
+        {
+            return Err(ErrorHandle::argument("invalid retry registration"));
+        }
+        // No ownership transfer until validation succeeds.
+        let owner = Arc::new(RetryOwner {
+            data: data as usize,
+            vtable,
+        });
+        config.common.retry_decision = Some(RetryDecisionConfig {
+            timeout,
+            decide: Arc::new(move |context, responder| {
+                let request = rumqttc_retry_context_t::from(context);
+                let mut completion = rumqttc_callback_completion {
+                    inner: CallbackCompletion::Retry(Arc::new(RetryCompletion {
+                        responder,
+                        _owner: Arc::clone(&owner),
+                    })),
+                };
+                unsafe {
+                    decide(
+                        owner.data as *mut c_void,
+                        &raw const request,
+                        &raw mut completion,
+                    );
+                }
+            }),
+        });
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rumqttc_config_clear_retry_decision(
+    config: *mut rumqttc_config,
+    error_out: *mut *mut rumqttc_error,
+) -> u32 {
+    config_update(config, error_out, |config| {
+        config.common.retry_decision = None;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rumqttc_callback_retry_complete(
+    completion: *mut rumqttc_callback_completion,
+    action: u32,
+    delay_ms: u64,
+) -> u32 {
+    boundary(ptr::null_mut(), ptr::null_mut(), || {
+        if completion.is_null() {
+            return Err(ErrorHandle::argument("retry completion is NULL"));
+        }
+        let CallbackCompletion::Retry(operation) = (unsafe { &(*completion).inner }) else {
+            return Err(ErrorHandle::state("expected a retry completion"));
+        };
+        let decision = match (action, delay_ms) {
+            (0, 0) => RetryDecision::Stop,
+            (1, 0) => RetryDecision::Retry,
+            (2, delay) => RetryDecision::Delay(Duration::from_millis(delay)),
+            _ => return Err(ErrorHandle::argument("invalid retry decision")),
+        };
+        operation
+            .responder
+            .complete(decision)
+            .map_err(|error| core_error(&error, None))
     })
 }
 

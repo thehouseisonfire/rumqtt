@@ -51,6 +51,9 @@ pub enum ErrorCode {
     ReconnectExhausted,
     WebSocketHandshake,
     Internal,
+    RetryStopped,
+    RetryDecisionTimeout,
+    RetryDecisionAbandoned,
 }
 
 impl ErrorCode {
@@ -82,6 +85,9 @@ impl ErrorCode {
             Self::EventBufferOverflow => "EVENT_BUFFER_OVERFLOW",
             Self::WebSocketHandshake => "WEBSOCKET_HANDSHAKE",
             Self::InternalPanic => "INTERNAL_PANIC",
+            Self::RetryStopped => "RETRY_STOPPED",
+            Self::RetryDecisionTimeout => "RETRY_DECISION_TIMEOUT",
+            Self::RetryDecisionAbandoned => "RETRY_DECISION_ABANDONED",
             Self::ReconnectExhausted => "RECONNECT_EXHAUSTED",
             Self::Internal => "INTERNAL",
         }

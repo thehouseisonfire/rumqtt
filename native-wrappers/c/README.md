@@ -1642,12 +1642,71 @@ scope. No total connection timeout or live policy mutation is introduced.
 Mandatory native terminal failures are handled before retry gating. At the
 gate, immediate shutdown and graceful shutdown after a failed cycle take
 precedence, followed by expired ordered shutdown cleanup, retry exhaustion,
-and finally a ready retry timer.
+optional host approval, pause, and finally the retry timer.
 Admission remains bounded, and applications must continue draining events to
 avoid existing event-delivery overflow termination. MQTT replay and Session
 Present reconciliation remain native-owned.
 
 See the [retry example](examples/reconnect.c) for startup configuration.
+
+### Asynchronous retry decisions
+
+A fleet can ask a shared rate limiter for a retry slot after each eligible
+failure. The driver waits for approval even with zero backoff, so an event
+consumer need not race the next connection. Configure classified reconnect
+first, then call `rumqttc_config_set_retry_decision` with a sized
+`rumqttc_retry_vtable_t`, zero reserved fields, both callbacks and a nonzero
+timeout in milliseconds. Legacy mode rejects registration. The setter copies
+the vtable and takes ownership of `data` only on success. Replacing or clearing
+the registration with `rumqttc_config_clear_retry_decision`, or restoring legacy
+policy, affects future starts. Existing clients retain their registration.
+`destroy(data)` runs once on the thread releasing the last configuration,
+driver or retained completion reference.
+
+`decide` runs on a driver worker without the admission or reconnect lock.
+**Return promptly**, including from the destructor. Calls from clients sharing
+a registration may overlap. Nonblocking scheduling, observation, and inline
+completion are allowed. Never block a worker on network access, a client wait
+or teardown. The context and completion are borrowed for the call. Copy any
+needed values, including the bytes of the error-code view. For deferred work,
+call `rumqttc_callback_completion_retain` before returning and send the retained
+handle to a host task. Call `rumqttc_callback_retry_complete` once and
+`rumqttc_callback_completion_destroy` on every retained handle, even after
+cancellation. The [native C test](tests/native/native_reconnect.c) shows both
+inline and deferred replies.
+
+The request contains the protocol, failure phase, stable wrapper code, optional
+broker reason and [native failure evidence](#native-failure-evidence),
+cycle and retry counts, budget, resets and remaining backoff at dispatch.
+It carries no payloads, credentials, peer text or exception strings.
+The free initial cycle counts toward `cycles_started`. An exhausted budget,
+mandatory terminal error or native redirect never asks for approval.
+Session abandonment grants no extra cycle and preserves a pending decision.
+
+| Action | Effect |
+| --- | --- |
+| `RUMQTTC_RETRY_STOP` | End with nonretryable `RETRY_STOPPED`. |
+| `RUMQTTC_RETRY_ALLOW` | Permit a retry under the existing pause and backoff schedule. |
+| `RUMQTTC_RETRY_DELAY` | Also wait at least `delay_ms` from reply acceptance. A longer original backoff still applies. |
+
+Pass zero delay for STOP and ALLOW. Invalid arguments leave the slot open.
+A decision runs even while paused. A one-shot request skips ordinary backoff
+and pause only. It cannot skip approval or the host minimum, or reverse STOP.
+The driver rechecks shutdown, recovery, budget and timing before debiting a cycle.
+The remaining delay snapshot includes the host minimum once supplied.
+
+The monotonic decision deadline starts at invocation and includes time spent
+inside the callback. The driver cannot interrupt blocking host code. Replies
+at or after the deadline, duplicate replies and replies after cancellation or
+client destruction return `RUMQTTC_INVALID_STATE`. Timeout terminates with
+`RETRY_DECISION_TIMEOUT`. Releasing the last unanswered reference before
+timeout terminates with `RETRY_DECISION_ABANDONED`. Both errors are nonretryable.
+Reconnect diagnostics retain the underlying failure. Immediate and ordinary
+graceful shutdown cancel pending approval under the usual close rules.
+Ordered shutdown permits retries only while its result is pending and its
+deadline has not expired. Once it resolves, replies return
+`RUMQTTC_INVALID_STATE` even if native checkpoint cleanup is still running.
+Pending delivery may still be ambiguous.
 
 ### Scheduling reconnects
 
@@ -1660,7 +1719,7 @@ probe while keeping automatic retries paused.
 | --- | --- |
 | `rumqttc_client_pause_reconnect(client, &error)` | Hold future retries until resumed. |
 | `rumqttc_client_resume_reconnect(client, &error)` | Resume at the original deadline, immediately if it passed. |
-| `rumqttc_client_request_reconnect_attempt(client, &error)` | Skip pause and backoff for one waiting retry. |
+| `rumqttc_client_request_reconnect_attempt(client, &error)` | Skip pause and ordinary backoff for one waiting retry. Host approval and its minimum delay still apply. |
 | `rumqttc_client_reconnect_paused(client, &paused, &error)` | Read the pause flag into a required `uint8_t`. |
 
 The initial connection, active attempts, and healthy MQTT traffic continue
@@ -1681,7 +1740,7 @@ budget when it starts. A request never grants a free cycle, changes backoff
 growth, or bypasses native session recovery or MQTT 5 redirect rules.
 
 The diagnostics phase stays `WAITING` while a retry is held. Remaining delay
-describes the original timer and can reach zero while paused. Keep draining
+includes any host minimum and can reach zero while paused. Keep draining
 events. Admission remains bounded and diagnostics and completions stay available.
 Immediate and graceful close retain their usual behavior. Ordered close honors
 the pause and its absolute deadline still triggers native cleanup. Resume before

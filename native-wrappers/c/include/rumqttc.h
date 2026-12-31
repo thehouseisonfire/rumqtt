@@ -2202,8 +2202,9 @@ RUMQTTC_API rumqttc_status_t rumqttc_config_clear_reconnect_policy(rumqttc_confi
                                                                  rumqttc_error_t **error_out);
 /* Synchronous scheduling commands for either retry policy. OK means accepted.
  * Pause holds future retries only. Resume keeps the original backoff deadline.
- * Either supersedes a pending request. A request skips pause and delay for one
- * waiting retry, preserves pause, and consumes normal budget at cycle start.
+ * Either supersedes a pending request. A request skips pause and ordinary
+ * backoff for one waiting retry, preserves pause and consumes normal budget.
+ * A pending host decision and its minimum delay still apply.
  * INVALID_STATE on closing/stopped/exhausted clients, or for requests without
  * a waiting retry or with a request already pending. No command cancels a poll.
  * The pause query requires paused_out and writes 0 on failure. */
@@ -3362,6 +3363,52 @@ RUMQTTC_API rumqttc_status_t rumqttc_client_publish_buffer_tracked(
 RUMQTTC_API rumqttc_status_t rumqttc_client_publish_buffer_deferred(
     rumqttc_client_t *client, rumqttc_string_view_t topic, const rumqttc_publish_buffer_t *buffer,
     const rumqttc_publish_options_t *options, rumqttc_pending_admission_t **out, rumqttc_error_t **error_out);
+
+/* Optional asynchronous approval of eligible classified retries. The request
+ * (including its error-code view) and completion are borrowed during decide.
+ * Return promptly. Complete inline or retain the completion and destroy that
+ * reference after use. Scheduling and observation may be called reentrantly.
+ * Dropping the last unanswered reference or exceeding timeout_ms stops retries.
+ * STOP and ALLOW require zero delay_ms. ALLOW keeps the original schedule.
+ * DELAY imposes a minimum from reply time, even for a requested attempt.
+ * Late, cancelled or duplicate replies return RUMQTTC_INVALID_STATE. */
+#define RUMQTTC_RETRY_STOP 0u
+#define RUMQTTC_RETRY_ALLOW 1u
+#define RUMQTTC_RETRY_DELAY 2u
+
+typedef struct rumqttc_retry_context_t {
+    uint32_t struct_size;
+    uint32_t protocol;
+    uint32_t phase;
+    uint32_t budget_kind;
+    uint64_t cycles_started;
+    uint64_t retries_since_reset;
+    uint64_t retry_limit;
+    uint64_t reset_count;
+    uint64_t remaining_backoff_ms;
+    uint32_t broker_reason_present;
+    uint32_t broker_reason;
+    rumqttc_string_view_t error_code;
+    rumqttc_native_failure_details_t native_failure;
+} rumqttc_retry_context_t;
+
+typedef struct rumqttc_retry_vtable_t {
+    uint32_t struct_size;
+    void (*decide)(void *data, const rumqttc_retry_context_t *context, rumqttc_callback_completion_t *completion);
+    void (*destroy)(void *data);
+    uint64_t reserved[2];
+} rumqttc_retry_vtable_t;
+
+/* Configure classified policy first. The vtable is copied and data transfers
+ * only on success. destroy runs once when configs, drivers and retained tokens
+ * release the final reference. Restoring legacy policy clears the registration. */
+RUMQTTC_API rumqttc_status_t rumqttc_config_set_retry_decision(
+    rumqttc_config_t *config, const rumqttc_retry_vtable_t *vtable, void *data,
+    uint64_t timeout_ms, rumqttc_error_t **error_out);
+RUMQTTC_API rumqttc_status_t rumqttc_config_clear_retry_decision(
+    rumqttc_config_t *config, rumqttc_error_t **error_out);
+RUMQTTC_API rumqttc_status_t rumqttc_callback_retry_complete(
+    rumqttc_callback_completion_t *completion, uint32_t action, uint64_t delay_ms);
 
 #ifdef __cplusplus
 }

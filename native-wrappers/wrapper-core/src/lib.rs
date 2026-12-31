@@ -67,6 +67,7 @@ pub use publish::{
 };
 mod proxy;
 mod reconnect;
+pub use reconnect::decision::{RetryContext, RetryDecision, RetryDecisionConfig, RetryResponder};
 mod recovery;
 pub use recovery::{RecoveryFailure, RecoveryPhase, RecoverySnapshot};
 mod redirect;

@@ -495,6 +495,9 @@ struct Preparing {
 }
 
 pub struct ConfigurationDriver {
+    // Startup-only. Survives permanent redirects and drops with the driver,
+    // outside admission locks and inside the driver panic boundary.
+    pub(crate) retry_decision: Option<crate::RetryDecisionConfig>,
     pub(crate) receiver: Receiver<UpdateRequest>,
     pub(crate) control: Arc<ConfigurationControl>,
     // Origin declarations become unavailable after a successful permanent move.
@@ -510,7 +513,7 @@ pub struct ConfigurationDriver {
 
 impl ConfigurationDriver {
     pub(crate) fn new(
-        config: ClientConfig,
+        mut config: ClientConfig,
         observation: &ConnectionObservation,
         tls_callbacks: Arc<crate::backend::TlsCallbackMonitor>,
     ) -> Self {
@@ -541,6 +544,7 @@ impl ConfigurationDriver {
             receiver,
             control,
             desired_tuning: (&config.common).into(),
+            retry_decision: config.common.retry_decision.take(),
             desired: Some(config),
             preparing: None,
             profile: None,

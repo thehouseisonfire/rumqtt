@@ -254,6 +254,8 @@ pub struct CommonConfig {
     /// Startup-only native observations; default disabled. Selected events share the
     /// bounded application queue and can trigger its delivery-timeout failure.
     pub protocol_observations: crate::ProtocolObservationSelection,
+    /// Optional asynchronous approval for classified retries only.
+    pub retry_decision: Option<crate::RetryDecisionConfig>,
 }
 
 impl std::fmt::Debug for CommonConfig {
@@ -265,6 +267,7 @@ impl std::fmt::Debug for CommonConfig {
             .field("keep_alive", &self.keep_alive)
             .field("connection_timeout", &self.connection_timeout)
             .field("reconnect", &self.reconnect)
+            .field("retry_decision", &self.retry_decision.is_some())
             .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("request_channel_capacity", &self.request_channel_capacity)
@@ -302,6 +305,7 @@ impl CommonConfig {
             keep_alive: Duration::from_secs(60),
             connection_timeout: DEFAULT_TIMEOUT,
             reconnect: crate::ReconnectPolicy::Legacy,
+            retry_decision: None,
             username: None,
             password: None,
             request_channel_capacity: DEFAULT_REQUEST_CAPACITY,
@@ -323,6 +327,25 @@ impl CommonConfig {
         }
     }
 
+    fn validate_reconnect(&self) -> Result<()> {
+        if let crate::ReconnectPolicy::Classified(config) = &self.reconnect {
+            config.validate()?;
+        } else if self.retry_decision.is_some() {
+            return Err(Error::configuration(
+                "retry decisions require classified reconnect",
+            ));
+        }
+        if let Some(config) = &self.retry_decision
+            && (config.timeout.is_zero()
+                || std::time::Instant::now()
+                    .checked_add(config.timeout)
+                    .is_none())
+        {
+            return Err(Error::configuration("invalid retry decision timeout"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         self.validate_endpoint()?;
         if self.pending_admission_limits.max_pending == 0
@@ -332,9 +355,7 @@ impl CommonConfig {
                 "pending admission limits must be nonzero",
             ));
         }
-        if let crate::ReconnectPolicy::Classified(config) = &self.reconnect {
-            config.validate()?;
-        }
+        self.validate_reconnect()?;
         if self.request_channel_capacity == 0 || self.event_buffer_capacity == 0 {
             return Err(Error::configuration("channel capacities must be nonzero"));
         }

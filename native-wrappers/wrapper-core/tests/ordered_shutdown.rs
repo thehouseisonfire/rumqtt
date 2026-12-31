@@ -377,15 +377,7 @@ mod enabled {
                 let mut byte = [0];
                 while socket.read(&mut byte).unwrap() != 0 {}
             });
-            let (entered, entries) = mpsc::channel();
-            let store = Arc::new(GatedStore {
-                armed: AtomicBool::new(false),
-                released: Arc::new(AtomicBool::new(false)),
-                calls: AtomicUsize::new(0),
-                entered,
-                ready: Arc::new(tokio::sync::Notify::new()),
-                fail: false,
-            });
+            let (store, entries) = GatedStore::new(false);
             let mut cfg = config(mqtt5, port);
             persistent(&mut cfg);
             cfg.common.request_channel_capacity = 1;
@@ -719,6 +711,19 @@ mod enabled {
         fail: bool,
     }
     impl GatedStore {
+        fn new(fail: bool) -> (Arc<Self>, mpsc::Receiver<()>) {
+            let (entered, entries) = mpsc::channel();
+            let store = Arc::new(Self {
+                armed: AtomicBool::new(false),
+                released: Arc::new(AtomicBool::new(false)),
+                calls: AtomicUsize::new(0),
+                entered,
+                ready: Arc::new(tokio::sync::Notify::new()),
+                fail,
+            });
+            (store, entries)
+        }
+
         fn write(&self) -> StoreFuture<()> {
             if !self.armed.load(Ordering::Acquire) {
                 return Box::pin(async { Ok(()) });
@@ -769,15 +774,7 @@ mod enabled {
                 let mut byte = [0];
                 assert_eq!(socket.read(&mut byte).unwrap(), 0);
             });
-            let (entered, entries) = mpsc::channel();
-            let store = Arc::new(GatedStore {
-                armed: AtomicBool::new(false),
-                released: Arc::new(AtomicBool::new(false)),
-                calls: AtomicUsize::new(0),
-                entered,
-                ready: Arc::new(tokio::sync::Notify::new()),
-                fail: false,
-            });
+            let (store, entries) = GatedStore::new(false);
             let mut cfg = config(mqtt5, port);
             persistent(&mut cfg);
             let persistence = Some(SessionStoreConfig::new(store.clone(), "ordered-abort"));
@@ -808,6 +805,57 @@ mod enabled {
     }
 
     #[test]
+    fn resolved_ordered_shutdown_rejects_retry_during_terminal_checkpoint_cleanup() {
+        for mqtt5 in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut cfg = config(mqtt5, listener.local_addr().unwrap().port());
+            let broker = Broker::spawn(move || {
+                let mut socket = accept(&listener);
+                connect(&mut socket, mqtt5);
+                support::publish_id(&mut socket, mqtt5);
+            });
+            persistent(&mut cfg);
+            let (store, entries) = GatedStore::new(false);
+            let persistence = Some(SessionStoreConfig::new(store.clone(), "retry-cleanup"));
+            match &mut cfg.protocol {
+                ProtocolConfig::V4(cfg) => cfg.session_store = persistence,
+                ProtocolConfig::V5(cfg) => cfg.session_store = persistence,
+            }
+            let (tx, rx) = mpsc::channel();
+            cfg.common.reconnect = ReconnectPolicy::Classified(ReconnectConfig::default());
+            cfg.common.retry_decision = Some(RetryDecisionConfig {
+                timeout: DEADLINE * 2,
+                decide: Arc::new(move |_, reply| tx.send(reply).unwrap()),
+            });
+            let mut client = support::start(cfg).unwrap();
+            let _events = connected(&mut client);
+            let _pending = support::publish(&client, b"pending");
+            let reply = rx.recv_timeout(DEADLINE).unwrap();
+            // Only stall persistence for terminal cleanup, after connection loss.
+            store.armed.store(true, Ordering::Release);
+            let fence = client
+                .handle()
+                .try_admit(Command::OrderedDisconnect {
+                    timeout: Some(Duration::from_millis(30)),
+                })
+                .unwrap();
+            assert_eq!(
+                terminal(&fence).unwrap_err().ordered_disconnect_failure(),
+                Some(OrderedDisconnectFailure::Timeout)
+            );
+            entries.recv_timeout(DEADLINE).unwrap();
+            assert!(client.join(Duration::ZERO).is_err());
+            let result = reply.complete(RetryDecision::Retry);
+            store.released.store(true, Ordering::Release);
+            store.ready.notify_waiters();
+            client.join(DEADLINE).unwrap();
+            broker.join();
+            assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidState);
+            assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
+        }
+    }
+
+    #[test]
     fn timeout_resolves_before_pending_terminal_store_cleanup_and_retains_its_result() {
         for mqtt5 in [false, true] {
             for (fail, abort) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -819,15 +867,7 @@ mod enabled {
                     let mut byte = [0];
                     while socket.read(&mut byte).unwrap() != 0 {}
                 });
-                let (entered, entries) = mpsc::channel();
-                let store = Arc::new(GatedStore {
-                    armed: AtomicBool::new(false),
-                    released: Arc::new(AtomicBool::new(false)),
-                    calls: AtomicUsize::new(0),
-                    entered,
-                    ready: Arc::new(tokio::sync::Notify::new()),
-                    fail,
-                });
+                let (store, entries) = GatedStore::new(fail);
                 let mut cfg = config(mqtt5, port);
                 persistent(&mut cfg);
                 let persistence = Some(SessionStoreConfig::new(store.clone(), "ordered-cleanup"));

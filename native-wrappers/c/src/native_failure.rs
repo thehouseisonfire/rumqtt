@@ -29,7 +29,7 @@ pub struct rumqttc_native_failure_details_t {
 }
 
 impl rumqttc_native_failure_details_t {
-    fn fill(&mut self, value: &NativeFailureDetails) {
+    pub(super) fn fill(&mut self, value: &NativeFailureDetails) {
         self.present = 1;
         self.domain = value.domain.code();
         self.code = value.code.code();

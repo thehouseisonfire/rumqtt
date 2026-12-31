@@ -1,4 +1,5 @@
 //! Application reconnect policy. MQTT recovery remains owned by the native event loop.
+pub mod decision;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -163,6 +164,7 @@ pub enum ScheduleCommand {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RetryStep {
+    Decide,
     Poll,
     Recovery,
     #[cfg(feature = "ordered-shutdown")]
@@ -173,6 +175,7 @@ pub enum RetryStep {
 }
 
 struct State {
+    decisions: Option<Box<decision::Decisions>>,
     paused: bool,
     requested: bool,
     policy: ReconnectPolicy,
@@ -194,6 +197,7 @@ impl State {
             ReconnectPolicy::Classified(config) => config.initial_delay,
         };
         Self {
+            decisions: None,
             paused: false,
             requested: false,
             policy,
@@ -238,6 +242,10 @@ impl State {
         };
         if self.phase == ReconnectPhase::Stopped
             || (self.phase == ReconnectPhase::Waiting && self.budget_spent())
+            || self
+                .decisions
+                .as_deref()
+                .is_some_and(decision::Decisions::stopped)
         {
             return Err(invalid("reconnect policy stopped or exhausted"));
         }
@@ -266,6 +274,11 @@ impl State {
             return Err(Error::new(ErrorKind::Shutdown, "reconnect policy stopped"));
         }
         self.check_budget()?;
+        if let Some(decisions) = &mut self.decisions
+            && let Some(step) = decisions.check(now)?
+        {
+            return Ok(step);
+        }
         if self.cycles > 0 && !self.requested {
             if self.paused {
                 return Ok(RetryStep::Wait(None));
@@ -336,6 +349,13 @@ impl State {
         self.phase = ReconnectPhase::Waiting;
     }
 
+    const fn budget(&self) -> RetryBudget {
+        match &self.policy {
+            ReconnectPolicy::Legacy => RetryBudget::Unlimited,
+            ReconnectPolicy::Classified(config) => config.budget,
+        }
+    }
+
     fn snapshot(&mut self, now: Instant) -> ReconnectDiagnostics {
         self.refresh(now);
         ReconnectDiagnostics {
@@ -343,12 +363,12 @@ impl State {
             phase: self.phase,
             cycles_started: self.cycles,
             retries_since_reset: self.retries,
-            budget: match &self.policy {
-                ReconnectPolicy::Legacy => RetryBudget::Unlimited,
-                ReconnectPolicy::Classified(config) => config.budget,
-            },
+            budget: self.budget(),
             reset_count: self.resets,
-            remaining_delay: self.due.map(|due| due.saturating_duration_since(now)),
+            remaining_delay: self
+                .due
+                .max(self.decisions.as_ref().and_then(|d| d.minimum()))
+                .map(|due| due.saturating_duration_since(now)),
             remaining_stability: self.stable_at.map(|due| due.saturating_duration_since(now)),
             last_failure: self.last.clone(),
             stop_reason: self.stop,
@@ -358,13 +378,11 @@ impl State {
 }
 
 /// One per client, retained for synchronous diagnostics after driver termination.
+/// The driver, synchronous observers and responders can run on different
+/// runtimes. Use `std::time::Instant` throughout, converting only at `sleep_until`.
 pub struct Controller {
     state: parking_lot::Mutex<State>,
     random: parking_lot::Mutex<fastrand::Rng>,
-}
-
-fn now() -> Instant {
-    tokio::time::Instant::now().into_std()
 }
 
 impl Controller {
@@ -375,8 +393,12 @@ impl Controller {
         })
     }
 
+    pub(crate) fn enable_decisions(&self) {
+        self.state.lock().decisions = Some(Box::new(decision::Decisions::Idle));
+    }
+
     pub(crate) fn snapshot(&self) -> ReconnectDiagnostics {
-        self.state.lock().snapshot(now())
+        self.state.lock().snapshot(Instant::now())
     }
 
     pub(crate) fn diagnostic_snapshot(&self) -> ReconnectDiagnostics {
@@ -394,7 +416,7 @@ impl Controller {
     }
 
     pub(crate) fn start(&self) -> Result<RetryStep> {
-        self.state.lock().start(now())
+        self.state.lock().start(Instant::now())
     }
 
     /// Only the disconnected driver can be sleeping on the schedule.
@@ -416,15 +438,30 @@ impl Controller {
     }
 
     pub(crate) fn connected(&self) {
-        self.state.lock().connected(now());
+        self.state.lock().connected(Instant::now());
     }
 
     pub(crate) fn connection_ended(&self) {
-        self.state.lock().connection_ended(now());
+        self.state.lock().connection_ended(Instant::now());
     }
 
     pub(crate) fn failed(&self, error: Error) {
-        self.state.lock().failed(error, now(), |base| {
+        let eligible = error.retryable();
+        self.record_failure(error, eligible);
+    }
+
+    // An established redirect consumes a cycle but is already authorized
+    // by the native redirect policy. Preserve its diagnostic metadata.
+    pub(crate) fn redirected(&self, error: Error) {
+        self.record_failure(error, false);
+    }
+
+    fn record_failure(&self, error: Error, eligible: bool) {
+        let mut state = self.state.lock();
+        if eligible && let Some(decisions) = state.decisions.as_deref_mut() {
+            *decisions = decision::Decisions::Needed;
+        }
+        state.failed(error, Instant::now(), |base| {
             let nanos = self.random.lock().u128(0..=base.as_nanos());
             Duration::new(
                 u64::try_from(nanos / 1_000_000_000).expect("sample is bounded by Duration"),
@@ -434,12 +471,12 @@ impl Controller {
     }
 
     pub(crate) fn refresh(&self) {
-        self.state.lock().refresh(now());
+        self.state.lock().refresh(Instant::now());
     }
 
     pub(crate) fn terminate(&self, failure: Option<&Error>) {
         let mut state = self.state.lock();
-        state.refresh(now());
+        state.refresh(Instant::now());
         state.phase = ReconnectPhase::Stopped;
         state.paused = false;
         state.requested = false;
@@ -453,10 +490,17 @@ impl Controller {
             Some(_) => ReconnectStopReason::TerminalFailure,
         };
         if let Some(error) = failure
-            && error.code() != ErrorCode::ReconnectExhausted
+            && !matches!(
+                error.code(),
+                ErrorCode::ReconnectExhausted
+                    | ErrorCode::RetryStopped
+                    | ErrorCode::RetryDecisionAbandoned
+                    | ErrorCode::RetryDecisionTimeout
+            )
         {
             state.last = Some(error.diagnostic_copy());
         }
+        state.decisions = None;
     }
 
     pub(crate) async fn stability(&self) {

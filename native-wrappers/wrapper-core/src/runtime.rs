@@ -851,6 +851,9 @@ impl NativeClient {
         install_boundary_panic_hook();
         config.validate()?;
         let reconnect = crate::reconnect::Controller::new(config.common.reconnect.clone());
+        if config.common.retry_decision.is_some() {
+            reconnect.enable_decisions();
+        }
         config.common.password = config
             .common
             .password
@@ -1040,7 +1043,7 @@ pub struct DriverContext {
 }
 
 pub struct ShutdownInputs<'a> {
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
     completion_rx: &'a Receiver<CompletionRegistration>,
     diagnostics_rx: &'a Receiver<DiagnosticsRequest>,
 }
@@ -1048,7 +1051,7 @@ pub struct ShutdownInputs<'a> {
 pub enum RetryReady {
     Poll,
     Recovery,
-    /// Expired ordered shutdown must be polled for native terminal cleanup only.
+    /// Expired or resolved ordered shutdown permits only native terminal cleanup.
     #[cfg(feature = "ordered-shutdown")]
     Cleanup,
     Terminal(TerminalStatus),
@@ -1076,6 +1079,14 @@ pub async fn wait_reconnect(
         tokio::pin!(progress);
         progress.as_mut().enable();
         let due = match shared.reconnect_step() {
+            Ok(RetryStep::Decide) => {
+                configuration
+                    .retry_decision
+                    .as_ref()
+                    .expect("registered decision")
+                    .dispatch(shared);
+                continue;
+            }
             Ok(RetryStep::Poll) => return RetryReady::Poll,
             Ok(RetryStep::Recovery) => return RetryReady::Recovery,
             #[cfg(feature = "ordered-shutdown")]
@@ -1129,7 +1140,7 @@ pub async fn wait_reconnect(
 
 impl<'a> ShutdownInputs<'a> {
     pub(crate) const fn new(
-        shared: &'a Shared,
+        shared: &'a Arc<Shared>,
         completion_rx: &'a Receiver<CompletionRegistration>,
         diagnostics_rx: &'a Receiver<DiagnosticsRequest>,
     ) -> Self {

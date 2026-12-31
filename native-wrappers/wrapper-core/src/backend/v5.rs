@@ -1099,7 +1099,7 @@ pub async fn run(driver: Box<Driver>, context: DriverContext) -> TerminalStatus 
                         shared.reconnect.connected();
                     }
                     if was_connected && !connected {
-                        shared.reconnect.failed(shared.contextualize(Error::new(
+                        shared.reconnect.redirected(shared.contextualize(Error::new(
                             ErrorKind::Network,
                             "connection redirected",
                         )));

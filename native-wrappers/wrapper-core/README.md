@@ -737,7 +737,7 @@ redirect behavior.
 On either policy, `ClientHandle::pause_reconnect()` holds automatic retries.
 The initial connection and any active native poll continue. Use
 `resume_reconnect()` to honor the original deadline or
-`request_reconnect_attempt()` to advance one waiting cycle immediately while
+`request_reconnect_attempt()` to skip ordinary backoff for one waiting cycle while
 preserving the pause setting. Read that setting with `reconnect_paused()`.
 These synchronous methods serialize with cycle start and close admission.
 Only one request can be pending. A later pause or resume supersedes it.
@@ -745,6 +745,34 @@ The driver debits retries only at cycle start and still enforces terminal
 errors, exhaustion and shutdown deadlines. Resume before an untimed ordered
 close if draining may require a reconnect. See the
 [scheduling contract](../c/README.md#scheduling-reconnects) for race semantics.
+
+### Asynchronous retry decisions
+
+Set `CommonConfig::retry_decision` to `Some(RetryDecisionConfig { timeout,
+decide })` alongside classified reconnect. The nonzero timeout starts at
+dispatch. The callback receives a scalar `RetryContext` and an
+`Arc<RetryResponder>`. It may call nonblocking scheduling and observation
+methods reentrantly. Complete inline or move the responder to another task
+and return promptly so other clients on the worker can progress. Shared
+registrations must tolerate concurrent invocations from different clients.
+
+Call `complete` with `RetryDecision::Stop`, `Retry` to keep the current schedule,
+or `Delay(duration)` to impose an additional minimum from reply time.
+Dispatch, replies, abandonment and retry scheduling use `std::time::Instant`,
+independent of the caller's Tokio clock. A payload owner released during
+publish rejection can complete or drop a responder without waiting for
+command admission.
+
+A one-shot request can skip pause and ordinary backoff only. Approval cannot
+override native reconciliation, redirect policy, shutdown deadlines or the
+retry budget. The responder holds a weak client reference. Taking sole ownership
+with `Arc::into_inner` preserves the same reply slot. Stale or duplicate
+replies return `InvalidState`, including replies during terminal checkpoint
+cleanup after ordered shutdown resolves. Dropping the last unanswered
+responder, timing out or explicitly stopping terminates the driver with a
+distinct nonretryable error. A panic follows the driver panic boundary. See the
+[decision contract](../c/README.md#asynchronous-retry-decisions) for lifecycle
+and timing details.
 
 ## Structured diagnostics
 

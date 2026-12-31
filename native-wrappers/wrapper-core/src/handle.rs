@@ -323,12 +323,6 @@ impl Shared {
         self.shutdown.wait_ordered_abort().await;
     }
     #[cfg(feature = "ordered-shutdown")]
-    pub(crate) fn ordered_deadline_expired(&self) -> bool {
-        self.shutdown
-            .ordered_deadline()
-            .is_some_and(|deadline| deadline <= std::time::Instant::now())
-    }
-    #[cfg(feature = "ordered-shutdown")]
     pub(crate) async fn wait_ordered_deadline(&self) {
         self.shutdown.wait_ordered_deadline().await;
     }
@@ -446,6 +440,10 @@ impl Shared {
         }
     }
 
+    pub(crate) fn retry_reply_allowed(&self) -> bool {
+        self.shutdown.retry_reply_allowed(|| self.recovering())
+    }
+
     // One transaction with shutdown, recovery and host commands. No caller can
     // pause between the readiness check and the debit for starting a cycle.
     pub(crate) fn reconnect_step(&self) -> Result<RetryStep> {
@@ -483,7 +481,7 @@ impl Shared {
         }
         // Native deadline/checkpoint cleanup precedes exhaustion and pause.
         #[cfg(feature = "ordered-shutdown")]
-        if self.ordered_deadline_expired() {
+        if self.shutdown.ordered_cleanup_required() {
             return Ok(RetryStep::Cleanup);
         }
         self.reconnect.start()
@@ -827,6 +825,7 @@ impl ClientHandle {
     }
 
     /// Advance one waiting retry past pause and backoff, preserving the pause setting.
+    /// A pending retry decision or a host minimum delay still applies.
     /// Acceptance does not guarantee a connection. Shutdown and retry limits still apply.
     ///
     /// # Errors
@@ -1414,6 +1413,66 @@ fn reconnect_rechecks_committed_immediate_close_before_recovery_after_wakeup() {
         // Model wait_reconnect winning the receive before rechecking the gate.
         immediate_rx.try_recv().unwrap();
         assert_eq!(shared.reconnect_step().unwrap(), RetryStep::Close);
+        assert_eq!(handle.reconnect_diagnostics().cycles_started, 1);
+    }
+}
+
+#[test]
+fn retry_responses_check_committed_limits_before_the_driver_wakes() {
+    use crate::ErrorCode;
+
+    for close in [false, true] {
+        let config = crate::ClientConfig::v5("race", "localhost", 1883);
+        let (client, driver) = crate::backend::build(config).unwrap();
+        let (operations, _receivers) = OperationRegistry::new(1);
+        let (immediate_tx, _immediate_rx) = flume::unbounded();
+        let (panic_tx, _panic_rx) = flume::unbounded();
+        let shared = Shared::new(
+            (client, driver.recovery_gate()),
+            AcknowledgementCoordinator::new(1, operations.clone()),
+            ConnectionHandle::new(),
+            operations.clone(),
+            ShutdownCoordinator::new(operations, immediate_tx),
+            panic_tx,
+            crate::reconnect::Controller::new(crate::ReconnectPolicy::Classified(
+                crate::ReconnectConfig::default(),
+            )),
+        );
+        shared.reconnect.enable_decisions();
+        let handle = ClientHandle::new(shared.clone());
+        assert_eq!(shared.reconnect_step().unwrap(), RetryStep::Poll);
+        shared
+            .reconnect
+            .failed(shared.contextualize(Error::new(ErrorKind::Network, "offline")));
+        assert_eq!(shared.reconnect_step().unwrap(), RetryStep::Decide);
+        let (tx, rx) = flume::bounded(1);
+        let callback = crate::RetryDecisionConfig {
+            timeout: Duration::from_secs(1),
+            decide: Arc::new(move |_, reply| tx.send(reply).unwrap()),
+        };
+        callback.dispatch(&shared);
+        let reply = rx.try_recv().unwrap();
+        handle.request_reconnect_attempt().unwrap();
+        if close {
+            handle.try_admit(Command::ImmediateDisconnect).unwrap();
+        } else {
+            shared.reconnect.expire_pending_decision();
+        }
+        assert_eq!(
+            reply
+                .complete(crate::RetryDecision::Retry)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidState
+        );
+        if close {
+            assert_eq!(shared.reconnect_step().unwrap(), RetryStep::Close);
+        } else {
+            assert_eq!(
+                shared.reconnect_step().unwrap_err().code(),
+                ErrorCode::RetryDecisionTimeout
+            );
+        }
         assert_eq!(handle.reconnect_diagnostics().cycles_started, 1);
     }
 }
