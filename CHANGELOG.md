@@ -11,8 +11,6 @@
 
 ## [rumqttc-next 0.35.1-alpha-1] - 31-12-2026
 
-## [Unreleased]
-
 ### Fixed
 
 - MQTT 5 clients now decode all Subscription Identifiers in incoming PUBLISH
