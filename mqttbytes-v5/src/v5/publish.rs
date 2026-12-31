@@ -251,6 +251,24 @@ mod test {
     }
 
     #[test]
+    fn repeated_subscription_identifiers_preserve_the_payload_boundary() {
+        let mut frame = BytesMut::from(
+            &[
+                0x30, 13, 0, 1, b'a', // QoS 0 PUBLISH on topic a
+                7,    // property length
+                0x0b, 1, 0x0b, 0x80, 1, 0x0b, 3, // identifiers 1, 128, 3
+                0x0b, 4, // payload that looks like another identifier
+            ][..],
+        );
+        let Packet::Publish(publish) = Packet::read(&mut frame, Some(1024)).unwrap() else {
+            panic!("expected PUBLISH");
+        };
+        let properties = publish.properties.unwrap();
+        assert_eq!(properties.subscription_identifiers, vec![1, 128, 3]);
+        assert_eq!(publish.payload.as_ref(), &[0x0b, 4]);
+    }
+
+    #[test]
     fn length_calculation() {
         let mut dummy_bytes = BytesMut::new();
         // Use user_properties to pad the size to exceed ~128 bytes to make the
