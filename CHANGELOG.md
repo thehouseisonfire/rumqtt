@@ -1,11 +1,10 @@
 ## [Unreleased]
 
-### Added
-### Changed
-### Deprecated
-### Removed
 ### Fixed
-### Security
+
+- MQTT 5 clients now decode all Subscription Identifiers in incoming PUBLISH
+  packets. When multiple subscriptions matched, the decoder could treat
+  trailing properties as part of the payload.
 
 ---
 
