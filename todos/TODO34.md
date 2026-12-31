@@ -1,35 +1,25 @@
-# C Wrapper Reconnect Policy and Attempt Control
+# C Wrapper Reconnect Policy
+
+Status: complete (core policy for MQTT v4 and v5).
 
 ## Goal
 
 Let C applications configure reconnect timing and retry budgets without
 replacing the native MQTT event loop or manually reconstructing clients after
-every transport failure. Deliver the core policy first; custom decisions and
-host scheduling controls are follow-up work.
+every transport failure.
 
-## Current foundation and feasibility
+## Implementation
 
-Rust consumers control when they next call `EventLoop::poll`. Wrapper-core's
-`backend/v4.rs` and `backend/v5.rs` own polling and choose reconnect internally.
-[TODO20.md](TODO20.md) already proposes application-facing reconnect policy;
-share its vocabulary and any reusable native implementation that lands.
-
-Before the core policy, drivers generally polled again immediately after connection errors.
-Their terminal checks do not consistently follow the exposed `retryable` flag.
-The legacy error mapping is insufficient as a reconnect classifier: missed
-PING responses and some state-level I/O failures fall under `Protocol`, while
-broker refusal reasons are uniformly marked nonretryable.
-
-This is feasible as shared wrapper-core policy around connection establishment,
-with protocol-specific error adapters. It must not become another packet
-scheduler, replay engine, or protocol retry path. Keep direct Rust
-`EventLoop::poll` policy ownership intact.
+Wrapper-core implements the application-facing policy described in
+[TODO20.md](TODO20.md) for wrapper-owned drivers. Both backends share retry
+timing and budgets and classify native errors by protocol. Native clients
+retain ownership of MQTT recovery. Direct Rust callers still control when
+they call `EventLoop::poll`.
 
 ## Core policy: first release
 
-Implemented in wrapper-core and the additive C API. Legacy remains the
-unconfigured default; Python/JavaScript retain their existing public controls.
-Live updates, custom callbacks, and host scheduling remain separate follow-ups.
+The additive C API exposes the policy at startup. Legacy remains the
+unconfigured default. Python and JavaScript retain their existing public controls.
 
 - [x] Add one owned reconnect configuration for both protocols, with initial
   delay, maximum delay, multiplier, documented jitter distribution, finite or
@@ -109,28 +99,6 @@ Live updates, custom callbacks, and host scheduling remain separate follow-ups.
   full feature to deliver the core policy. Define whether configuration changes
   affect counters; they must not silently reset a spent budget.
 
-## Optional follow-up: custom decisions and host scheduling
-
-- [ ] Add an owned asynchronous decision registration only after demonstrating
-  a use case beyond the core configuration. Provide typed sanitized failure
-  context and attempt information, bounded decision time, cancellation, stale
-  response rejection, exactly-once owner cleanup, and documented reentrancy.
-  Host callbacks must return promptly and must not block shared runtime workers.
-- [ ] Decisions may stop, delay, or retry only eligible failures. They cannot
-  override mandatory terminal errors, a spent budget, total deadlines, shutdown,
-  or native session/redirect reconciliation. Define timeout and abandonment
-  behavior explicitly, with no implicit unlimited retry fallback.
-- [ ] Add pause-next-attempt, resume, and request-attempt as serialized commands.
-  Pause gates future cycles without cancelling an attempt already underway or
-  pausing a healthy connection's keepalive, ACK, or AUTH processing. Resume
-  removes the gate and honors the existing backoff deadline; request-attempt
-  advances one eligible cycle, bypassing pause/backoff only as explicitly
-  requested. Neither command resets or bypasses budgets or terminal decisions.
-- [ ] Keep admission bounded while paused, keep absolute total deadlines active,
-  and make commands rejected after terminal shutdown observable. If cancellation
-  of an active attempt is later required, specify it as a separate transition
-  that preserves native cleanup rather than overloading pause.
-
 ## Verification and completion
 
 - [x] Verify backoff bounds, jitter, budgets, stable reset, and cancellation
@@ -145,9 +113,6 @@ Live updates, custom callbacks, and host scheduling remain separate follow-ups.
   cycle budget and retained native redirect limits.
 - [x] Demonstrate independent policies for multiple clients sharing a runtime.
   A client waiting in backoff must not stall another client's MQTT progress.
-- [ ] For each optional follow-up, cover decision timeout/abandonment, stale and
-  reentrant responses, owner release, pause/resume/request races, active-attempt
-  behavior, shutdown while paused, and inability to override terminal limits.
 - [x] Update C header/exports, README, retry example, `PARITY.md`, and root
   `CHANGELOG.md`; cross-reference the shared policy work in TODO20.
 
@@ -159,7 +124,9 @@ Behavioral coverage lives in `wrapper-core/tests/reconnect_policy.rs` and
 `c/tests/native/native_reconnect.c` under `native-wrappers/`, alongside the
 deterministic engine and classifier unit tests.
 
-The core is complete when reconnect timing, eligibility, budgets, and terminal
-consequences are configurable and observable without application ownership of
-MQTT recovery state. Optional callbacks and scheduling controls have separate
-completion criteria and do not block that release.
+## Optional follow-ups
+
+Each extension has its own verification criteria and can ship independently.
+
+- [TODO53.md](TODO53.md) covers pause, resume, and requesting one reconnect attempt.
+- [TODO54.md](TODO54.md) covers asynchronous retry decisions and callback ownership.

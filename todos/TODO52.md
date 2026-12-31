@@ -98,9 +98,9 @@ Preserve the following boundaries when recording the remaining differences:
 
 - Caller-driven pumping and runtime injection remain the conditional extension
   in [TODO33.md](TODO33.md); readiness notification does not establish either.
-- Custom retry decisions and pause/resume/request-attempt already have a scoped
-  follow-up in [TODO34.md](TODO34.md). Do not duplicate it or expose mutable
-  event-loop state to obtain application scheduling control.
+- [TODO53.md](TODO53.md) covers reconnect scheduling commands and
+  [TODO54.md](TODO54.md) covers custom retry decisions. Keep mutable event-loop
+  state private when exposing these controls.
 - Session abandonment uses [TODO36.md](TODO36.md); live options updates stay
   within [TODO35.md](TODO35.md). Public Rust fields alone are not evidence that
   arbitrary mutation preserves derived protocol state.
