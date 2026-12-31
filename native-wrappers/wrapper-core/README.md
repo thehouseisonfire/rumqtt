@@ -732,7 +732,19 @@ expired total deadline during backoff. MQTT 5 buffered events, handshake
 redirects and SRV candidate fallback do not spend additional cycle retries.
 See the [C contract and classification table](../c/README.md#reconnect-policy)
 for exact budgets, jitter, deadline scopes, legacy metadata differences and
-redirect behavior. Custom decisions and host scheduling are deferred.
+redirect behavior.
+
+On either policy, `ClientHandle::pause_reconnect()` holds automatic retries.
+The initial connection and any active native poll continue. Use
+`resume_reconnect()` to honor the original deadline or
+`request_reconnect_attempt()` to advance one waiting cycle immediately while
+preserving the pause setting. Read that setting with `reconnect_paused()`.
+These synchronous methods serialize with cycle start and close admission.
+Only one request can be pending. A later pause or resume supersedes it.
+The driver debits retries only at cycle start and still enforces terminal
+errors, exhaustion and shutdown deadlines. Resume before an untimed ordered
+close if draining may require a reconnect. See the
+[scheduling contract](../c/README.md#scheduling-reconnects) for race semantics.
 
 ## Structured diagnostics
 

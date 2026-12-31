@@ -2200,6 +2200,22 @@ RUMQTTC_API rumqttc_status_t rumqttc_config_set_reconnect_policy(rumqttc_config_
                                                                rumqttc_error_t **error_out);
 RUMQTTC_API rumqttc_status_t rumqttc_config_clear_reconnect_policy(rumqttc_config_t *config,
                                                                  rumqttc_error_t **error_out);
+/* Synchronous scheduling commands for either retry policy. OK means accepted.
+ * Pause holds future retries only. Resume keeps the original backoff deadline.
+ * Either supersedes a pending request. A request skips pause and delay for one
+ * waiting retry, preserves pause, and consumes normal budget at cycle start.
+ * INVALID_STATE on closing/stopped/exhausted clients, or for requests without
+ * a waiting retry or with a request already pending. No command cancels a poll.
+ * The pause query requires paused_out and writes 0 on failure. */
+RUMQTTC_API rumqttc_status_t rumqttc_client_pause_reconnect(rumqttc_client_t *client,
+                                                          rumqttc_error_t **error_out);
+RUMQTTC_API rumqttc_status_t rumqttc_client_resume_reconnect(rumqttc_client_t *client,
+                                                           rumqttc_error_t **error_out);
+RUMQTTC_API rumqttc_status_t rumqttc_client_request_reconnect_attempt(rumqttc_client_t *client,
+                                                                    rumqttc_error_t **error_out);
+RUMQTTC_API rumqttc_status_t rumqttc_client_reconnect_paused(rumqttc_client_t *client,
+                                                           uint8_t *paused_out,
+                                                           rumqttc_error_t **error_out);
 RUMQTTC_API rumqttc_status_t rumqttc_client_reconnect_diagnostics(rumqttc_client_t *client,
                                                                rumqttc_reconnect_diagnostics_t *out,
                                                                rumqttc_error_t **error_out);

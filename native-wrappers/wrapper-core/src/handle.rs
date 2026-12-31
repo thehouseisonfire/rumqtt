@@ -7,6 +7,7 @@ use flume::Sender;
 use crate::acknowledgement::{AckReservation, AcknowledgementCoordinator};
 use crate::backend::{AckKey, BackendClient, PreparedAck};
 use crate::operations::OperationRegistry;
+use crate::reconnect::{ReconnectPhase, RetryStep, ScheduleCommand};
 use crate::shutdown::{ClosedOutcome, ImmediateAdmission, PollErrorAction, ShutdownCoordinator};
 use crate::validation::protocol_option_error;
 use crate::{
@@ -445,15 +446,47 @@ impl Shared {
         }
     }
 
-    pub(crate) fn reconnect_action(&self, initial_cycle: bool) -> PollErrorAction {
-        // Shutdown admission holds this gate from the lifecycle transition through request and
-        // completion registration. Waiting here prevents the driver from observing a transient
-        // `Closing` state whose admission may still restore `Running`.
-        let _admission_guard = self.admission_gate.lock();
-        if self.recovering() && self.require_running().is_err() {
-            return PollErrorAction::CompleteImmediateClose;
+    // One transaction with shutdown, recovery and host commands. No caller can
+    // pause between the readiness check and the debit for starting a cycle.
+    pub(crate) fn reconnect_step(&self) -> Result<RetryStep> {
+        let _guard = self.admission_gate.lock();
+        // The retry wait may already have consumed the immediate-close signal.
+        // Starting recovery now could leave a checkpoint clear without a wakeup.
+        if self.immediate_shutdown_requested() {
+            return Ok(RetryStep::Close);
         }
-        self.shutdown.reconnect_action(initial_cycle)
+        if self.recovery_phase_locked() == Some(crate::RecoveryPhase::Quiescing) {
+            return Ok(RetryStep::Recovery);
+        }
+        let phase = self.reconnect.phase();
+        // Buffered AUTH/redirect events belong to a cycle already in progress.
+        if phase == ReconnectPhase::Attempting {
+            return Ok(RetryStep::Poll);
+        }
+        if self.recovering() && self.require_running().is_err() {
+            return Ok(RetryStep::Close);
+        }
+        match self
+            .shutdown
+            .reconnect_action(phase == ReconnectPhase::Initial)
+        {
+            PollErrorAction::CompleteImmediateClose => return Ok(RetryStep::Close),
+            PollErrorAction::Fail => {
+                return Err(self.reconnect.snapshot().last_failure.unwrap_or_else(|| {
+                    Error::new(
+                        ErrorKind::Shutdown,
+                        "client closed before connection establishment",
+                    )
+                }));
+            }
+            PollErrorAction::Reconnect => {}
+        }
+        // Native deadline/checkpoint cleanup precedes exhaustion and pause.
+        #[cfg(feature = "ordered-shutdown")]
+        if self.ordered_deadline_expired() {
+            return Ok(RetryStep::Cleanup);
+        }
+        self.reconnect.start()
     }
 
     pub(crate) fn should_drain_admitted_work(&self) -> bool {
@@ -493,6 +526,9 @@ impl Shared {
         // Admission publishes the native latch, observer and operation ID as one transaction.
         // The driver must not interpret the latch until that publication finishes.
         let _guard = self.admission_gate.lock();
+        self.recovery_phase_locked()
+    }
+    fn recovery_phase_locked(&self) -> Option<crate::RecoveryPhase> {
         self.recovery
             .observation()
             .map(|observation| observation.snapshot().phase)
@@ -756,6 +792,53 @@ impl ClientHandle {
     #[must_use]
     pub fn reconnect_diagnostics(&self) -> crate::ReconnectDiagnostics {
         self.shared.reconnect.snapshot()
+    }
+
+    fn schedule_reconnect(&self, command: ScheduleCommand) -> Result<()> {
+        let shared = &self.shared;
+        let wake = {
+            let _guard = shared.admission_gate.lock();
+            shared
+                .require_running()
+                .and_then(|()| shared.reconnect.schedule(command))
+                .map_err(|error| shared.contextualize(error))?
+        };
+        if wake {
+            shared.notify_progress();
+        }
+        Ok(())
+    }
+
+    /// Hold all future retries, clearing any unconsumed one-shot request.
+    /// The initial cycle, active attempts and established connections continue.
+    ///
+    /// # Errors
+    /// Returns an error if shutdown has started or the policy has stopped or exhausted its budget.
+    pub fn pause_reconnect(&self) -> Result<()> {
+        self.schedule_reconnect(ScheduleCommand::Pause)
+    }
+
+    /// Restore automatic retries at the original deadline, clearing any pending request.
+    ///
+    /// # Errors
+    /// Returns an error if shutdown has started or the policy has stopped or exhausted its budget.
+    pub fn resume_reconnect(&self) -> Result<()> {
+        self.schedule_reconnect(ScheduleCommand::Resume)
+    }
+
+    /// Advance one waiting retry past pause and backoff, preserving the pause setting.
+    /// Acceptance does not guarantee a connection. Shutdown and retry limits still apply.
+    ///
+    /// # Errors
+    /// Requires a running client with an eligible waiting retry and no pending request.
+    pub fn request_reconnect_attempt(&self) -> Result<()> {
+        self.schedule_reconnect(ScheduleCommand::RequestAttempt)
+    }
+
+    /// Whether automatic retries are paused, including during a one-shot attempt.
+    #[must_use]
+    pub fn reconnect_paused(&self) -> bool {
+        self.shared.reconnect.paused()
     }
 
     pub(crate) fn has_ordered_close(&self) -> bool {
@@ -1296,6 +1379,43 @@ impl ClientHandle {
 pub fn duration_to_u16(duration: Duration, name: &str) -> Result<u16> {
     u16::try_from(duration.as_secs())
         .map_err(|_| Error::configuration(format!("{name} exceeds u16 seconds")))
+}
+
+#[test]
+fn reconnect_rechecks_committed_immediate_close_before_recovery_after_wakeup() {
+    for config in [
+        crate::ClientConfig::v4("recovery", "localhost", 1883),
+        crate::ClientConfig::v5("recovery", "localhost", 1883),
+    ] {
+        let (client, driver) = crate::backend::build(config).unwrap();
+        let (operations, _receivers) = OperationRegistry::new(1);
+        let (immediate_tx, immediate_rx) = flume::unbounded();
+        let (panic_tx, _panic_rx) = flume::unbounded();
+        let shared = Shared::new(
+            (client, driver.recovery_gate()),
+            AcknowledgementCoordinator::new(1, operations.clone()),
+            ConnectionHandle::new(),
+            operations.clone(),
+            ShutdownCoordinator::new(operations, immediate_tx),
+            panic_tx,
+            crate::reconnect::Controller::new(crate::ReconnectPolicy::Legacy),
+        );
+        let handle = ClientHandle::new(shared.clone());
+        assert_eq!(shared.reconnect_step().unwrap(), RetryStep::Poll);
+        handle.pause_reconnect().unwrap();
+        shared
+            .reconnect
+            .failed(Error::new(ErrorKind::Network, "offline"));
+        assert_eq!(shared.reconnect_step().unwrap(), RetryStep::Wait(None));
+
+        handle.try_admit(Command::RecoverSession).unwrap();
+        assert!(shared.recovery_cleanup_pending());
+        handle.try_admit(Command::ImmediateDisconnect).unwrap();
+        // Model wait_reconnect winning the receive before rechecking the gate.
+        immediate_rx.try_recv().unwrap();
+        assert_eq!(shared.reconnect_step().unwrap(), RetryStep::Close);
+        assert_eq!(handle.reconnect_diagnostics().cycles_started, 1);
+    }
 }
 
 #[cfg(test)]

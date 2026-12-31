@@ -154,7 +154,27 @@ pub struct ReconnectExhaustion {
     pub last_failure: Option<Error>,
 }
 
+#[derive(Clone, Copy)]
+pub enum ScheduleCommand {
+    Pause,
+    Resume,
+    RequestAttempt,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RetryStep {
+    Poll,
+    Recovery,
+    #[cfg(feature = "ordered-shutdown")]
+    Cleanup,
+    Close,
+    // No timer while paused. The absolute deadline stays in State.
+    Wait(Option<Instant>),
+}
+
 struct State {
+    paused: bool,
+    requested: bool,
     policy: ReconnectPolicy,
     phase: ReconnectPhase,
     cycles: u64,
@@ -174,6 +194,8 @@ impl State {
             ReconnectPolicy::Classified(config) => config.initial_delay,
         };
         Self {
+            paused: false,
+            requested: false,
             policy,
             phase: ReconnectPhase::Initial,
             cycles: 0,
@@ -198,32 +220,72 @@ impl State {
         }
     }
 
-    fn start(&mut self, now: Instant) -> Result<()> {
+    const fn budget_spent(&self) -> bool {
+        match &self.policy {
+            ReconnectPolicy::Legacy => false,
+            ReconnectPolicy::Classified(config) => {
+                self.cycles > 0
+                    && matches!(config.budget, RetryBudget::Limited(limit) if self.retries >= limit)
+            }
+        }
+    }
+
+    fn schedule(&mut self, command: ScheduleCommand) -> Result<()> {
+        let invalid = |message| {
+            Error::new(ErrorKind::Admission, message)
+                .with_code(ErrorCode::InvalidState)
+                .with_delivery(crate::DeliveryStatus::NotAdmitted)
+        };
+        if self.phase == ReconnectPhase::Stopped
+            || (self.phase == ReconnectPhase::Waiting && self.budget_spent())
+        {
+            return Err(invalid("reconnect policy stopped or exhausted"));
+        }
+        match command {
+            ScheduleCommand::Pause | ScheduleCommand::Resume => {
+                self.paused = matches!(command, ScheduleCommand::Pause);
+                self.requested = false;
+            }
+            ScheduleCommand::RequestAttempt => {
+                // Startup recovery can enter Waiting before the free initial cycle.
+                if self.cycles == 0 || self.phase != ReconnectPhase::Waiting || self.requested {
+                    return Err(invalid("no eligible retry is waiting"));
+                }
+                self.requested = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, now: Instant) -> Result<RetryStep> {
         self.refresh(now);
         if self.phase == ReconnectPhase::Attempting || self.phase == ReconnectPhase::Connected {
-            return Ok(());
+            return Ok(RetryStep::Poll);
         }
         if self.phase == ReconnectPhase::Stopped {
             return Err(Error::new(ErrorKind::Shutdown, "reconnect policy stopped"));
         }
         self.check_budget()?;
+        if self.cycles > 0 && !self.requested {
+            if self.paused {
+                return Ok(RetryStep::Wait(None));
+            }
+            if self.due.is_some_and(|due| due > now) {
+                return Ok(RetryStep::Wait(self.due));
+            }
+        }
         if self.cycles > 0 {
             self.retries = self.retries.saturating_add(1);
         }
+        self.requested = false;
         self.cycles = self.cycles.saturating_add(1);
         self.phase = ReconnectPhase::Attempting;
         self.due = None;
-        Ok(())
+        Ok(RetryStep::Poll)
     }
 
     fn check_budget(&mut self) -> Result<()> {
-        if self.cycles == 0 {
-            return Ok(());
-        }
-        if let ReconnectPolicy::Classified(config) = &self.policy
-            && let RetryBudget::Limited(limit) = config.budget
-            && self.retries >= limit
-        {
+        if self.budget_spent() {
             self.stop = ReconnectStopReason::Exhausted;
             self.phase = ReconnectPhase::Stopped;
             self.due = None;
@@ -327,12 +389,23 @@ impl Controller {
         matches!(self.state.lock().policy, ReconnectPolicy::Classified(_))
     }
 
-    pub(crate) fn start(&self) -> Result<()> {
+    pub(crate) fn phase(&self) -> ReconnectPhase {
+        self.state.lock().phase
+    }
+
+    pub(crate) fn start(&self) -> Result<RetryStep> {
         self.state.lock().start(now())
     }
 
-    pub(crate) fn check_budget(&self) -> Result<()> {
-        self.state.lock().check_budget()
+    /// Only the disconnected driver can be sleeping on the schedule.
+    pub(crate) fn schedule(&self, command: ScheduleCommand) -> Result<bool> {
+        let mut state = self.state.lock();
+        state.schedule(command)?;
+        Ok(state.phase == ReconnectPhase::Waiting)
+    }
+
+    pub(crate) fn paused(&self) -> bool {
+        self.state.lock().paused
     }
 
     pub(crate) fn abandoned(&self) {
@@ -368,6 +441,8 @@ impl Controller {
         let mut state = self.state.lock();
         state.refresh(now());
         state.phase = ReconnectPhase::Stopped;
+        state.paused = false;
+        state.requested = false;
         state.due = None;
         state.stable_at = None;
         state.stop = match failure {
@@ -437,6 +512,75 @@ mod tests {
                 ErrorCode::Network
             );
         }
+    }
+
+    #[test]
+    fn reconnect_request_during_startup_recovery_cannot_leak_into_the_first_retry() {
+        let controller = Controller::new(ReconnectPolicy::Legacy);
+        controller.schedule(ScheduleCommand::Pause).unwrap();
+        controller.abandoned();
+        assert_eq!(
+            controller
+                .schedule(ScheduleCommand::RequestAttempt)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidState
+        );
+        assert_eq!(controller.start().unwrap(), RetryStep::Poll);
+        controller.failed(failure());
+        assert_eq!(controller.start().unwrap(), RetryStep::Wait(None));
+        assert_eq!(controller.snapshot().cycles_started, 1);
+        controller
+            .schedule(ScheduleCommand::RequestAttempt)
+            .unwrap();
+        assert_eq!(controller.start().unwrap(), RetryStep::Poll);
+        assert_eq!(controller.snapshot().retries_since_reset, 1);
+    }
+
+    #[test]
+    fn commands_serialize_with_a_ready_timer_and_never_bank_retries() {
+        use ScheduleCommand::{Pause, RequestAttempt, Resume};
+        let now = Instant::now();
+        let mut state = policy(2);
+        state.schedule(Pause).unwrap();
+        assert!(state.schedule(RequestAttempt).is_err());
+        assert_eq!(state.start(now).unwrap(), RetryStep::Poll);
+        assert!(state.schedule(RequestAttempt).is_err());
+        state.failed(failure(), now, |base| base);
+        let due = now + Duration::from_millis(10);
+        assert_eq!(state.start(due).unwrap(), RetryStep::Wait(None));
+        state.schedule(RequestAttempt).unwrap();
+        assert!(state.schedule(RequestAttempt).is_err());
+        state.schedule(Pause).unwrap();
+        assert_eq!(state.start(due).unwrap(), RetryStep::Wait(None));
+        state.schedule(Resume).unwrap();
+        assert_eq!(state.start(due).unwrap(), RetryStep::Poll);
+        assert_eq!(state.retries, 1);
+        state.schedule(Pause).unwrap();
+        assert!(state.schedule(RequestAttempt).is_err());
+        state.failed(failure(), due, |base| base);
+        state.schedule(RequestAttempt).unwrap();
+        state.schedule(Resume).unwrap();
+        assert_eq!(
+            state.start(due).unwrap(),
+            RetryStep::Wait(Some(due + Duration::from_millis(20)))
+        );
+        state.schedule(Pause).unwrap();
+        state.schedule(RequestAttempt).unwrap();
+        assert_eq!(state.start(due).unwrap(), RetryStep::Poll);
+        assert!(state.paused);
+        assert_eq!(state.retries, 2);
+        state.failed(failure(), due, |base| base);
+        for command in [Pause, Resume, RequestAttempt] {
+            assert_eq!(
+                state.schedule(command).unwrap_err().code(),
+                ErrorCode::InvalidState
+            );
+        }
+        assert_eq!(
+            state.start(due).unwrap_err().code(),
+            ErrorCode::ReconnectExhausted
+        );
     }
 
     #[test]
@@ -514,7 +658,9 @@ mod tests {
                 Some(Duration::from_millis(if earned_reset { 10 } else { 20 }))
             );
             if earned_reset {
-                state.start(later).unwrap();
+                let due = later + Duration::from_millis(10);
+                assert_eq!(state.start(later).unwrap(), RetryStep::Wait(Some(due)));
+                assert_eq!(state.start(due).unwrap(), RetryStep::Poll);
                 assert_eq!(state.cycles, 3);
             } else {
                 assert_eq!(

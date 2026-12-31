@@ -20,6 +20,7 @@ use crate::operations::{
     complete_queued_diagnostics, drain_pending, fail_unfinished, resolve_pending,
 };
 
+use crate::reconnect::RetryStep;
 use crate::shutdown::{ClosedOutcome, ShutdownCoordinator};
 use crate::{
     AckMode, ClientConfig, Command, Completion, CompletionHandle, ConnectionHandle, DeliveryStatus,
@@ -1068,57 +1069,25 @@ pub async fn wait_reconnect(
 ) -> RetryReady {
     let shared = shutdown.shared;
     let configuration_rx = configuration.receiver.clone();
-    // An in-progress cycle can yield buffered AUTH/redirect events. It remains
-    // open across subsequent polls, without another budget debit or backoff.
-    if shared.recovery_cleanup_pending() {
-        return RetryReady::Recovery;
-    }
-    if shared.reconnect.snapshot().phase == crate::ReconnectPhase::Attempting {
-        return RetryReady::Poll;
-    }
-    let snapshot = shared.reconnect.snapshot();
-    let due = snapshot
-        .captured_at
-        .checked_add(snapshot.remaining_delay.unwrap_or_default());
     loop {
+        // Register before inspecting the schedule so a concurrent command
+        // cannot be lost between the admission lock and the wait.
         let progress = shared.shutdown_progress();
         tokio::pin!(progress);
         progress.as_mut().enable();
-        match shared.reconnect_action(snapshot.phase == crate::ReconnectPhase::Initial) {
-            crate::shutdown::PollErrorAction::CompleteImmediateClose => {
+        let due = match shared.reconnect_step() {
+            Ok(RetryStep::Poll) => return RetryReady::Poll,
+            Ok(RetryStep::Recovery) => return RetryReady::Recovery,
+            #[cfg(feature = "ordered-shutdown")]
+            Ok(RetryStep::Cleanup) => return RetryReady::Cleanup,
+            Ok(RetryStep::Close) => {
                 return RetryReady::Terminal(
                     finish_close(shutdown, configuration, diagnostics, pending, senders).await,
                 );
             }
-            crate::shutdown::PollErrorAction::Fail => {
-                let error = shared.reconnect.snapshot().last_failure.unwrap_or_else(|| {
-                    Error::new(
-                        ErrorKind::Shutdown,
-                        "client closed before connection establishment",
-                    )
-                });
-                return RetryReady::Terminal(TerminalStatus::Failed(error));
-            }
-            crate::shutdown::PollErrorAction::Reconnect => {}
-        }
-        if shared.recovery_cleanup_pending() {
-            return RetryReady::Recovery;
-        }
-        // Observe an expired fence before exhaustion, so native deadline/checkpoint
-        // processing stays authoritative. This branch must never establish a socket.
-        #[cfg(feature = "ordered-shutdown")]
-        if shared.ordered_deadline_expired() {
-            return RetryReady::Cleanup;
-        }
-        if let Err(error) = shared.reconnect.check_budget() {
-            return RetryReady::Terminal(TerminalStatus::Failed(error));
-        }
-        if due.is_none_or(|due| due <= tokio::time::Instant::now().into_std()) {
-            return match shared.reconnect.start() {
-                Ok(()) => RetryReady::Poll,
-                Err(error) => RetryReady::Terminal(TerminalStatus::Failed(error)),
-            };
-        }
+            Err(error) => return RetryReady::Terminal(TerminalStatus::Failed(error)),
+            Ok(RetryStep::Wait(due)) => due,
+        };
         tokio::select! {
             () = shared.recovery_changed() => {},
             () = &mut progress => {},
@@ -1146,7 +1115,13 @@ pub async fn wait_reconnect(
             result = pending.next(), if !pending.is_empty() => if let Some(result) = result {
                 resolve_pending(result, senders);
             },
-            () = tokio::time::sleep_until(due.expect("checked retry deadline").into()) => {},
+            () = async {
+                if let Some(deadline) = due {
+                    tokio::time::sleep_until(deadline.into()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {},
         }
         tokio::task::yield_now().await;
     }

@@ -109,6 +109,8 @@ static void recovery(rumqttc_protocol_t protocol) {
   rumqttc_event_destroy(event);
   CHECK(rumqttc_client_reconnect_diagnostics(client, &diagnostics, NULL));
   REQUIRE(diagnostics.cycles_started == 3 && diagnostics.retries_since_reset == 2);
+  CHECK(rumqttc_client_pause_reconnect(client, NULL));
+  REQUIRE(rumqttc_client_request_reconnect_attempt(client, NULL) == RUMQTTC_INVALID_STATE);
   CHECK(rumqttc_client_publish_tracked(client, native_string("reconnect"),
                                       native_bytes(payload, sizeof(payload) - 1),
                                       &publish, &completion, NULL));
@@ -116,6 +118,58 @@ static void recovery(rumqttc_protocol_t protocol) {
   native_close_destroy(client);
   CHECK(rumqttc_completion_wait_timeout_ms(completion, NATIVE_DEADLINE_MS, NULL));
   rumqttc_completion_destroy(completion);
+}
+
+static void scheduling(rumqttc_protocol_t protocol) {
+  rumqttc_reconnect_options_t options = RUMQTTC_RECONNECT_OPTIONS_INIT;
+  rumqttc_reconnect_diagnostics_t diagnostics = RUMQTTC_RECONNECT_DIAGNOSTICS_INIT;
+  rumqttc_error_t *error = NULL;
+  rumqttc_client_t *client;
+  uint8_t paused = 1;
+  options.initial_delay_ms = options.maximum_delay_ms = 30000;
+  options.jitter = RUMQTTC_RECONNECT_JITTER_NONE;
+  options.budget_kind = RUMQTTC_RECONNECT_BUDGET_FINITE;
+  options.retry_limit = 2;
+  client = start(protocol, "schedule", &options);
+  rumqttc_event_destroy(native_wait_event(client, RUMQTTC_EVENT_DISCONNECTED));
+
+  /* ERROR_OUT_FAILURE: rumqttc_client_reconnect_paused */
+  REQUIRE(rumqttc_client_reconnect_paused(NULL, &paused, NULL) == RUMQTTC_INVALID_ARGUMENT);
+  REQUIRE(paused == 0);
+  REQUIRE(rumqttc_client_reconnect_paused(client, NULL, NULL) == RUMQTTC_INVALID_ARGUMENT);
+  /* ERROR_OUT_SUCCESS: rumqttc_client_pause_reconnect */
+  CHECK(rumqttc_client_pause_reconnect(client, NULL));
+  /* ERROR_OUT_SUCCESS: rumqttc_client_reconnect_paused */
+  CHECK(rumqttc_client_reconnect_paused(client, &paused, NULL));
+  REQUIRE(paused == 1);
+  /* ERROR_OUT_SUCCESS: rumqttc_client_request_reconnect_attempt */
+  CHECK(rumqttc_client_request_reconnect_attempt(client, NULL));
+  rumqttc_event_destroy(native_wait_event(client, RUMQTTC_EVENT_DISCONNECTED));
+  CHECK(rumqttc_client_reconnect_paused(client, &paused, NULL));
+  REQUIRE(paused == 1);
+  /* ERROR_OUT_SUCCESS: rumqttc_client_resume_reconnect */
+  CHECK(rumqttc_client_resume_reconnect(client, NULL));
+  CHECK(rumqttc_client_reconnect_paused(client, &paused, NULL));
+  REQUIRE(paused == 0);
+  CHECK(rumqttc_client_reconnect_diagnostics(client, &diagnostics, NULL));
+  REQUIRE(diagnostics.cycles_started == 2 && diagnostics.retries_since_reset == 1);
+  REQUIRE(diagnostics.remaining_delay_at_capture_ms > 20000);
+  CHECK(rumqttc_client_request_reconnect_attempt(client, NULL));
+  rumqttc_event_destroy(native_wait_event(client, RUMQTTC_EVENT_DRIVER_TERMINATED));
+  CHECK(rumqttc_client_reconnect_diagnostics(client, &diagnostics, NULL));
+  REQUIRE(diagnostics.cycles_started == 3 && diagnostics.retries_since_reset == 2);
+  REQUIRE(diagnostics.stop_reason == RUMQTTC_RECONNECT_STOP_EXHAUSTED);
+
+  /* ERROR_OUT_FAILURE: rumqttc_client_pause_reconnect */
+  REQUIRE(rumqttc_client_pause_reconnect(client, NULL) == RUMQTTC_INVALID_STATE);
+  /* ERROR_OUT_FAILURE: rumqttc_client_resume_reconnect */
+  REQUIRE(rumqttc_client_resume_reconnect(client, NULL) == RUMQTTC_INVALID_STATE);
+  /* ERROR_OUT_FAILURE: rumqttc_client_request_reconnect_attempt */
+  REQUIRE(rumqttc_client_request_reconnect_attempt(client, NULL) == RUMQTTC_INVALID_STATE);
+  REQUIRE(rumqttc_client_request_reconnect_attempt(client, &error) == RUMQTTC_INVALID_STATE);
+  REQUIRE(error != NULL);
+  rumqttc_error_destroy(error);
+  CHECK(rumqttc_client_destroy_timeout_ms(client, NATIVE_DEADLINE_MS, NULL));
 }
 
 static void authentication(rumqttc_protocol_t protocol) {
@@ -136,6 +190,7 @@ int main(void) {
     backoff_close(protocol);
     recovery(protocol);
     authentication(protocol);
+    scheduling(protocol);
   }
   return 0;
 }

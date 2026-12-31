@@ -1647,8 +1647,46 @@ Admission remains bounded, and applications must continue draining events to
 avoid existing event-delivery overflow termination. MQTT replay and Session
 Present reconciliation remain native-owned.
 
-See the [retry example](examples/reconnect.c). Custom retry decisions and
-pause/resume/request-attempt commands remain follow-up work.
+See the [retry example](examples/reconnect.c) for startup configuration.
+
+### Scheduling reconnects
+
+Both policies support the following synchronous commands on a live client.
+For example, pause retries when the operating system reports a network outage.
+When connectivity returns, resume for normal backoff or request one immediate
+probe while keeping automatic retries paused.
+
+| C function | Effect |
+| --- | --- |
+| `rumqttc_client_pause_reconnect(client, &error)` | Hold future retries until resumed. |
+| `rumqttc_client_resume_reconnect(client, &error)` | Resume at the original deadline, immediately if it passed. |
+| `rumqttc_client_request_reconnect_attempt(client, &error)` | Skip pause and backoff for one waiting retry. |
+| `rumqttc_client_reconnect_paused(client, &paused, &error)` | Read the pause flag into a required `uint8_t`. |
+
+The initial connection, active attempts, and healthy MQTT traffic continue
+while paused. The flag survives a one-shot attempt and successful connection.
+Resume or driver termination clears it.
+
+Commands serialize with each other, shutdown admission, and the start of each
+cycle. `RUMQTTC_OK` confirms acceptance. Use events and reconnect diagnostics to
+observe the outcome. A cycle that has already started continues even if pause
+returns before the socket opens. Only one request can be pending. A later pause
+or resume clears an unconsumed request. Repeating either setting is safe.
+
+A request requires a waiting retry. Requests made during startup, an active
+attempt, a healthy connection, or with another request pending return
+`RUMQTTC_INVALID_STATE`. All three commands return that status after shutdown
+admission, terminal failure, or retry exhaustion. Each retry consumes its normal
+budget when it starts. A request never grants a free cycle, changes backoff
+growth, or bypasses native session recovery or MQTT 5 redirect rules.
+
+The diagnostics phase stays `WAITING` while a retry is held. Remaining delay
+describes the original timer and can reach zero while paused. Keep draining
+events. Admission remains bounded and diagnostics and completions stay available.
+Immediate and graceful close retain their usual behavior. Ordered close honors
+the pause and its absolute deadline still triggers native cleanup. Resume before
+admitting an untimed ordered close if recovery may be needed. Otherwise it can
+wait indefinitely until escalated to immediate close.
 
 ## Complete C examples
 

@@ -110,6 +110,62 @@ pub unsafe extern "C" fn rumqttc_config_clear_reconnect_policy(
     })
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rumqttc_client_pause_reconnect(
+    client: *mut rumqttc_client,
+    error_out: *mut *mut rumqttc_error,
+) -> u32 {
+    boundary(error_out, client, || {
+        unsafe { client_ref(client) }?
+            .handle
+            .pause_reconnect()
+            .map_err(|error| core_error(&error, None))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rumqttc_client_resume_reconnect(
+    client: *mut rumqttc_client,
+    error_out: *mut *mut rumqttc_error,
+) -> u32 {
+    boundary(error_out, client, || {
+        unsafe { client_ref(client) }?
+            .handle
+            .resume_reconnect()
+            .map_err(|error| core_error(&error, None))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rumqttc_client_request_reconnect_attempt(
+    client: *mut rumqttc_client,
+    error_out: *mut *mut rumqttc_error,
+) -> u32 {
+    boundary(error_out, client, || {
+        unsafe { client_ref(client) }?
+            .handle
+            .request_reconnect_attempt()
+            .map_err(|error| core_error(&error, None))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rumqttc_client_reconnect_paused(
+    client: *mut rumqttc_client,
+    paused_out: *mut u8,
+    error_out: *mut *mut rumqttc_error,
+) -> u32 {
+    unsafe { write_optional(paused_out, 0) };
+    boundary(error_out, client, || {
+        if paused_out.is_null() {
+            return Err(ErrorHandle::argument("reconnect pause output is NULL"));
+        }
+        let paused = unsafe { client_ref(client) }?.handle.reconnect_paused();
+        unsafe { *paused_out = u8::from(paused) };
+        Ok(())
+    })
+}
+
 fn milliseconds(value: Duration) -> u64 {
     u64::try_from(value.as_millis()).unwrap_or(u64::MAX)
 }

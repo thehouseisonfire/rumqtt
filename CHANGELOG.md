@@ -267,6 +267,14 @@
 
 ### Added
 
+- Wrapper-core and C clients can pause automatic reconnects, resume at the
+  original backoff deadline, request one waiting retry, and query the pause
+  setting. Both MQTT versions support these controls with either retry policy.
+  The initial connection, active attempts, retry budgets, and existing C record
+  layouts are unchanged. Immediate close takes precedence over pending session
+  recovery during a retry wait. Startup recovery cannot queue a one-shot retry
+  before the first connection cycle.
+
 - MQTT 5 clients and native wrappers can now defer redirect approval. Rust
   applications enable the optional `async-redirect` feature to use
   `RedirectPolicy::new_async`. Wrapper-core enables this feature and adds

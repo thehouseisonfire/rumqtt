@@ -880,6 +880,8 @@ fn deferred_reauthentication_survives_publish_and_keepalive_read_arbitration() {
         .try_admit(Command::Reauthenticate(None))
         .unwrap();
     entered_rx.recv_timeout(support::DEADLINE).unwrap();
+    // Pausing future retries must leave the suspended AUTH exchange and keepalive intact.
+    client.handle().pause_reconnect().unwrap();
     let publish = client
         .handle()
         .try_admit(Command::Publish(PublishCommand {
@@ -908,6 +910,8 @@ fn deferred_reauthentication_survives_publish_and_keepalive_read_arbitration() {
         &mut events,
         |event| matches!(event, WrapperEvent::ProtocolObservation(packet) if packet.kind() == PacketKind::PingResp),
     );
+    assert!(client.handle().reconnect_paused());
+    assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
     client.closer().close(support::DEADLINE).unwrap();
     broker.join();
 }

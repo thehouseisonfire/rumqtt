@@ -14,6 +14,7 @@ source = "\n".join(
     for name in (
         "error_out_contract.c",
         "native_logging.c",
+        "native_reconnect.c",
         "native_deferred_admission.c",
         "native_protocol_observations.c",
         "native_auth.c",

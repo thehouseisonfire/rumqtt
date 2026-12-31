@@ -5,7 +5,7 @@
     "Arbitrary Rust-object/provider injection, foreign channels, mutable native state and standalone codec/session editing are outside the managed C client contract.",
     "Bounded nonzero channels, finite publish accounting and MQTT 5 UTF-8 payload validation remain enforced.",
     "Python and JavaScript public API exposure is separate work.",
-    "Caller pumping, runtime injection, custom retry control and parked or planned extensions are not completion requirements."
+    "Caller pumping, runtime injection, custom retry decisions and parked or planned extensions are not completion requirements."
   ],
   "surfaces": [
     {
@@ -4135,10 +4135,14 @@
     {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::connection#method", "surface": "core", "kind": "method", "shape": "  fn connection (& self) -> ConnectionHandle", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
     {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::defer_admission#method", "surface": "core", "kind": "method", "shape": "  fn defer_admission (& self , reservation : crate :: PendingAdmissionReservation , command : Command ,) -> Result < crate :: PendingAdmissionHandle >", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
     {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::diagnostics_snapshot#method", "surface": "core", "kind": "method", "shape": "  fn diagnostics_snapshot (& self) -> crate :: ClientDiagnosticsSnapshot", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
+    {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::pause_reconnect#method", "surface": "core", "kind": "method", "shape": "  fn pause_reconnect (& self) -> Result < () >", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
     {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::pending_admission_snapshot#method", "surface": "core", "kind": "method", "shape": "  fn pending_admission_snapshot (& self) -> crate :: PendingAdmissionSnapshot", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
     {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::publish_budget_snapshot#method", "surface": "core", "kind": "method", "shape": "  fn publish_budget_snapshot (& self) -> Result < crate :: PublishBudgetSnapshot >", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
     {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::reconnect_diagnostics#method", "surface": "core", "kind": "method", "shape": "  fn reconnect_diagnostics (& self) -> crate :: ReconnectDiagnostics", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
+    {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::reconnect_paused#method", "surface": "core", "kind": "method", "shape": "  fn reconnect_paused (& self) -> bool", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
+    {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::request_reconnect_attempt#method", "surface": "core", "kind": "method", "shape": "  fn request_reconnect_attempt (& self) -> Result < () >", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
     {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::reserve_pending_admission#method", "surface": "core", "kind": "method", "shape": "  fn reserve_pending_admission (& self , bytes : usize ,) -> Result < crate :: PendingAdmissionReservation >", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
+    {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::resume_reconnect#method", "surface": "core", "kind": "method", "shape": "  fn resume_reconnect (& self) -> Result < () >", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
     {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::set_logging#method", "surface": "core", "kind": "method", "shape": "  fn set_logging (& self , registration : Option < crate :: LoggingRegistration >) -> Result < () >", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
     {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::state#method", "surface": "core", "kind": "method", "shape": "  fn state (& self) -> LifecycleState", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
     {"id": "core|rumqttc_wrapper_core::handle::ClientHandle::terminate_for_internal_panic#method", "surface": "core", "kind": "method", "shape": "  fn terminate_for_internal_panic (& self)", "conditions": [], "source": "native-wrappers/wrapper-core/src/handle.rs"},
@@ -5614,8 +5618,12 @@
     {"id": "c|rumqttc_c::ffi::reconnect::@use:super::rumqttc_completion#reexport", "surface": "c", "kind": "reexport", "shape": "use super::rumqttc_completion visibility=private", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
     {"id": "c|rumqttc_c::ffi::reconnect::@use:super::rumqttc_config#reexport", "surface": "c", "kind": "reexport", "shape": "use super::rumqttc_config visibility=private", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
     {"id": "c|rumqttc_c::ffi::reconnect::@use:super::rumqttc_error#reexport", "surface": "c", "kind": "reexport", "shape": "use super::rumqttc_error visibility=private", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
+    {"id": "c|rumqttc_c::ffi::reconnect::rumqttc_client_pause_reconnect#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_client_pause_reconnect (client : * mut rumqttc_client , error_out : * mut * mut rumqttc_error ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
     {"id": "c|rumqttc_c::ffi::reconnect::rumqttc_client_reconnect_diagnostics#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_client_reconnect_diagnostics (client : * mut rumqttc_client , out : * mut rumqttc_reconnect_diagnostics_t , error_out : * mut * mut rumqttc_error ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
     {"id": "c|rumqttc_c::ffi::reconnect::rumqttc_client_reconnect_last_error#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_client_reconnect_last_error (client : * mut rumqttc_client , out : * mut * mut rumqttc_error , error_out : * mut * mut rumqttc_error ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
+    {"id": "c|rumqttc_c::ffi::reconnect::rumqttc_client_reconnect_paused#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_client_reconnect_paused (client : * mut rumqttc_client , paused_out : * mut u8 , error_out : * mut * mut rumqttc_error ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
+    {"id": "c|rumqttc_c::ffi::reconnect::rumqttc_client_request_reconnect_attempt#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_client_request_reconnect_attempt (client : * mut rumqttc_client , error_out : * mut * mut rumqttc_error ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
+    {"id": "c|rumqttc_c::ffi::reconnect::rumqttc_client_resume_reconnect#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_client_resume_reconnect (client : * mut rumqttc_client , error_out : * mut * mut rumqttc_error ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
     {"id": "c|rumqttc_c::ffi::reconnect::rumqttc_completion_reconnect_diagnostics#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_completion_reconnect_diagnostics (completion : * const rumqttc_completion , out : * mut rumqttc_reconnect_diagnostics_t , error_out : * mut * mut rumqttc_error ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
     {"id": "c|rumqttc_c::ffi::reconnect::rumqttc_completion_reconnect_last_error#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_completion_reconnect_last_error (completion : * const rumqttc_completion , out : * mut * mut rumqttc_error , error_out : * mut * mut rumqttc_error ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
     {"id": "c|rumqttc_c::ffi::reconnect::rumqttc_config_clear_reconnect_policy#function", "surface": "c", "kind": "function", "shape": "unsafe (no_mangle) unsafe extern \"C\" fn rumqttc_config_clear_reconnect_policy (config : * mut rumqttc_config , error_out : * mut * mut rumqttc_error ,) -> u32", "conditions": [], "source": "native-wrappers/c/src/reconnect.rs"},
@@ -15703,7 +15711,7 @@
       ],
       "disposition": "partial",
       "rationale": "The reconnect surface is adapted through the listed C APIs; individual exact field projections are recorded separately.",
-      "restrictions": "Classified managed retry timing, jitter and budgets are exposed. Native eligibility stays authoritative; custom decision callbacks, pause/resume/request-attempt and arbitrary event-loop mutation remain deferred.",
+      "restrictions": "Classified managed retry timing, jitter and budgets are exposed. Native eligibility stays authoritative. Scheduling commands are tracked separately. Custom decisions and arbitrary event-loop mutation are excluded from this projection.",
       "evidence": [
         {
           "path": "native-wrappers/c/tests/native/native_reconnect.c",
@@ -15711,6 +15719,32 @@
         }
       ],
       "validation_limits": "Behavior references cover the stated projection, not arbitrary Rust arguments or platform execution. Native Windows/macOS execution remains governed by CI."
+    },
+    {
+      "id": "core.reconnect.scheduling",
+      "boundary": "core-to-c",
+      "sources": [
+        "core|rumqttc_wrapper_core::handle::ClientHandle::pause_reconnect#method",
+        "core|rumqttc_wrapper_core::handle::ClientHandle::reconnect_paused#method",
+        "core|rumqttc_wrapper_core::handle::ClientHandle::request_reconnect_attempt#method",
+        "core|rumqttc_wrapper_core::handle::ClientHandle::resume_reconnect#method"
+      ],
+      "targets": [
+        "c|rumqttc_c::ffi::reconnect::rumqttc_client_pause_reconnect#function",
+        "c|rumqttc_c::ffi::reconnect::rumqttc_client_reconnect_paused#function",
+        "c|rumqttc_c::ffi::reconnect::rumqttc_client_request_reconnect_attempt#function",
+        "c|rumqttc_c::ffi::reconnect::rumqttc_client_resume_reconnect#function"
+      ],
+      "disposition": "supported",
+      "rationale": "C exposes all three serialized scheduling commands and the live pause flag for both protocols.",
+      "restrictions": "Only a waiting retry can be advanced. Native recovery, terminal outcomes, shutdown and retry budgets remain authoritative.",
+      "evidence": [
+        {
+          "path": "native-wrappers/c/tests/native/native_reconnect.c",
+          "symbol": "scheduling"
+        }
+      ],
+      "validation_limits": "The native fixture checks scheduling and exhaustion. Concurrent callers and deadline races are covered by wrapper-core tests."
     },
     {
       "id": "core.recovery.managed-C-projection",
@@ -22606,7 +22640,7 @@
       ],
       "disposition": "partial",
       "rationale": "Remaining reconnect C declarations adapt the named core contracts; they do not establish Rust representation equivalence.",
-      "restrictions": "Classified managed retry timing, jitter and budgets are exposed. Native eligibility stays authoritative; custom decision callbacks, pause/resume/request-attempt and arbitrary event-loop mutation remain deferred.",
+      "restrictions": "Classified managed retry timing, jitter and budgets are exposed. Native eligibility stays authoritative. Scheduling commands are tracked separately. Custom decisions and arbitrary event-loop mutation are excluded from this projection.",
       "evidence": [
         {
           "path": "native-wrappers/c/tests/native/native_reconnect.c",
@@ -23456,9 +23490,9 @@
       "validation_limits": "Not a completion requirement for parity review."
     },
     {
-      "name": "Custom retry control",
+      "name": "Custom retry decisions",
       "disposition": "pending",
-      "rationale": "Application retry decisions and pause/resume/request-attempt remain a separate follow-up.",
+      "rationale": "Asynchronous application retry decisions remain deferred under TODO54.",
       "validation_limits": "No arbitrary mutable event-loop access."
     }
   ]

@@ -132,6 +132,11 @@ fn exhaustion_resolves_pending_operations_and_first_connection_without_replacing
 
 #[test]
 fn backoff_services_diagnostics_and_immediate_or_graceful_close() {
+    check_backoff_close(false);
+    check_backoff_close(true);
+}
+
+fn check_backoff_close(paused: bool) {
     for mqtt5 in [false, true] {
         for graceful in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -149,6 +154,9 @@ fn backoff_services_diagnostics_and_immediate_or_graceful_close() {
             until(&mut events, |event| {
                 matches!(event, WrapperEvent::Disconnected { .. })
             });
+            if paused {
+                client.handle().pause_reconnect().unwrap();
+            }
             let observation = client.handle().try_admit(Command::Diagnostics).unwrap();
             let Completion::Diagnostics(snapshot) =
                 observation.completion.wait_timeout(DEADLINE).unwrap()
@@ -276,6 +284,7 @@ fn authentication_refusal_is_terminal_under_classified_policy() {
             }
         };
         assert!(!error.retryable());
+        assert!(client.handle().request_reconnect_attempt().is_err());
         assert_eq!(error.kind(), ErrorKind::Authentication);
         assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
         assert_eq!(
@@ -474,6 +483,11 @@ fn established_redirect_obeys_the_next_cycle_budget_and_backoff() {
 
 #[test]
 fn one_shared_worker_keeps_other_clients_progressing_during_backoff_and_idle_reset() {
+    check_shared_worker(false);
+    check_shared_worker(true);
+}
+
+fn check_shared_worker(paused: bool) {
     let context = ExecutionContext::new(ExecutionOptions {
         worker_threads: 1,
         ..ExecutionOptions::default()
@@ -494,6 +508,9 @@ fn one_shared_worker_keeps_other_clients_progressing_during_backoff_and_idle_res
     until(&mut delayed_events, |event| {
         matches!(event, WrapperEvent::Disconnected { .. })
     });
+    if paused {
+        delayed.handle().pause_reconnect().unwrap();
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let broker = std::thread::spawn(move || {
@@ -523,6 +540,7 @@ fn one_shared_worker_keeps_other_clients_progressing_during_backoff_and_idle_res
         .wait_timeout(DEADLINE)
         .unwrap();
     healthy.closer().close(DEADLINE).unwrap();
+    assert_eq!(delayed.handle().reconnect_paused(), paused);
     delayed.closer().close_now(DEADLINE).unwrap();
     broker.join().unwrap();
     context.request_shutdown();
@@ -532,6 +550,12 @@ fn one_shared_worker_keeps_other_clients_progressing_during_backoff_and_idle_res
 #[cfg(feature = "ordered-shutdown")]
 #[test]
 fn ordered_deadline_interrupts_backoff_and_drives_native_terminal_cleanup() {
+    check_ordered_deadline(false);
+    check_ordered_deadline(true);
+}
+
+#[cfg(feature = "ordered-shutdown")]
+fn check_ordered_deadline(paused: bool) {
     for mqtt5 in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -549,12 +573,17 @@ fn ordered_deadline_interrupts_backoff_and_drives_native_terminal_cleanup() {
         until(&mut events, |event| {
             matches!(event, WrapperEvent::Disconnected { .. })
         });
+        if paused {
+            client.handle().pause_reconnect().unwrap();
+        }
         let fence = client
             .handle()
             .try_admit(Command::OrderedDisconnect {
                 timeout: Some(Duration::from_millis(30)),
             })
             .unwrap();
+        assert!(client.handle().resume_reconnect().is_err());
+        assert!(client.handle().request_reconnect_attempt().is_err());
         let error = fence.completion.wait_timeout(DEADLINE).unwrap_err();
         assert_eq!(
             error.ordered_disconnect_failure(),
@@ -568,5 +597,202 @@ fn ordered_deadline_interrupts_backoff_and_drives_native_terminal_cleanup() {
         assert!(operation.completion.wait_timeout(DEADLINE).is_err());
         assert_eq!(client.handle().reconnect_diagnostics().cycles_started, 1);
         broker.join().unwrap();
+    }
+}
+
+fn race_reconnect_requests(handle: &ClientHandle) {
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    handle.request_reconnect_attempt()
+                })
+            })
+            .collect();
+        let mut accepted = 0;
+        for thread in threads {
+            match thread.join().unwrap() {
+                Ok(()) => accepted += 1,
+                Err(error) => assert_eq!(error.code(), ErrorCode::InvalidState),
+            }
+        }
+        assert_eq!(accepted, 1);
+    });
+}
+
+#[test]
+fn concurrent_requests_advance_one_waiting_cycle_and_leave_the_pause_in_force() {
+    for mqtt5 in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = config(mqtt5, listener.local_addr().unwrap().port());
+        classified(
+            &mut config,
+            RetryBudget::Limited(2),
+            Duration::from_secs(60),
+        );
+        config.common.request_channel_capacity = 1;
+        let mut client = start(config).unwrap();
+        let handle = client.handle();
+        let mut events = client.take_events().unwrap();
+        let mut first = accept(&listener);
+        assert_eq!(frame(&mut first)[0], 0x10);
+        // Pause during establishment. The same socket must reach CONNACK and
+        // complete a QoS 1 publication without waiting for resume.
+        handle.pause_reconnect().unwrap();
+        assert!(handle.reconnect_paused());
+        assert_eq!(
+            handle.request_reconnect_attempt().unwrap_err().code(),
+            ErrorCode::InvalidState
+        );
+        first
+            .write_all(if mqtt5 {
+                &[0x20, 3, 0, 0, 0]
+            } else {
+                &[0x20, 2, 0, 0]
+            })
+            .unwrap();
+        until(&mut events, |event| {
+            matches!(event, WrapperEvent::Connected { .. })
+        });
+        assert!(handle.request_reconnect_attempt().is_err());
+        let active = publish(&client, b"active");
+        let [hi, lo] = publish_id(&mut first, mqtt5).to_be_bytes();
+        first.write_all(&[0x40, 2, hi, lo]).unwrap();
+        active.completion.wait_timeout(DEADLINE).unwrap();
+        drop(first);
+        until(&mut events, |event| {
+            matches!(event, WrapperEvent::Disconnected { .. })
+        });
+
+        // SUBSCRIBE is admissible while MQTT 5 publish capabilities are unknown.
+        let subscribe = || {
+            Command::Subscribe(SubscribeCommand {
+                filters: vec![Subscription {
+                    filter: "queued".into(),
+                    qos: QoS::AtLeastOnce,
+                    protocol: SubscriptionProtocolOptions::VersionNeutral,
+                }],
+                protocol: SubscribeProtocolOptions::VersionNeutral,
+            })
+        };
+        let queued = handle.try_admit(subscribe()).unwrap();
+        let full = handle.try_admit(subscribe()).unwrap_err();
+        assert_eq!(full.kind(), ErrorKind::Backpressure);
+        handle
+            .try_admit(Command::Diagnostics)
+            .unwrap()
+            .completion
+            .wait_timeout(DEADLINE)
+            .unwrap();
+
+        // Hold the second CONNACK until all contenders have returned. They
+        // must see either the pending request or its already-started cycle.
+        race_reconnect_requests(&handle);
+        let mut second = accept(&listener);
+        assert_eq!(frame(&mut second)[0], 0x10);
+        assert!(handle.reconnect_paused());
+        assert_eq!(handle.reconnect_diagnostics().retries_since_reset, 1);
+        drop(second);
+        until(&mut events, |event| {
+            matches!(event, WrapperEvent::Disconnected { .. })
+        });
+        assert!(handle.reconnect_paused());
+        handle.request_reconnect_attempt().unwrap();
+        let mut third = accept(&listener);
+        assert_eq!(frame(&mut third)[0], 0x10);
+        drop(third);
+        let WrapperEvent::DriverTerminated(error) = until(&mut events, |event| {
+            matches!(event, WrapperEvent::DriverTerminated(_))
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(error.code(), ErrorCode::ReconnectExhausted);
+        assert_eq!(
+            queued.completion.wait_timeout(DEADLINE).unwrap_err().code(),
+            ErrorCode::ReconnectExhausted
+        );
+        assert_eq!(handle.reconnect_diagnostics().cycles_started, 3);
+        assert_eq!(handle.reconnect_diagnostics().retries_since_reset, 2);
+        assert!(!handle.reconnect_paused());
+        assert!(handle.request_reconnect_attempt().is_err());
+        assert!(handle.resume_reconnect().is_err());
+        assert!(handle.pause_reconnect().is_err());
+    }
+}
+
+// The timer is already ready. Each ordering can either release one attempt
+// or leave it paused. A final resume must converge to exactly one attempt.
+fn race_ready_retry(handle: &ClientHandle) {
+    let barrier = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        let pause = scope.spawn(|| {
+            barrier.wait();
+            handle.pause_reconnect().unwrap();
+        });
+        let resume = scope.spawn(|| {
+            barrier.wait();
+            handle.resume_reconnect().unwrap();
+        });
+        barrier.wait();
+        if let Err(error) = handle.request_reconnect_attempt() {
+            assert_eq!(error.code(), ErrorCode::InvalidState);
+            assert_eq!(
+                handle.reconnect_diagnostics().phase,
+                ReconnectPhase::Attempting
+            );
+        }
+        pause.join().unwrap();
+        resume.join().unwrap();
+    });
+}
+
+#[test]
+fn resume_wakes_a_paused_driver_after_the_original_deadline() {
+    for mqtt5 in [false, true] {
+        for legacy in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut config = config(mqtt5, listener.local_addr().unwrap().port());
+            if !legacy {
+                classified(
+                    &mut config,
+                    RetryBudget::Unlimited,
+                    Duration::from_millis(10),
+                );
+            }
+            let mut client = start(config).unwrap();
+            let handle = client.handle();
+            let mut events = client.take_events().unwrap();
+            let mut socket = accept(&listener);
+            assert_eq!(frame(&mut socket)[0], 0x10);
+            handle.pause_reconnect().unwrap();
+            drop(socket);
+            until(&mut events, |event| {
+                matches!(event, WrapperEvent::Disconnected { .. })
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            handle
+                .try_admit(Command::Diagnostics)
+                .unwrap()
+                .completion
+                .wait_timeout(DEADLINE)
+                .unwrap();
+            let snapshot = handle.reconnect_diagnostics();
+            assert_eq!(snapshot.remaining_delay, Some(Duration::ZERO));
+            assert_eq!(snapshot.cycles_started, 1);
+            if !legacy {
+                race_ready_retry(&handle);
+            }
+            handle.resume_reconnect().unwrap();
+            assert!(!handle.reconnect_paused());
+            let mut socket = accept(&listener);
+            connect(&mut socket, mqtt5);
+            until(&mut events, |event| {
+                matches!(event, WrapperEvent::Connected { .. })
+            });
+            assert_eq!(handle.reconnect_diagnostics().retries_since_reset, 1);
+            client.closer().close_now(DEADLINE).unwrap();
+        }
     }
 }
