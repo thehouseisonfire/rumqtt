@@ -109,8 +109,17 @@ pub fn apply_v4(driver: &mut ConfigurationDriver, eventloop: &mut rumqttc_v4::Ev
             .set_pending_throttle(tuning.pending_throttle);
         driver.tuning_applied(eventloop.diagnostics().config.effective_read_batch_size);
     }
+    // Terminal checkpoint polls can run after the socket has closed.
+    // Only a driver that can reconnect may activate a next-attempt profile.
     if driver.profile.is_some()
-        && !eventloop.diagnostics().connected
+        && matches!(
+            eventloop.diagnostics(),
+            rumqttc_v4::EventLoopDiagnostics {
+                connected: false,
+                disconnect_complete: false,
+                ..
+            }
+        )
         && let Some(profile) = driver.profile.take()
     {
         set_v4_credentials(
@@ -145,8 +154,17 @@ pub fn apply_v5(driver: &mut ConfigurationDriver, eventloop: &mut rumqttc_v5::Ev
             .set_pending_throttle(tuning.pending_throttle);
         driver.tuning_applied(eventloop.diagnostics().config.effective_read_batch_size);
     }
+    // Terminal checkpoint polls can run after the socket has closed.
+    // Only a driver that can reconnect may activate a next-attempt profile.
     if driver.profile.is_some()
-        && !eventloop.diagnostics().connected
+        && matches!(
+            eventloop.diagnostics(),
+            rumqttc_v5::EventLoopDiagnostics {
+                connected: false,
+                disconnect_complete: false,
+                ..
+            }
+        )
         && driver.control.observation.snapshot().route == crate::ConnectionRoute::Origin
         && let Some(profile) = driver.profile.take()
     {

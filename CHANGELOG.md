@@ -558,6 +558,8 @@
   ordered, graceful, and immediate disconnects, even when the application
   retains the event loop. Diagnostics clear the active connection and its
   CONNACK details before an ordered shutdown notice reports success.
+  Native clients keep staged connection profiles inactive during terminal
+  cleanup after the socket closes.
 - MQTT 5 native wrappers reject PUBLISH packets whose Remaining Length exceeds
   268,435,455 bytes before admission under either policy. C callers receive
   `RUMQTTC_INVALID_ARGUMENT` with `COMMAND_INVALID` even when the configured
