@@ -65,6 +65,8 @@
   option values and platform trust paths in native fixtures. Remove scheduler and
   process initialization assumptions from admission and execution checks, and keep
   TLS ownership tests independent of platform roots under Miri.
+- Native wrappers: Enable C11 atomics in the shared MSVC test configuration and
+  raise wrapper-core's compile-time recursion limit for the async driver.
 
 - Rust v4/v5: Fairly arbitrate normal requests, incoming packets and keepalive so
   sustained publish traffic cannot starve broker acknowledgements. Bound request

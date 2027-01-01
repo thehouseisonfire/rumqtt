@@ -3,6 +3,9 @@
 //! This crate is implementation infrastructure. It deliberately exposes Rust
 //! values rather than a stable foreign-function ABI.
 
+// Proving Send for the boxed driver requires checking its nested async futures.
+#![recursion_limit = "256"]
+
 mod acknowledgement;
 pub use acknowledgement::{AcknowledgementProtocolOptions, V5AcknowledgementOptions};
 mod auth;
