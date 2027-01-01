@@ -124,6 +124,9 @@ impl BackendClient {
                             .with_delivery(crate::DeliveryStatus::Rejected);
                     }
                     let failure = match error {
+                        rumqttc_v5::AuthNoticeError::SessionReset => {
+                            crate::AuthFailure::SessionReset
+                        }
                         rumqttc_v5::AuthNoticeError::OverlappingReauth => {
                             crate::AuthFailure::Overlapping
                         }

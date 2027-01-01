@@ -851,6 +851,10 @@ pub async fn run(driver: Box<Driver>, context: DriverContext) -> TerminalStatus 
                 }
             }
         };
+        if recovery_cleanup {
+            crate::operations::resolve_recovery_notices(&completion_rx, &mut pending, &mut senders)
+                .await;
+        }
         if polled.is_some() {
             // Publish before callback failure handling or recovered packet delivery can terminate or block.
             diagnostics = snapshot_v5(&eventloop, &shared);
@@ -1412,6 +1416,7 @@ fn map_auth_event(
             reason,
         } => {
             let failure = auth_failure.unwrap_or(match reason {
+                rumqttc_v5::AuthFailureReason::SessionReset => crate::AuthFailure::SessionReset,
                 rumqttc_v5::AuthFailureReason::BrokerDisconnected(_) => {
                     crate::AuthFailure::BrokerRejected
                 }
@@ -2113,6 +2118,17 @@ fn map_ordered_publish_error(error: &rumqttc_v5::PublishNoticeError) -> Error {
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    #[test]
+    fn authentication_failure_event_preserves_session_reset() {
+        let event = rumqttc_v5::AuthEvent::Failed {
+            kind: rumqttc_v5::AuthExchangeKind::Reauthentication,
+            method: "custom".into(),
+            reason: rumqttc_v5::AuthFailureReason::SessionReset,
+        };
+        let mapped = map_auth_event(event, None, &mut None);
+        assert_eq!(mapped.failure, Some(crate::AuthFailure::SessionReset));
+    }
 
     #[test]
     fn publish_remaining_length_includes_identifier_and_encoded_properties() {

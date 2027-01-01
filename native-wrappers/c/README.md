@@ -296,6 +296,10 @@ clearing before sending a fresh CONNECT. MQTT producers receive `BACKPRESSURE`
 with definitely-not-admitted delivery while recovery owns admission. Diagnostics,
 events and close remain available. Previously transmitted work stays ambiguous:
 abandonment cannot undo broker delivery. Observe each old operation's completion.
+If checkpoint clearing fails or the retry budget runs out, the recovery completion
+reports that failure. Discarded operations keep their individual reset results.
+For a discarded MQTT 5 reauthentication, `rumqttc_error_auth_failure` returns
+`RUMQTTC_AUTH_FAILURE_SESSION_RESET` through its failure output.
 
 MQTT 5 temporarily uses Clean Start and retains configured session expiry. MQTT
 3.1.1 persistent mode first connects cleanly, flushes DISCONNECT, then establishes

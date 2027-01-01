@@ -3403,6 +3403,7 @@
     {"id": "core|rumqttc_wrapper_core::auth::AuthFailure::Overlapping#variant", "surface": "core", "kind": "variant", "shape": "4: Overlapping() = ", "conditions": [], "source": "native-wrappers/wrapper-core/src/auth.rs"},
     {"id": "core|rumqttc_wrapper_core::auth::AuthFailure::Panic#variant", "surface": "core", "kind": "variant", "shape": "1: Panic() = ", "conditions": [], "source": "native-wrappers/wrapper-core/src/auth.rs"},
     {"id": "core|rumqttc_wrapper_core::auth::AuthFailure::Rejected#variant", "surface": "core", "kind": "variant", "shape": "0: Rejected() = ", "conditions": [], "source": "native-wrappers/wrapper-core/src/auth.rs"},
+    {"id": "core|rumqttc_wrapper_core::auth::AuthFailure::SessionReset#variant", "surface": "core", "kind": "variant", "shape": "8: SessionReset() = ", "conditions": [], "source": "native-wrappers/wrapper-core/src/auth.rs"},
     {"id": "core|rumqttc_wrapper_core::auth::AuthFailure::Timeout#variant", "surface": "core", "kind": "variant", "shape": "2: Timeout() = ", "conditions": [], "source": "native-wrappers/wrapper-core/src/auth.rs"},
     {"id": "core|rumqttc_wrapper_core::auth::AuthFuture#alias", "surface": "core", "kind": "alias", "shape": "type AuthFuture = Pin < Box < dyn Future < Output = Result < AuthAction , AuthFailure > > + Send + 'static > >", "conditions": [], "source": "native-wrappers/wrapper-core/src/auth.rs"},
     {"id": "core|rumqttc_wrapper_core::auth::AuthOutcome#enum", "surface": "core", "kind": "enum", "shape": " enum AuthOutcome ", "conditions": [], "source": "native-wrappers/wrapper-core/src/auth.rs"},
@@ -14374,6 +14375,7 @@
         "core|rumqttc_wrapper_core::auth::AuthFailure::Overlapping#variant",
         "core|rumqttc_wrapper_core::auth::AuthFailure::Panic#variant",
         "core|rumqttc_wrapper_core::auth::AuthFailure::Rejected#variant",
+        "core|rumqttc_wrapper_core::auth::AuthFailure::SessionReset#variant",
         "core|rumqttc_wrapper_core::auth::AuthFailure::Timeout#variant",
         "core|rumqttc_wrapper_core::auth::AuthFuture#alias",
         "core|rumqttc_wrapper_core::auth::AuthOutcome#enum",
@@ -14400,6 +14402,7 @@
         "c|rumqttc_c::ffi::rumqttc_auth_registration_new#function",
         "c|rumqttc_c::ffi::rumqttc_auth_vtable_t#struct",
         "c|rumqttc_c::ffi::rumqttc_client_reauthenticate_tracked#function",
+        "c|rumqttc_c::ffi::rumqttc_error_auth_failure#function",
         "c|rumqttc_c::ffi::rumqttc_event_authentication_details#function"
       ],
       "disposition": "partial",
@@ -14409,6 +14412,10 @@
         {
           "path": "native-wrappers/c/tests/native/native_auth.c",
           "symbol": "main"
+        },
+        {
+          "path": "native-wrappers/c/tests/native/native_session_recovery.c",
+          "symbol": "clear_failure"
         }
       ],
       "validation_limits": "Behavior references cover the stated projection, not arbitrary Rust arguments or platform execution. Native Windows/macOS execution remains governed by CI."

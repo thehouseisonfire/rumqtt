@@ -474,6 +474,10 @@ pub async fn run(driver: Box<Driver>, context: DriverContext) -> TerminalStatus 
                 }
             }
         };
+        if recovery_cleanup {
+            crate::operations::resolve_recovery_notices(&completion_rx, &mut pending, &mut senders)
+                .await;
+        }
         if polled.is_some() {
             diagnostics = snapshot_v4(&eventloop, &shared);
         }

@@ -265,6 +265,24 @@ pub fn process_ready_completions(
     handled
 }
 
+/// While recovery has MQTT admission closed, report any notices the native
+/// reset resolved before a clear failure, shutdown or exhausted retry budget
+/// can fail the remaining operations. Never wait on unrelated configuration work.
+pub async fn resolve_recovery_notices(
+    completions: &Receiver<CompletionRegistration>,
+    pending: &mut FuturesUnordered<PendingFuture>,
+    senders: &mut HashMap<OperationId, PendingSender>,
+) {
+    while !pending.is_empty() || !completions.is_empty() {
+        // Start each bounded pass with a fresh Tokio budget. Otherwise a ready
+        // oneshot can return Pending solely because the driver used its budget.
+        tokio::task::yield_now().await;
+        if !process_ready_completions(completions, pending, senders) {
+            break;
+        }
+    }
+}
+
 pub async fn drain_pending(
     pending: &mut FuturesUnordered<PendingFuture>,
     senders: &mut HashMap<OperationId, PendingSender>,
@@ -414,6 +432,38 @@ mod tests {
         assert_eq!(
             admission.completion.wait().unwrap(),
             Completion::Acknowledged
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_ready_results_without_waiting_for_unrelated_work() {
+        let (registry, receivers) = OperationRegistry::new(1);
+        let (completions, _) = receivers.into_parts();
+        let mut pending = FuturesUnordered::new();
+        let mut senders = HashMap::new();
+        let unready = registry.register(Box::pin(std::future::pending())).unwrap();
+        let completed = registry
+            .register(Box::pin(async { Ok(Completion::Acknowledged).into() }))
+            .unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            resolve_recovery_notices(&completions, &mut pending, &mut senders),
+        )
+        .await
+        .expect("recovery waited for an unrelated completion");
+        assert!(unready.completion.try_wait().unwrap().is_none());
+        fail_pending(
+            &mut senders,
+            &Error::new(ErrorKind::Persistence, "clear failed"),
+        );
+        assert_eq!(
+            completed.completion.try_wait().unwrap(),
+            Some(Completion::Acknowledged)
+        );
+        assert_eq!(
+            unready.completion.try_wait().unwrap_err().kind(),
+            ErrorKind::Persistence
         );
     }
 

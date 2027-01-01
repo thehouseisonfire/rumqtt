@@ -121,7 +121,7 @@ use crate::config::{
     set_transport_tcp, set_transport_tls, set_transport_websocket, set_transport_wss,
     set_v4_clean_session, set_v5_session, tls_config,
 };
-use crate::error::{ErrorHandle, OK, TIMEOUT, WOULD_BLOCK};
+use crate::error::{ErrorHandle, OK, TIMEOUT, WOULD_BLOCK, auth_failure_code};
 use crate::event::EventObject;
 
 const ABI_VERSION: u32 = 1;
@@ -764,19 +764,6 @@ impl AsyncAuthenticator for CAuthenticator {
                 auth_failure_code(failure),
             );
         };
-    }
-}
-
-const fn auth_failure_code(failure: AuthFailure) -> u32 {
-    match failure {
-        AuthFailure::Rejected => 1,
-        AuthFailure::Panic => 2,
-        AuthFailure::Timeout => 3,
-        AuthFailure::InvalidResponse => 4,
-        AuthFailure::Overlapping => 5,
-        AuthFailure::ConnectionClosed => 6,
-        AuthFailure::Method => 7,
-        AuthFailure::BrokerRejected => 8,
     }
 }
 
@@ -5455,19 +5442,7 @@ pub unsafe extern "C" fn rumqttc_event_authentication(
                 },
             );
             write_optional(failure_present_out, u8::from(auth.failure.is_some()));
-            write_optional(
-                failure_out,
-                auth.failure.map_or(0, |failure| match failure {
-                    rumqttc_wrapper_core::AuthFailure::Rejected => 1,
-                    rumqttc_wrapper_core::AuthFailure::Panic => 2,
-                    rumqttc_wrapper_core::AuthFailure::Timeout => 3,
-                    rumqttc_wrapper_core::AuthFailure::InvalidResponse => 4,
-                    rumqttc_wrapper_core::AuthFailure::Overlapping => 5,
-                    rumqttc_wrapper_core::AuthFailure::ConnectionClosed => 6,
-                    rumqttc_wrapper_core::AuthFailure::Method => 7,
-                    rumqttc_wrapper_core::AuthFailure::BrokerRejected => 8,
-                }),
-            );
+            write_optional(failure_out, auth.failure.map_or(0, auth_failure_code));
             write_optional(method_out, view_string(&auth.method));
         }
         Ok(())

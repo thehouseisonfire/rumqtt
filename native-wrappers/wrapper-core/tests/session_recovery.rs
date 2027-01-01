@@ -49,6 +49,32 @@ fn subscribe() -> Command {
     })
 }
 
+fn queue_publish(client: &NativeClient) -> Admission {
+    client
+        .handle()
+        .try_admit(Command::Publish(PublishCommand {
+            topic: "discarded".into(),
+            payload: b"old".as_slice().into(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            protocol: PublishProtocolOptions::VersionNeutral,
+        }))
+        .unwrap()
+}
+
+fn assert_queued_publish_reset(publish: &Admission, mqtt5: bool) {
+    let error = terminal(publish).unwrap_err();
+    assert_eq!(error.publish_failure(), Some(PublishFailure::SessionReset));
+    assert_eq!(
+        error.delivery_status(),
+        if mqtt5 {
+            DeliveryStatus::Rejected
+        } else {
+            DeliveryStatus::Ambiguous
+        }
+    );
+}
+
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -88,16 +114,7 @@ fn recovery_hides_candidate_connections_discards_queues_and_preserves_session_po
             let mut events = client.take_events().unwrap();
             entered.recv_timeout(DEADLINE).unwrap();
             let discarded = client.handle().try_admit(subscribe()).unwrap();
-            let publish = client
-                .handle()
-                .try_admit(Command::Publish(PublishCommand {
-                    topic: "discarded".into(),
-                    payload: b"old".as_slice().into(),
-                    qos: QoS::AtMostOnce,
-                    retain: false,
-                    protocol: PublishProtocolOptions::VersionNeutral,
-                }))
-                .unwrap();
+            let publish = queue_publish(&client);
             let recovery = client.handle().try_admit(Command::RecoverSession).unwrap();
             assert!(matches!(
                 client.connection().wait_timeout_outcome(Duration::ZERO),
@@ -134,16 +151,7 @@ fn recovery_hides_candidate_connections_discards_queues_and_preserves_session_po
                     .message()
                     .contains("session reset")
             );
-            let failed = terminal(&publish).unwrap_err();
-            assert_eq!(failed.publish_failure(), Some(PublishFailure::SessionReset));
-            assert_eq!(
-                failed.delivery_status(),
-                if mqtt5 {
-                    DeliveryStatus::Rejected
-                } else {
-                    DeliveryStatus::Ambiguous
-                }
-            );
+            assert_queued_publish_reset(&publish, mqtt5);
             let snapshot = recovery.completion.recovery_snapshot().unwrap();
             assert_eq!(snapshot.phase, RecoveryPhase::Completed);
             assert!(
@@ -611,13 +619,15 @@ impl SessionStore for ClearStore {
 
 #[test]
 fn failed_checkpoint_clear_is_terminal_and_retains_partial_progress() {
+    // Exceed both the wrapper's completion batch and Tokio's cooperative budget.
+    const QUEUED: usize = 256;
     for mqtt5 in [false, true] {
         let (entered_tx, entered) = mpsc::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         let calls = Arc::new(AtomicUsize::new(0));
         let clears = Arc::new(AtomicUsize::new(0));
         let mut config = config(mqtt5, true, 1883);
-        config.common.request_channel_capacity = 1;
+        config.common.request_channel_capacity = QUEUED;
         config.common.connector = Some(TransportConnectorConfig {
             connector: Arc::new(FailingAttempt {
                 entered: entered_tx,
@@ -643,6 +653,9 @@ fn failed_checkpoint_clear_is_terminal_and_retains_partial_progress() {
         let mut client = start(config).unwrap();
         let mut events = client.take_events().unwrap();
         entered.recv_timeout(DEADLINE).unwrap();
+        let discarded: Vec<_> = (0..QUEUED)
+            .map(|_| client.handle().try_admit(subscribe()).unwrap())
+            .collect();
         let recovery = client.handle().try_admit(Command::RecoverSession).unwrap();
         assert_eq!(
             client
@@ -656,6 +669,11 @@ fn failed_checkpoint_clear_is_terminal_and_retains_partial_progress() {
         let error = terminal(&recovery).unwrap_err();
         assert_eq!(error.store_failure(), Some(StoreFailure::Clear));
         assert_eq!(error.recovery_failure(), Some(RecoveryFailure::Persistence));
+        for subscription in discarded {
+            let error = terminal(&subscription).unwrap_err();
+            assert!(error.message().contains("session reset"), "{error:?}");
+            assert_eq!(error.store_failure(), None);
+        }
         let snapshot = recovery.completion.recovery_snapshot().unwrap();
         assert_eq!(snapshot.phase, RecoveryPhase::Failed);
         assert_eq!(
@@ -696,12 +714,14 @@ fn recovery_uses_remaining_reconnect_budget_without_an_extra_free_attempt() {
         });
         let client = start(config).unwrap();
         entered.recv_timeout(DEADLINE).unwrap();
+        let publish = queue_publish(&client);
         let recovery = client.handle().try_admit(Command::RecoverSession).unwrap();
         release.send(()).unwrap();
         assert_eq!(
             terminal(&recovery).unwrap_err().code(),
             ErrorCode::ReconnectExhausted
         );
+        assert_queued_publish_reset(&publish, mqtt5);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
             recovery

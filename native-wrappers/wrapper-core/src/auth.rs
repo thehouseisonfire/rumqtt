@@ -190,6 +190,8 @@ pub enum AuthFailure {
     Method,
     #[error("broker rejected authentication")]
     BrokerRejected,
+    #[error("authentication exchange was discarded due to session reset")]
+    SessionReset,
 }
 
 /// A synchronous, nonblocking authentication mechanism. Calls for one client are

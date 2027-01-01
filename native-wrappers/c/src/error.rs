@@ -2,7 +2,7 @@ use std::error::Error as _;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use rumqttc_wrapper_core::{DeliveryStatus, Error, ErrorKind, OperationId};
+use rumqttc_wrapper_core::{AuthFailure, DeliveryStatus, Error, ErrorKind, OperationId};
 
 pub const OK: u32 = 0;
 pub const INVALID_ARGUMENT: u32 = 1;
@@ -91,6 +91,20 @@ const EMPTY_FAILURES: FailureDetails = FailureDetails {
     recovery: None,
 };
 
+pub const fn auth_failure_code(failure: AuthFailure) -> u32 {
+    match failure {
+        AuthFailure::Rejected => 1,
+        AuthFailure::Panic => 2,
+        AuthFailure::Timeout => 3,
+        AuthFailure::InvalidResponse => 4,
+        AuthFailure::Overlapping => 5,
+        AuthFailure::ConnectionClosed => 6,
+        AuthFailure::Method => 7,
+        AuthFailure::BrokerRejected => 8,
+        AuthFailure::SessionReset => 9,
+    }
+}
+
 impl FailureDetails {
     fn from_core(error: &Error) -> Self {
         Self {
@@ -128,18 +142,9 @@ impl FailureDetails {
             store: error
                 .store_failure()
                 .and_then(|failure| NonZeroU32::new(u32::from(failure.code()))),
-            auth: error.auth_failure().and_then(|failure| {
-                NonZeroU32::new(match failure {
-                    rumqttc_wrapper_core::AuthFailure::Rejected => 1,
-                    rumqttc_wrapper_core::AuthFailure::Panic => 2,
-                    rumqttc_wrapper_core::AuthFailure::Timeout => 3,
-                    rumqttc_wrapper_core::AuthFailure::InvalidResponse => 4,
-                    rumqttc_wrapper_core::AuthFailure::Overlapping => 5,
-                    rumqttc_wrapper_core::AuthFailure::ConnectionClosed => 6,
-                    rumqttc_wrapper_core::AuthFailure::Method => 7,
-                    rumqttc_wrapper_core::AuthFailure::BrokerRejected => 8,
-                })
-            }),
+            auth: error
+                .auth_failure()
+                .and_then(|failure| NonZeroU32::new(auth_failure_code(failure))),
             tls_callback: error.tls_callback_failure(),
             websocket: error
                 .websocket_failure()

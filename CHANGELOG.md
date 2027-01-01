@@ -569,6 +569,13 @@
 
 ### Fixed
 
+- Wrapper-core and C clients preserve discarded MQTT operations' individual
+  reset results when checkpoint clearing fails or the retry budget runs out.
+  MQTT 5 reauthentication discarded by a session reset reports the new
+  `AuthFailure::SessionReset` variant (`RUMQTTC_AUTH_FAILURE_SESSION_RESET`
+  in C). Rust wrapper-core users matching `AuthFailure` exhaustively need
+  to handle this variant.
+
 - Wrapper-core and C clients reject retry replies once ordered shutdown
   resolves, including while the final checkpoint is pending. A rejected
   publish can release a payload whose destructor completes or drops a retry
