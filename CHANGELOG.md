@@ -2,6 +2,10 @@
 
 ### Changed
 
+- MQTT 3.1.1 and MQTT 5 reduce the CPU cost of publishing through managed
+  request channels. Polling skips locks on idle buffered lanes, and a
+  blocked producer wakes through its own async or blocking wait mechanism.
+
 - **Breaking change for Rust packet literals.** MQTT 3.1.1 and MQTT 5
   `Publish` gain a local `delivery_id`. Add `delivery_id: None` to struct
   literals or use `Publish::new`. The field adds eight bytes to each

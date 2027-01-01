@@ -156,6 +156,14 @@ struct Queue<T> {
 const RETAINED_OFFER_CAPACITY: usize = 32;
 
 impl<T> Queue<T> {
+    fn has_capacity(&self, capacity: Option<usize>) -> bool {
+        match capacity {
+            None => true,
+            Some(0) => self.offers.is_empty() && self.waiting_receivers > self.items.len(),
+            Some(limit) => self.items.len() < limit,
+        }
+    }
+
     fn trim_idle_offers(&mut self) {
         if self.offers.is_empty() {
             if self.closed {
@@ -184,6 +192,7 @@ impl<T> Queue<T> {
         Some((offer, item))
     }
 
+    #[inline]
     fn receive(&mut self, capacity: Option<usize>) -> Option<(T, Option<Arc<Offer>>)> {
         if let Some(item) = self.items.pop_front() {
             let offer = if capacity == Some(0) {
@@ -241,6 +250,11 @@ impl Drop for BlockingSender<'_> {
 }
 struct Shared<T> {
     queue: Mutex<Queue<T>>,
+    // Published under the queue lock. The driver probes multiple lanes for
+    // every request, so checking an idle lane must not acquire that lock.
+    // Only admitted items count towards the buffered length.
+    buffered: AtomicUsize,
+    disconnected: AtomicBool,
     capacity: Option<usize>,
     priority: bool,
     gate: Option<Arc<Gate>>,
@@ -249,6 +263,18 @@ struct Shared<T> {
 }
 
 impl<T> Shared<T> {
+    // A buffered receiver can sleep only on an empty queue. Wake all such
+    // receivers on the transition to nonempty, after releasing the locks.
+    fn push(&self, queue: &mut Queue<T>, item: T) -> bool {
+        queue.items.push_back(item);
+        self.publish_len(queue);
+        queue.items.len() == 1
+    }
+
+    fn publish_len(&self, queue: &Queue<T>) {
+        self.buffered.store(queue.items.len(), Ordering::Release);
+    }
+
     fn lock_queue(&self) -> std::sync::MutexGuard<'_, Queue<T>> {
         self.queue.lock().expect("admission queue poisoned")
     }
@@ -292,6 +318,8 @@ fn new_lane<T>(
         lanes.push(Arc::downgrade(&writable));
     }
     let shared = Arc::new(Shared {
+        buffered: AtomicUsize::new(0),
+        disconnected: AtomicBool::new(false),
         queue: Mutex::new(Queue {
             items: VecDeque::new(),
             offers: VecDeque::new(),
@@ -327,12 +355,11 @@ impl<T> Clone for Sender<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        let last = {
-            let mut queue = self.0.lock_queue();
-            queue.senders -= 1;
-            queue.senders == 0
-        };
-        if last {
+        let mut queue = self.0.lock_queue();
+        queue.senders -= 1;
+        if queue.senders == 0 {
+            self.0.disconnected.store(true, Ordering::Release);
+            drop(queue);
             self.0.readable.notify_waiters();
         }
     }
@@ -341,36 +368,42 @@ impl<T> Drop for Sender<T> {
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         self.close();
-        let discarded = std::mem::take(&mut self.0.lock_queue().items);
-        drop(discarded);
+        drop(self.drain());
     }
 }
 
 // Each ordinary offer has exactly one waiter. The queue lock protects
 // both the match and the blocking wait. Notify retains a permit if the
 // receive wins before the async sender starts waiting.
-#[derive(Default)]
 struct Offer {
     // Assigned only at closure. All slot accesses hold the queue lock.
     return_slot: AtomicUsize,
     settled: AtomicBool,
-    ready: Notify,
-    blocking: Condvar,
+    wake: OfferWake,
+}
+
+enum OfferWake {
+    Async(Notify),
+    Blocking(Condvar),
 }
 
 impl Offer {
+    fn wake(&self) {
+        match &self.wake {
+            OfferWake::Async(ready) => ready.notify_one(),
+            OfferWake::Blocking(ready) => ready.notify_one(),
+        }
+    }
+
     fn wait_for_match_or_close<T>(&self, shared: &Shared<T>) {
-        let _queue = self
-            .blocking
+        let OfferWake::Blocking(ready) = &self.wake else {
+            unreachable!("blocking send registers a condition variable")
+        };
+        let _queue = ready
             .wait_while(shared.lock_queue(), |queue| {
                 !queue.closed && !self.settled.load(Ordering::Acquire)
             })
             .expect("admission queue poisoned");
-    }
-
-    fn wake(&self) {
-        self.ready.notify_one();
-        self.blocking.notify_one();
     }
 }
 
@@ -382,25 +415,34 @@ struct PendingOffer<'a, T> {
 }
 
 impl<'a, T> PendingOffer<'a, T> {
-    fn register(shared: &'a Shared<T>, item: T) -> Result<Option<Self>, SendError<T>> {
+    #[inline]
+    fn register(
+        shared: &'a Shared<T>,
+        item: T,
+        wake: impl FnOnce() -> OfferWake,
+    ) -> Result<Option<Self>, SendError<T>> {
         let mut queue = shared.lock_queue();
         if queue.closed {
             return Err(SendError(item));
         }
-        // A receive may have freed space since the first try_send.
-        if shared
-            .capacity
-            .is_some_and(|limit| queue.items.len() < limit)
-        {
-            queue.items.push_back(item);
+        if queue.has_capacity(shared.capacity) {
+            let wake = shared.push(&mut queue, item);
             drop(queue);
-            shared.readable.notify_waiters();
+            if wake {
+                shared.readable.notify_waiters();
+            }
             return Ok(None);
         }
-        let signal = Arc::new(Offer::default());
+        let signal = Arc::new(Offer {
+            return_slot: AtomicUsize::new(0),
+            settled: AtomicBool::new(false),
+            wake: wake(),
+        });
         queue.offers.push_back((Arc::clone(&signal), item));
         drop(queue);
-        shared.readable.notify_waiters();
+        if shared.capacity == Some(0) {
+            shared.readable.notify_waiters();
+        }
         Ok(Some(Self { shared, signal }))
     }
 
@@ -432,7 +474,10 @@ impl<'a, T> PendingOffer<'a, T> {
     }
 
     async fn wait_async(self) -> Result<(), SendError<T>> {
-        self.signal.ready.notified().await;
+        let OfferWake::Async(ready) = &self.signal.wake else {
+            unreachable!("async send registers a notification")
+        };
+        ready.notified().await;
         self.finish()
     }
 
@@ -493,12 +538,7 @@ impl<T: Item> Sender<T> {
                 return Err(TrySendError::Disconnected(item));
             }
         }
-        let available = match self.0.capacity {
-            None => true,
-            Some(0) => queue.offers.is_empty() && queue.waiting_receivers > queue.items.len(),
-            Some(capacity) => queue.items.len() < capacity,
-        };
-        if !available {
+        if !queue.has_capacity(self.0.capacity) {
             return Err(TrySendError::Full(item));
         }
         let fenced = if let Some((gate, lifecycle)) = &mut lifecycle {
@@ -525,18 +565,20 @@ impl<T: Item> Sender<T> {
         } else {
             None
         };
-        queue.items.push_back(item);
+        let wake = self.0.push(&mut queue, item);
         drop(queue);
         drop(lifecycle);
-        self.0.readable.notify_waiters();
+        if wake {
+            self.0.readable.notify_waiters();
+        }
         if let Some(gate) = fenced {
             gate.close_lanes();
         }
         Ok(())
     }
 
-    // Only a full lane needs a waiter. Keep the unsent item with the
-    // producer until a retry succeeds or it offers a direct handoff.
+    // Ordered sends retry under the gate so a waiting sender cannot
+    // commit a sequence number until it has capacity.
     fn try_admit(&self, item: T) -> Result<Option<T>, SendError<T>> {
         match self.try_send(item) {
             Ok(()) => Ok(None),
@@ -546,15 +588,16 @@ impl<T: Item> Sender<T> {
     }
 
     pub async fn send_async(&self, item: T) -> Result<(), SendError<T>> {
-        let Some(mut item) = self.try_admit(item)? else {
-            return Ok(());
-        };
         if !T::ORDERED {
-            return match PendingOffer::register(&self.0, item)? {
+            return match PendingOffer::register(&self.0, item, || OfferWake::Async(Notify::new()))?
+            {
                 Some(offer) => offer.wait_async().await,
                 None => Ok(()),
             };
         }
+        let Some(mut item) = self.try_admit(item)? else {
+            return Ok(());
+        };
         loop {
             let changed = self.0.writable.changed.notified();
             tokio::pin!(changed);
@@ -568,12 +611,13 @@ impl<T: Item> Sender<T> {
     }
 
     pub fn send(&self, item: T) -> Result<(), SendError<T>> {
+        if !T::ORDERED {
+            return PendingOffer::register(&self.0, item, || OfferWake::Blocking(Condvar::new()))?
+                .map_or(Ok(()), PendingOffer::wait);
+        }
         let Some(mut item) = self.try_admit(item)? else {
             return Ok(());
         };
-        if !T::ORDERED {
-            return PendingOffer::register(&self.0, item)?.map_or(Ok(()), PendingOffer::wait);
-        }
         self.0
             .writable
             .blocking_waiters
@@ -595,7 +639,7 @@ impl<T: Item> Sender<T> {
     }
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.lock_queue().items.len()
+        self.0.buffered.load(Ordering::Acquire)
     }
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -603,7 +647,7 @@ impl<T: Item> Sender<T> {
     }
     #[must_use]
     pub fn is_disconnected(&self) -> bool {
-        self.0.lock_queue().closed
+        self.0.disconnected.load(Ordering::Acquire)
     }
 }
 
@@ -626,6 +670,7 @@ impl<T> Receiver<T> {
         let mut queue = self.0.lock_queue();
         if !queue.closed {
             queue.closed = true;
+            self.0.disconnected.store(true, Ordering::Release);
             queue.trim_idle_offers();
             let offers: Vec<_> = queue
                 .offers
@@ -657,7 +702,7 @@ impl<T> Receiver<T> {
     }
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.lock_queue().items.len()
+        self.0.buffered.load(Ordering::Acquire)
     }
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -665,22 +710,52 @@ impl<T> Receiver<T> {
     }
     #[must_use]
     pub fn is_disconnected(&self) -> bool {
-        let queue = self.0.lock_queue();
-        queue.closed || queue.senders == 0
+        self.0.disconnected.load(Ordering::Acquire)
     }
+    #[inline]
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
+        self.try_recv_inner(None)
+    }
+
+    fn try_recv_inner(
+        &self,
+        waiter: Option<&mut WaitingReceiver<'_, T>>,
+    ) -> Result<T, TryRecvError> {
+        // A rendezvous lane can have waiting senders despite a zero length.
+        let rendezvous = self.0.capacity == Some(0);
+        if !rendezvous && self.is_empty() && !self.is_disconnected() {
+            return Err(TryRecvError::Empty);
+        }
         let mut queue = self.0.lock_queue();
-        let result = queue
-            .receive(self.0.capacity)
-            .ok_or(if queue.closed || queue.senders == 0 {
-                TryRecvError::Disconnected
-            } else {
-                TryRecvError::Empty
-            });
-        drop(queue);
-        let (item, offer) = result?;
-        self.wake_sender(offer);
-        Ok(item)
+        if let Some((item, offer)) = queue.receive(self.0.capacity) {
+            self.0.publish_len(&queue);
+            // Retire a rendezvous slot before releasing the lock so a
+            // second send cannot use this completed receive.
+            if let Some(waiter) = waiter
+                && waiter.active
+            {
+                queue.waiting_receivers -= 1;
+                waiter.active = false;
+            }
+            drop(queue);
+            self.wake_sender(offer);
+            return Ok(item);
+        }
+        if queue.closed || queue.senders == 0 {
+            return Err(TryRecvError::Disconnected);
+        }
+        if rendezvous
+            && let Some(waiter) = waiter
+            && !waiter.active
+        {
+            queue.waiting_receivers += 1;
+            waiter.active = true;
+            drop(queue);
+            if self.0.gate.is_some() {
+                self.0.writable.wake();
+            }
+        }
+        Err(TryRecvError::Empty)
     }
 
     // Run task wakers only after releasing the queue lock.
@@ -704,6 +779,7 @@ impl<T> Receiver<T> {
                 admitted.push(offer);
             }
         }
+        self.0.publish_len(&queue);
         drop(queue);
         for offer in admitted {
             offer.wake();
@@ -714,44 +790,19 @@ impl<T> Receiver<T> {
         items.into_iter()
     }
     pub async fn recv_async(&self) -> Result<T, RecvError> {
-        match self.try_recv() {
-            Ok(item) => return Ok(item),
-            Err(TryRecvError::Disconnected) => return Err(RecvError::Disconnected),
-            Err(TryRecvError::Empty) => {}
-        }
-        let rendezvous = self.0.capacity == Some(0);
-        if rendezvous {
-            self.0.lock_queue().waiting_receivers += 1;
-        }
         let mut waiting = WaitingReceiver {
             shared: &self.0,
-            active: rendezvous,
+            active: false,
         };
-        if rendezvous && self.0.gate.is_some() {
-            self.0.writable.wake();
-        }
         loop {
+            // notify_waiters covers every Notified created before it, even
+            // if the future has not been polled yet. Subscribe before checking.
             let changed = self.0.readable.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            {
-                let mut queue = self.0.lock_queue();
-                if let Some((item, offer)) = queue.receive(self.0.capacity) {
-                    // Retire this rendezvous slot before releasing the queue
-                    // lock, so a second send cannot use the completed receive.
-                    if waiting.active {
-                        queue.waiting_receivers -= 1;
-                        waiting.active = false;
-                    }
-                    drop(queue);
-                    self.wake_sender(offer);
-                    return Ok(item);
-                }
-                if queue.closed || queue.senders == 0 {
-                    return Err(RecvError::Disconnected);
-                }
+            match self.try_recv_inner(Some(&mut waiting)) {
+                Ok(item) => return Ok(item),
+                Err(TryRecvError::Disconnected) => return Err(RecvError::Disconnected),
+                Err(TryRecvError::Empty) => changed.await,
             }
-            changed.await;
         }
     }
 }
@@ -1092,6 +1143,121 @@ mod tests {
 
     impl Item for Ordinary {
         const ORDERED: bool = false;
+    }
+
+    #[test]
+    fn buffered_lengths_follow_admission_promotion_and_closure() {
+        let (tx, rx) = bounded(2);
+        let check_len = |expected| {
+            assert_eq!(tx.len(), expected);
+            assert_eq!(rx.len(), expected);
+        };
+        check_len(0);
+        tx.send(Ordinary(1)).unwrap();
+        check_len(1);
+        tx.try_send(Ordinary(2)).unwrap();
+        let mut third = Box::pin(tx.send_async(Ordinary(3)));
+        let mut fourth = Box::pin(tx.send_async(Ordinary(4)));
+        assert!(poll(third.as_mut()).is_pending());
+        assert!(poll(fourth.as_mut()).is_pending());
+        check_len(2);
+        assert_eq!(rx.try_recv().unwrap().0, 1);
+        assert!(matches!(poll(third.as_mut()), Poll::Ready(Ok(()))));
+        check_len(2);
+        assert_eq!(rx.drain().map(|item| item.0).collect::<Vec<_>>(), [2, 3]);
+        assert!(matches!(poll(fourth.as_mut()), Poll::Ready(Ok(()))));
+        check_len(1);
+        rx.close();
+        assert!(tx.is_disconnected() && rx.is_disconnected());
+        check_len(1);
+        assert_eq!(rx.try_recv().unwrap().0, 4);
+        check_len(0);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn cancelling_a_woken_receiver_does_not_strand_a_burst() {
+        for (tx, rx) in [bounded(2), unbounded()] {
+            for _ in 0..2 {
+                let mut cancelled = Box::pin(rx.recv_async());
+                let mut live = Box::pin(rx.recv_async());
+                assert!(poll(cancelled.as_mut()).is_pending());
+                let wakes = Arc::new(WakeCount::default());
+                let waker = Waker::from(Arc::clone(&wakes));
+                assert!(
+                    live.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                tx.try_send(Ordinary(1)).unwrap();
+                tx.send(Ordinary(2)).unwrap();
+                drop(cancelled);
+                assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+                assert!(matches!(poll(live.as_mut()), Poll::Ready(Ok(Ordinary(1)))));
+                assert_eq!(rx.try_recv().unwrap().0, 2);
+                assert!(rx.is_empty());
+            }
+            tx.try_send(Ordinary(3)).unwrap();
+            drop(rx);
+            assert!(tx.is_empty() && tx.is_disconnected());
+        }
+    }
+
+    #[test]
+    fn receiver_first_rendezvous_retires_only_the_consumed_slot() {
+        let (tx, rx) = bounded(0);
+        let mut first = Box::pin(rx.recv_async());
+        let mut second = Box::pin(rx.recv_async());
+        assert!(poll(first.as_mut()).is_pending());
+        assert!(poll(second.as_mut()).is_pending());
+        tx.send(Ordinary(1)).unwrap();
+        let mut send = Box::pin(tx.send_async(Ordinary(2)));
+        assert!(matches!(poll(send.as_mut()), Poll::Ready(Ok(()))));
+        assert_eq!(rx.len(), 2);
+        assert!(matches!(
+            poll(second.as_mut()),
+            Poll::Ready(Ok(Ordinary(1)))
+        ));
+        assert!(matches!(
+            tx.try_send(Ordinary(3)),
+            Err(TrySendError::Full(_))
+        ));
+        drop(first);
+        assert_eq!(rx.try_recv().unwrap().0, 2);
+        assert!(matches!(
+            tx.try_send(Ordinary(4)),
+            Err(TrySendError::Full(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn blocking_and_async_producers_make_progress_across_empty_transitions() {
+        for capacity in [0, 1, 8] {
+            let (tx, rx) = bounded(capacity);
+            let blocking = tx.clone();
+            let worker = tokio::task::spawn_blocking(move || {
+                for i in 0..128 {
+                    blocking.send(Ordinary(i)).unwrap();
+                }
+            });
+            let task = tokio::spawn(async move {
+                for i in 128..=255 {
+                    tx.send_async(Ordinary(i)).await.unwrap();
+                }
+            });
+            let mut seen = [false; 256];
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(Ordinary(i)) = rx.recv_async().await {
+                    assert!(!std::mem::replace(&mut seen[usize::from(i)], true));
+                }
+            })
+            .await
+            .expect("receiver stalled");
+            worker.await.unwrap();
+            task.await.unwrap();
+            assert!(seen.into_iter().all(|received| received));
+            assert!(rx.is_empty() && rx.is_disconnected());
+        }
     }
 
     #[test]

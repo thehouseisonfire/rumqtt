@@ -284,7 +284,8 @@ with their requests. On ordinary bounded queues, blocking and asynchronous
 senders wait in one FIFO. Under the queue lock, a receive either takes a
 waiting offer directly at capacity zero or fills the freed slot with the
 oldest offer. A drain takes the admitted batch before refilling those slots.
-The receiver wakes the matched sender after releasing the lock. Closing
+The receiver wakes the matched sender after releasing the lock, using
+the sender's notification or condition variable. Closing
 the lane records each waiting sender's position before waking the senders.
 Once closed, the queue can remove a request in constant time by moving the
 last offer into its slot and updating that sender's position. Cancellation
@@ -293,6 +294,15 @@ an open lane keeps up to 32 slots for reuse and a closed lane releases
 the entire offer buffer. Only ordered shutdown needs
 the additional shared lock for sequencing across queues. Caller-supplied
 Flume channels keep their own lifetime.
+
+Each lane publishes its buffered length and disconnected status under the
+queue lock. The driver can skip an empty, connected buffered lane using
+these atomic observations. The lock still protects every admission, removal
+and closure. A zero-capacity lane always checks for waiting senders under
+the lock because their offers do not count toward the buffered length.
+Receivers subscribe before checking the queue. The first insertion into
+an empty buffer wakes all subscribed receivers, so cancelling one receiver
+cannot strand the others.
 
 Once an ordinary graceful DISCONNECT has flushed, the driver releases the
 transport before awaiting the session store. A checkpoint error is still
