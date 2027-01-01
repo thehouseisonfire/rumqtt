@@ -356,6 +356,63 @@ async fn deferred_registration_racing_client_join_leaves_only_terminal_observers
     }
 }
 
+#[tokio::test]
+async fn shared_context_shutdown_settles_racing_registrations_and_rejects_late_ones() {
+    let context = ExecutionContext::new(ExecutionOptions::default()).unwrap();
+    let (config, mut rx) =
+        configuration(PublishAdmissionPolicy::RequireNegotiatedCapabilities, 4, 32);
+    let client = NativeClient::start_in(config, &context).unwrap();
+    // Withhold CONNACK so even a successful registration cannot admit the publish.
+    let _stream = server(&mut rx).await;
+    let handle = client.handle();
+    let command = || publish(QoS::AtLeastOnce, false);
+    let first = deferred(&handle, command());
+    assert!(first.poll().is_none());
+
+    // Reserve up front so shutdown races registration itself. A reservation
+    // acquired before shutdown must not allow a late registration through.
+    let racing = handle.reserve_pending_admission(5).unwrap();
+    let late = handle.reserve_pending_admission(5).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let raced = std::thread::scope(|scope| {
+        let producer = scope.spawn(|| {
+            barrier.wait();
+            handle.defer_admission(racing, command())
+        });
+        barrier.wait();
+        context.request_shutdown();
+        producer.join().unwrap()
+    });
+    let assert_shutdown = |error: Error| {
+        assert_eq!(error.kind(), ErrorKind::Shutdown);
+        assert_eq!(error.delivery_status(), DeliveryStatus::NotAdmitted);
+    };
+    let Err(error) = handle.defer_admission(late, command()) else {
+        panic!("registration succeeded after context shutdown");
+    };
+    assert_shutdown(error);
+    client.join(DEADLINE).unwrap();
+    let usage = handle.pending_admission_snapshot();
+    assert_eq!((usage.pending, usage.retained_bytes), (0, 0));
+    drop(client);
+    drop(handle);
+    context.join(DEADLINE).unwrap();
+    assert_eq!(context.state(), ExecutionState::Quiescent);
+    drop(context);
+
+    let assert_failed = |operation: PendingAdmissionHandle| {
+        let Some(PendingAdmissionOutcome::Failed(error)) = operation.poll() else {
+            panic!("expected a terminal failure after context shutdown");
+        };
+        assert_shutdown(error);
+    };
+    assert_failed(first);
+    match raced {
+        Ok(operation) => assert_failed(operation),
+        Err(error) => assert_shutdown(error),
+    }
+}
+
 #[cfg(feature = "ordered-shutdown")]
 #[tokio::test]
 async fn ordered_fence_excludes_publish_still_waiting_for_capabilities() {

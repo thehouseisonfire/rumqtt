@@ -150,19 +150,29 @@ including a winning failure. Core/C tests cover concurrent pending reservations,
 observer deadlines and ownership, copied caller inputs, independently owned completions,
 retained admitted/failed results after client destruction, cancelled ACK retry,
 retransmission authority, checkpoint loading, individual native oversize rejection,
-count/byte budgets, explicit recovery epochs, ordered-fence exclusion, registration
-racing joining, shared peers, keepalive/ACK progress and event-backpressure termination.
+count/byte budgets, explicit recovery epochs, ordered-fence exclusion, shared peers,
+keepalive/ACK progress and event-backpressure termination.
+The [C observer test](../native-wrappers/c/src/pending_admission/tests.rs)
+holds back CONNACK until two threads observe the same waiting publish. Both
+receive the same operation ID and distinct completions that resolve on one PUBACK.
+The [registration tests](../native-wrappers/wrapper-core/tests/publish_admission.rs)
+race deferred admission against client close and shared execution context shutdown.
+They check that shutdown rejects late registration, join releases pending storage,
+and retained handles still report non-admission after teardown.
 The native C fixture exercises all new APIs with two producers and independent event
 consumption, for both protocols on dedicated/shared execution. The producer example
 shows admission observation followed by MQTT completion observation.
 
 Validation on Linux:
 
+- The concurrent observer and shared-context shutdown tests each passed 100
+  consecutive runs. All 34 targeted C and core admission tests passed with
+  `--no-default-features --features ordered-shutdown,readiness,tracing-log-compat`.
 - Full core/C suites passed with default features and `--no-default-features`:
   `cargo test --manifest-path native-wrappers/Cargo.toml -p rumqttc-wrapper-core-next
   -p rumqttc-c-next`, with and without the latter flag.
 - Full C suites also passed with `--no-default-features --features
-  ordered-shutdown,tracing-log-compat`. All nine new C admission scenarios passed;
+  ordered-shutdown,tracing-log-compat`. All nine original C admission scenarios passed;
   the final retained-result assertion was rechecked with the targeted suite.
 - The CI core feature matrix passed all 19 profiles using `cargo hack test
   --manifest-path native-wrappers/Cargo.toml --each-feature --exclude-all-features

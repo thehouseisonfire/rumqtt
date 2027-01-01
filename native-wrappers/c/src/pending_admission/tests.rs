@@ -230,6 +230,60 @@ fn deferred_full_queue_admission_results_are_repeatable_and_completions_independ
 }
 
 #[test]
+fn concurrent_observers_receive_independent_completions_for_one_deferred_publish() {
+    for shared in [false, true] {
+        let mut client = Client::configured(2, shared, false, false, |_| {});
+        let pending = pending_publish(&client, 1);
+        let (ready, waiting) = mpsc::channel();
+        let (admitted, results) = mpsc::channel();
+
+        thread::scope(|scope| {
+            // The pending handle stays live until both observers have joined.
+            let observer = unsafe { &*pending };
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut state = 99;
+                    let status = unsafe {
+                        rumqttc_pending_admission_poll(
+                            observer,
+                            &raw mut state,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        )
+                    };
+                    assert_eq!((status, state), (11, 0));
+                    ready.send(()).unwrap();
+                    let (status, state, id, completion) = pending_result(observer);
+                    assert_eq!((status, state), (0, 2));
+                    assert_ne!(id, 0);
+                    assert!(!completion.is_null());
+                    admitted.send((id, completion.addr())).unwrap();
+                    let status = wait(completion);
+                    unsafe { rumqttc_completion_destroy(completion) };
+                    assert_eq!(status, 0);
+                });
+            }
+
+            // Withhold CONNACK until both observers see WAITING, then keep both
+            // completions live until we can compare them before a single PUBACK.
+            waiting.recv_timeout(DEADLINE).unwrap();
+            waiting.recv_timeout(DEADLINE).unwrap();
+            client.handshake();
+            let first = results.recv_timeout(DEADLINE).unwrap();
+            let second = results.recv_timeout(DEADLINE).unwrap();
+            assert_eq!(first.0, second.0);
+            assert_ne!(first.1, second.1);
+            let (header, body) = client.peer.frame();
+            assert_eq!(header, 0x32);
+            client.peer.send(vec![0x40, 2, body[3], body[4]]);
+        });
+        unsafe { rumqttc_pending_admission_release(pending) };
+        assert_empty(&client);
+    }
+}
+
+#[test]
 fn deferred_ack_cancellation_restores_authority_and_admission_consumes_aliases() {
     for shared in [false, true] {
         for protocol in [1, 2] {
