@@ -1,12 +1,19 @@
 #include "native_common.h"
 #include <string.h>
 
-static rumqttc_event_t *next(rumqttc_client_t *client, uint32_t expected, uint32_t packet, uint32_t protocol) {
+/* Never skip unexpected events when checking for duplicate observations. */
+static rumqttc_event_t *next_event(rumqttc_client_t *client, rumqttc_event_kind_t expected) {
   rumqttc_event_t *event = NULL;
-  uint32_t kind = 0;
+  rumqttc_event_kind_t kind = 0;
   CHECK(rumqttc_client_event_recv_timeout_ms(client, NATIVE_DEADLINE_MS, &event, NULL));
   CHECK(rumqttc_event_kind(event, &kind));
   REQUIRE(kind == expected);
+  return event;
+}
+
+static rumqttc_event_t *next_observation(rumqttc_client_t *client, rumqttc_event_kind_t expected, uint32_t packet,
+                                         uint32_t protocol) {
+  rumqttc_event_t *event = next_event(client, expected);
   rumqttc_protocol_observation_details_t info = RUMQTTC_PROTOCOL_OBSERVATION_DETAILS_INIT;
   /* ERROR_OUT_SUCCESS: rumqttc_event_protocol_observation */
   CHECK(rumqttc_event_protocol_observation(event, &info, NULL));
@@ -49,14 +56,10 @@ static void outgoing(rumqttc_client_t *client, uint32_t packet, uint32_t protoco
   if (!coarse && !precise)
     return;
   if (precise) {
-    rumqttc_event_t *event = next(client, RUMQTTC_EVENT_OUTGOING, packet, protocol);
+    rumqttc_event_t *event = next_observation(client, RUMQTTC_EVENT_OUTGOING, packet, protocol);
     rumqttc_event_destroy(event);
   } else {
-    rumqttc_event_t *event = NULL;
-    uint32_t kind = 0;
-    CHECK(rumqttc_client_event_recv_timeout_ms(client, NATIVE_DEADLINE_MS, &event, NULL));
-    CHECK(rumqttc_event_kind(event, &kind));
-    REQUIRE(kind == RUMQTTC_EVENT_OUTGOING);
+    rumqttc_event_t *event = next_event(client, RUMQTTC_EVENT_OUTGOING);
     rumqttc_protocol_observation_details_t info = RUMQTTC_PROTOCOL_OBSERVATION_DETAILS_INIT;
     /* ERROR_OUT_SUCCESS: rumqttc_event_protocol_observation */
     CHECK(rumqttc_event_protocol_observation(event, &info, NULL));
@@ -69,7 +72,7 @@ static rumqttc_event_t *incoming(rumqttc_client_t *client, uint32_t packet, uint
                                  uint8_t reason) {
   if (!selected)
     return NULL;
-  rumqttc_event_t *event = next(client, RUMQTTC_EVENT_PROTOCOL_OBSERVATION, packet, protocol);
+  rumqttc_event_t *event = next_observation(client, RUMQTTC_EVENT_PROTOCOL_OBSERVATION, packet, protocol);
   rumqttc_protocol_observation_details_t info = RUMQTTC_PROTOCOL_OBSERVATION_DETAILS_INIT;
   /* ERROR_OUT_SUCCESS: rumqttc_event_protocol_observation */
   CHECK(rumqttc_event_protocol_observation(event, &info, NULL));
@@ -119,7 +122,8 @@ static void run(uint32_t protocol, int coarse, int precise, int controls) {
   /* ERROR_OUT_SUCCESS: rumqttc_config_set_protocol_observations */
   CHECK(rumqttc_config_set_protocol_observations(config, flags, NULL));
   CHECK(rumqttc_client_start(config, &client, NULL));
-  rumqttc_event_t *connected = native_wait_event(client, RUMQTTC_EVENT_CONNECTED);
+  rumqttc_event_t *connected = next_event(client, RUMQTTC_EVENT_CONNECTED);
+  native_check_event_accessors(connected);
   rumqttc_protocol_observation_details_t metadata = RUMQTTC_PROTOCOL_OBSERVATION_DETAILS_INIT;
   REQUIRE(rumqttc_event_protocol_observation(connected, &metadata, NULL) == RUMQTTC_INVALID_STATE);
   REQUIRE(!metadata.present);
@@ -201,13 +205,19 @@ static void run(uint32_t protocol, int coarse, int precise, int controls) {
                                        &fence_options, &fence, NULL));
   native_wait_completion(fence, RUMQTTC_COMPLETION_QOS0_FLUSHED);
   outgoing(client, RUMQTTC_PACKET_PUBLISH, protocol, coarse, precise);
-  rumqttc_event_t *fence_event = NULL;
-  uint32_t fence_kind = 0;
-  CHECK(rumqttc_client_event_recv_timeout_ms(client, NATIVE_DEADLINE_MS, &fence_event, NULL));
-  CHECK(rumqttc_event_kind(fence_event, &fence_kind));
-  REQUIRE(fence_kind == RUMQTTC_EVENT_INCOMING_PUBLISH);
-  rumqttc_event_destroy(fence_event);
+  rumqttc_event_destroy(next_event(client, RUMQTTC_EVENT_INCOMING_PUBLISH));
   rumqttc_completion_destroy(fence);
+  if (protocol == RUMQTTC_PROTOCOL_V5) {
+    /* The lifecycle event must immediately follow the single broker DISCONNECT. */
+    rumqttc_event_t *disconnect = next_event(client, RUMQTTC_EVENT_BROKER_DISCONNECT);
+    uint8_t reason = 0;
+    CHECK(rumqttc_event_broker_disconnect(disconnect, &reason, NULL, NULL, NULL, NULL, NULL, NULL));
+    REQUIRE(reason == 0x80);
+    REQUIRE(rumqttc_event_protocol_observation(disconnect, &metadata, NULL) == RUMQTTC_INVALID_STATE);
+    REQUIRE(!metadata.present);
+    rumqttc_event_destroy(disconnect);
+    rumqttc_event_destroy(next_event(client, RUMQTTC_EVENT_DISCONNECTED));
+  }
   native_close_destroy(client);
   if (retained) {
     if (protocol == RUMQTTC_PROTOCOL_V5) {
@@ -243,7 +253,8 @@ static void inbound(uint32_t protocol, int manual) {
                                        &completion, NULL));
   native_wait_completion(completion, RUMQTTC_COMPLETION_QOS0_FLUSHED);
   rumqttc_completion_destroy(completion);
-  unsigned publishes = 0, pubrec = 0, pubrel = 0, pubcomp = 0, pingreq = 0, pingresp = 0;
+  uint16_t qos1_id = 0;
+  unsigned publishes = 0, puback = 0, pubrec = 0, pubrel = 0, pubcomp = 0, pingreq = 0, pingresp = 0;
   while (!pingresp) {
     rumqttc_event_t *event = NULL;
     uint32_t kind = 0;
@@ -251,8 +262,15 @@ static void inbound(uint32_t protocol, int manual) {
     CHECK(rumqttc_event_kind(event, &kind));
     if (kind == RUMQTTC_EVENT_INCOMING_PUBLISH) {
       ++publishes;
+      rumqttc_qos_t qos = 0;
       uint8_t available = 0;
-      CHECK(rumqttc_event_publish(event, NULL, NULL, NULL, NULL, NULL, &available));
+      CHECK(rumqttc_event_publish(event, NULL, NULL, &qos, NULL, NULL, &available));
+      if (qos == RUMQTTC_QOS_1) {
+        uint8_t present = 0;
+        REQUIRE(qos1_id == 0 && available == manual);
+        CHECK(rumqttc_event_publish_packet_id(event, &present, &qos1_id));
+        REQUIRE(present && qos1_id != 0);
+      }
       if (manual && available) {
         rumqttc_completion_t *acknowledged = NULL;
         CHECK(rumqttc_client_acknowledge_tracked(client, event, &acknowledged, NULL));
@@ -265,8 +283,12 @@ static void inbound(uint32_t protocol, int manual) {
       CHECK(rumqttc_event_protocol_observation(event, &info, NULL));
       REQUIRE(info.present && info.generation_present && info.connection_generation == 1);
       if (kind == RUMQTTC_EVENT_OUTGOING) {
-        REQUIRE(!info.reason_present && !info.properties_available);
-        if (info.packet_kind == RUMQTTC_PACKET_PUBREC)
+        REQUIRE(info.protocol == protocol && info.direction == RUMQTTC_DIRECTION_OUTGOING);
+        REQUIRE(!info.reason_present && !info.properties_available && !info.properties_present);
+        if (info.packet_kind == RUMQTTC_PACKET_PUBACK) {
+          REQUIRE(qos1_id != 0 && info.packet_id_present && info.packet_id == qos1_id);
+          ++puback;
+        } else if (info.packet_kind == RUMQTTC_PACKET_PUBREC)
           ++pubrec;
         else if (info.packet_kind == RUMQTTC_PACKET_PUBCOMP)
           ++pubcomp;
@@ -286,7 +308,9 @@ static void inbound(uint32_t protocol, int manual) {
     }
     rumqttc_event_destroy(event);
   }
-  REQUIRE(publishes == 2 && pubrec == 2 && pubrel == 2 && pubcomp == 2 && pingreq == 1 && pingresp == 1);
+  REQUIRE(publishes == 3 && puback == 1);
+  REQUIRE(pubrec == 2 && pubrel == 2 && pubcomp == 2);
+  REQUIRE(pingreq == 1 && pingresp == 1);
   native_close_destroy(client);
   rumqttc_config_destroy(config);
 }

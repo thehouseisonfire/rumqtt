@@ -514,9 +514,19 @@ class Broker:
                 qos = flags >> 1 & 3
                 if qos == 0:
                     if topic == b"observation-fence":
-                        stream.sendall(frame(3, 0, b"\x00\x01f" + (b"\x00" if protocol == 5 else b"") + b"fence"))
+                        fence = frame(3, 0, b"\x00\x01f" + (b"\x00" if protocol == 5 else b"") + b"fence")
+                        if protocol == 5:
+                            stream.sendall(fence + frame(14, 0, b"\x80\x00"))
+                            return
+                        stream.sendall(fence)
                     if topic == b"observation-inbound":
-                        wire = b"\x00\x01a\x40\x00" + (b"\x00" if protocol == 5 else b"") + b"incoming"
+                        suffix = (b"\x00" if protocol == 5 else b"") + b"incoming"
+                        qos1_id = b"\x40\x02"
+                        stream.sendall(frame(3, 2, b"\x00\x01a" + qos1_id + suffix))
+                        ack = read_frame(stream)
+                        if ack is None or ack[:2] != (4, 0) or ack[2][:2] != qos1_id:
+                            raise AssertionError(f"incorrect observation PUBACK: {ack!r}")
+                        wire = b"\x00\x01a\x40\x00" + suffix
                         stream.sendall(frame(3, 4, wire))
                         for duplicate in (True, False):
                             ack = read_frame(stream)
