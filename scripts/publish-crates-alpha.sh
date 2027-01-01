@@ -163,6 +163,10 @@ confirm_unmanaged_version_references() {
         ':(exclude)rumqttc-next/Cargo.toml' \
         ':(exclude)native-wrappers/wrapper-core/Cargo.toml' \
         ':(exclude)native-wrappers/c/Cargo.toml' \
+        ':(exclude)native-wrappers/codec-c/Cargo.toml' \
+        ':(exclude)native-wrappers/js/Cargo.toml' \
+        ':(exclude)native-wrappers/python/Cargo.toml' \
+        ':(exclude)session-store-file/adapter/Cargo.toml' \
         ':(exclude)README.md' \
         ':(exclude)MIGRATION.md' \
         ':(exclude)docs/recipes/proxies.md' \
@@ -312,15 +316,21 @@ replace_all_versions() {
     s/(rumqttc_v5 = \{[^}]*version = )"\Q'"$old"'\E"/$1"'"$new"'"/m;
   ' rumqttc-next/Cargo.toml
 
-    perl -0pi -e '
-    s/^version = "\Q'"$old"'\E"/version = "'"$new"'"/m;
-    s/(rumqttc_v4 = \{[^}]*version = )"\Q'"$old"'\E"/$1"'"$new"'"/m;
-    s/(rumqttc_v5 = \{[^}]*version = )"\Q'"$old"'\E"/$1"'"$new"'"/m;
-  ' native-wrappers/wrapper-core/Cargo.toml
+    # The wrapper uses dependency tables, each with a separate version line.
+    OLD_VERSION="$old" NEW_VERSION="$new" perl -pi -e '
+        s/^version = "\Q$ENV{OLD_VERSION}\E"$/version = "$ENV{NEW_VERSION}"/;
+    ' native-wrappers/wrapper-core/Cargo.toml
 
-    perl -0pi -e '
-    s/(rumqttc-wrapper-core-next = \{[^}]*version = )"\Q'"$old"'\E"/$1"'"$new"'"/m;
-  ' native-wrappers/c/Cargo.toml
+    NEW_VERSION="$new" perl -pi -e '
+        s/^(rumqttc-wrapper-core-next = \{[^}]*version = )"[^"]+"/${1}"$ENV{NEW_VERSION}"/;
+    ' native-wrappers/{c,js,python}/Cargo.toml
+
+    # Cargo resolves the optional session store even for a codec-only build.
+    NEW_VERSION="$new" perl -pi -e '
+        s/^(rumqttc-v[45] = \{[^}]*version = )"[^"]+"/${1}"$ENV{NEW_VERSION}"/;
+    ' session-store-file/adapter/Cargo.toml
+
+    scripts/codec-c-package.sh prepare "$new"
 
     if [[ "$old" != "$new" ]]; then
         OLD_VERSION="$old" NEW_VERSION="$new" perl -0pi -e '
@@ -405,7 +415,9 @@ verify_release() {
         -p rumqttc-v5-next \
         -p rumqttc-next
 
-    cargo check --manifest-path native-wrappers/Cargo.toml -p rumqttc-wrapper-core-next
+    cargo check --manifest-path native-wrappers/Cargo.toml -p rumqttc-wrapper-core-next -p mqttbytes-c-next
+    cargo check --manifest-path session-store-file/Cargo.toml -p rumqttc-session-store-file-next
+    scripts/codec-c-package.sh verify-local
 
     cargo test --locked --doc \
         -p mqttbytes-core-next \
@@ -435,6 +447,8 @@ verify_release() {
 commit_release() {
     local version="$1"
     git add CHANGELOG.md Cargo.lock native-wrappers/Cargo.lock native-wrappers/c/Cargo.toml \
+        native-wrappers/{codec-c,js,python}/Cargo.toml \
+        session-store-file/{Cargo.lock,adapter/Cargo.toml} \
         "${MANIFESTS[@]}" "${VERSIONED_DOCUMENTS[@]}"
     git commit -m "release(packages): cut ${version}" \
         -m "Prepare the coordinated rumqttc-next crates for release ${version}, cut the changelog, and verify the publishable packages."
@@ -601,6 +615,9 @@ main() {
     verify_release
     commit_release "$next"
     publish_release "$next"
+    # All three codecs are now indexed. Verify without the development registry
+    # before tagging the release. The C binding is released independently.
+    cargo package --locked --manifest-path native-wrappers/Cargo.toml -p mqttbytes-c-next
     create_tags "$next"
     maybe_push_and_release "$branch" "$next"
 

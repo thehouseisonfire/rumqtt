@@ -1,0 +1,6 @@
+language = "C"
+include_guard = "MQTTBYTES_H"
+cpp_compat = true
+usize_is_size_t = true
+style = "both"
+autogen_warning = "/* Generated from mqttbytes-c-next. See README.md for the ownership and ABI contract. */"

@@ -9,6 +9,12 @@ publication, tags, and the GitHub Release.
 - Decide the exact version and whether it is a stable or prerelease. The
   scripts reject the wrong release channel; when manifests already contain the
   intended version, select `current` at the prompt.
+- Use current stable Cargo for the coordinated release. Run
+  `scripts/codec-c-package.sh verify-local` to test the standalone C package
+  against the three staged codec crates. Both release scripts repeat this
+  check and verify the C package against crates.io after indexing, before
+  tagging. The C binding keeps its independent version and publication step.
+  See the [codec packaging guide](native-wrappers/codec-c/README.md#package-verification).
 - Review the complete `Unreleased` changelog section for accuracy, useful
   migration detail, correct v4/v5 scope, and clearly identified breaking
   changes.

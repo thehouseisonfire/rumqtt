@@ -1,8 +1,11 @@
 # rumqttc native wrappers
 
-This independent workspace contains the host-neutral wrapper infrastructure and
-native APIs for the MQTT 3.1.1 and MQTT 5 clients:
+This independent workspace contains the standalone C packet codec and
+native client APIs for MQTT 3.1.1 and MQTT 5.
 
+- [`codec-c`](codec-c/README.md) provides the independent C packet codec.
+  It depends directly on the MQTT wire codecs and has its own
+  [packet and field inventory](codec-c/PARITY.md).
 - [`wrapper-core`](wrapper-core/README.md) owns the protocol-neutral native
   client driver and wrapper-facing Rust API.
 - [`c`](c/README.md) exposes that API as a versioned C ABI and packages shared
@@ -14,7 +17,7 @@ native APIs for the MQTT 3.1.1 and MQTT 5 clients:
 - [`parity-audit`](parity-audit/README.md) is unpublished repository tooling for
   reviewing declaration coverage and mappings at both native boundaries.
 
-These crates share a workspace because the native APIs adapt wrapper core and
+The managed client APIs share a workspace because they adapt wrapper core and
 their command, event, completion, and lifecycle contracts must remain coordinated.
 The workspace stays in this repository because wrapper core tracks both client
 implementations closely.

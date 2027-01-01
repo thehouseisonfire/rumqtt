@@ -1199,6 +1199,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqttbytes-c-next"
+version = "0.1.0-alpha"
+dependencies = [
+ "cbindgen",
+ "mqttbytes-core-next",
+ "mqttbytes-v4-next",
+ "mqttbytes-v5-next",
+]
+
+[[package]]
 name = "mqttbytes-core-next"
 version = "0.35.0"
 dependencies = [
@@ -1832,7 +1842,7 @@ dependencies = [
 
 [[package]]
 name = "rumqttc-wrapper-core-next"
-version = "0.35.0-alpha-1"
+version = "0.35.0"
 dependencies = [
  "arc-swap",
  "async-tungstenite",

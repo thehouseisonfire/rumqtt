@@ -17,6 +17,7 @@ on:
       - 'docs/c-abi-*.md'
       - 'pyproject.toml'
       - '.pre-commit-config.yaml'
+      - 'scripts/codec-c-package.sh'
       - 'scripts/publish-crates.sh'
       - 'scripts/publish-crates-alpha.sh'
       - '.github/workflows/c-api-release.yml'
@@ -92,6 +93,27 @@ jobs:
         run: |
           cargo package --locked --list -p rumqttc-wrapper-core-next
           cargo package --locked --list -p rumqttc-c-next
+
+      - name: Build standalone codec packages through Cargo's temporary registry
+        if: ${{ runner.os == 'Linux' }}
+        run: ../scripts/codec-c-package.sh verify-local
+
+      - name: Standalone C packet codec
+        run: |
+          cargo build --locked --release -p mqttbytes-c-next
+          cargo tree --locked -p mqttbytes-c-next --edges normal --prefix none > target/codec-deps.txt
+          if grep -E '^(rumqttc|tokio|mio |socket2 )' target/codec-deps.txt; then
+            echo "Unexpected client or networking dependency in the standalone codec"
+            exit 1
+          fi
+          cmake -S codec-c -B target/codec-tests -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build target/codec-tests --config Release
+          ctest --test-dir target/codec-tests -C Release --output-on-failure
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cmake --install target/codec-tests --config Release --prefix "$PWD/target/codec-install"
+          else
+            codec-c/tests/relocate.sh target/codec-tests
+          fi
 
       - name: Lint wrapper crates
         env:

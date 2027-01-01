@@ -267,6 +267,13 @@
 
 ### Added
 
+- `mqttbytes-c-next` provides a standalone C codec for all MQTT 3.1.1 and
+  MQTT 5 packet types. It supports bounded framing, validated packet builders,
+  caller-buffer encoding, owned decoding and scoped payload inspection.
+  The macOS dylib uses a relocatable `@rpath` install name. Build from the
+  checkout until the coordinated codec release reaches crates.io.
+  See the [C codec guide](native-wrappers/codec-c/README.md).
+
 - Wrapper-core and C clients can asynchronously approve, delay or stop eligible
   classified retries in MQTT 3.1.1 and MQTT 5. Callbacks receive sanitized
   failure details and retry counts. Timeout or abandonment stops retries.

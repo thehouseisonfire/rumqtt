@@ -20,6 +20,9 @@ The ledger distinguishes excluded native driver/session representations and Rust
 utilities from value projections whose exact boundary evidence remains pending.
 Pending entries enforce declaration review and do not establish value parity.
 
+The [standalone C packet codec](../codec-c/PARITY.md) has a separate inventory.
+It maps the borrowed MQTT codecs directly to C outside these client boundaries.
+
 <!-- parity-audit:begin -->
 
 Generated from `parity.json`; edit reviewed decisions there. Declaration coverage

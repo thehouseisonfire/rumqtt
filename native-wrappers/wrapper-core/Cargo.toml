@@ -1,6 +1,6 @@
 [package]
 name = "rumqttc-wrapper-core-next"
-version = "0.35.0-alpha-1"
+version = "0.35.0"
 publish = true
 description = "Owned, protocol-neutral support for native rumqttc wrappers"
 keywords = ["mqtt", "iot", "wrapper", "ffi"]
