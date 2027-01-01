@@ -23,10 +23,6 @@ use crate::{
 use futures_util::FutureExt;
 use rumqttc_core::ack_submissions::{AckDelivery, AckSubmissions, PendingManualQos2};
 
-#[cfg(not(feature = "ordered-shutdown"))]
-use flume::{Receiver, Sender, bounded, unbounded};
-
-#[cfg(feature = "ordered-shutdown")]
 use rumqttc_core::admission::{Receiver, Sender, bounded, unbounded};
 
 use rumqttc_core::{
@@ -136,6 +132,11 @@ pub struct RequestEnvelope {
     replay_delay: ReplayDelay,
     #[cfg(feature = "ordered-shutdown")]
     pub(crate) meta: crate::disconnect::RequestMeta,
+}
+
+#[cfg(not(feature = "ordered-shutdown"))]
+impl rumqttc_core::admission::Item for RequestEnvelope {
+    const ORDERED: bool = false;
 }
 
 impl RequestEnvelope {
@@ -626,8 +627,8 @@ pub struct EventLoopDiagnostics {
     pub connected: bool,
     /// Whether a graceful disconnect has been requested and is waiting for outbound work to drain.
     pub disconnecting: bool,
-    /// Whether disconnect processing has completed and further polling will return
-    /// [`ConnectionError::RequestsDone`].
+    /// Whether the driver has stopped reconnecting after disconnect.
+    /// Polling can still deliver a flushed DISCONNECT event before [`ConnectionError::RequestsDone`].
     pub disconnect_complete: bool,
     /// Request and replay queue depths observed by the event loop.
     pub queues: QueueDiagnostics,
@@ -922,6 +923,9 @@ pub struct EventLoop {
     shutdown_phase: crate::ShutdownPhase,
 
     disconnect_complete: bool,
+    // Only a successfully flushed graceful DISCONNECT can survive cancellation
+    // as a deliverable event. Immediate shutdown may still be waiting to flush.
+    flushed_disconnect_pending: bool,
     active_redirect: Option<ActiveRedirect>,
     pending_redirect_origin_qos2: Option<Box<PendingRedirectOriginQos2>>,
     pending_server_redirect: Option<PendingServerRedirect>,
@@ -1040,18 +1044,8 @@ pub enum Event {
 
 impl Drop for EventLoop {
     fn drop(&mut self) {
-        if let Some(admission) = &self.publish_admission {
-            admission.close();
-        }
-        // Channel storage can outlive its receiver while clients retain senders. Retire owned
-        // notices here so shutdown releases reservations even for work never polled.
-        let publish_queued = self.requests_rx.len();
-        let control_queued = self.control_requests_rx.len();
-        self.requests_rx.drain().take(publish_queued).for_each(drop);
-        self.control_requests_rx
-            .drain()
-            .take(control_queued)
-            .for_each(drop);
+        // Close all lanes before the receivers drop their admitted requests.
+        self.close_request_admission();
     }
 }
 
@@ -1200,56 +1194,7 @@ impl EventLoop {
         Sender<RequestEnvelope>,
         Sender<RequestEnvelope>,
     ) {
-        #[cfg(feature = "ordered-shutdown")]
-        let cap = match capacity {
-            RequestChannelCapacity::Bounded(cap) => Some(cap),
-            RequestChannelCapacity::Unbounded => None,
-        };
-
-        #[cfg(feature = "ordered-shutdown")]
-        let gate = Arc::default();
-
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (requests_tx, requests_rx) = match capacity {
-            RequestChannelCapacity::Bounded(cap) => bounded(cap),
-            RequestChannelCapacity::Unbounded => unbounded(),
-        };
-
-        #[cfg(feature = "ordered-shutdown")]
-        let (requests_tx, requests_rx) =
-            rumqttc_core::admission::channel(cap, Arc::clone(&gate), false);
-
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (control_requests_tx, control_requests_rx) = match capacity {
-            RequestChannelCapacity::Bounded(cap) => bounded(cap),
-            RequestChannelCapacity::Unbounded => unbounded(),
-        };
-
-        #[cfg(feature = "ordered-shutdown")]
-        let (control_requests_tx, control_requests_rx) =
-            rumqttc_core::admission::channel(cap, Arc::clone(&gate), false);
-
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (immediate_disconnect_tx, immediate_disconnect_rx) = unbounded();
-
-        #[cfg(feature = "ordered-shutdown")]
-        let (immediate_disconnect_tx, immediate_disconnect_rx) =
-            rumqttc_core::admission::channel(None, gate, true);
-
-        let eventloop = Self::with_channel(
-            options,
-            requests_rx,
-            control_requests_rx,
-            immediate_disconnect_rx,
-            RetainedRequestSenders::default(),
-            None,
-        );
-        (
-            eventloop,
-            requests_tx,
-            control_requests_tx,
-            immediate_disconnect_tx,
-        )
+        Self::new_for_async_client_with_capacity_and_admission(options, capacity, None)
     }
 
     pub(crate) fn new_for_async_client_with_capacity_and_admission(
@@ -1404,6 +1349,7 @@ impl EventLoop {
             shutdown_phase: crate::ShutdownPhase::Open,
 
             disconnect_complete: false,
+            flushed_disconnect_pending: false,
             active_redirect: None,
             pending_redirect_origin_qos2: None,
             pending_server_redirect: None,
@@ -2009,11 +1955,24 @@ impl EventLoop {
         }
     }
 
+    fn close_request_admission(&self) {
+        #[cfg(feature = "ordered-shutdown")]
+        self.requests_rx.gate().terminate();
+        #[cfg(not(feature = "ordered-shutdown"))]
+        {
+            self.requests_rx.close();
+            self.control_requests_rx.close();
+            self.immediate_disconnect_rx.close();
+        }
+        if let Some(admission) = &self.publish_admission {
+            admission.close();
+        }
+    }
+
     fn drop_unprocessed_requests(&mut self) {
         self.pending_redirect_origin_qos2 = None;
         self.reconnect_topic_aliases = None;
-        #[cfg(feature = "ordered-shutdown")]
-        self.requests_rx.gate().terminate();
+        self.close_request_admission();
 
         #[cfg(feature = "ordered-shutdown")]
         if self.requests_rx.gate().has_fence() {
@@ -2028,6 +1987,7 @@ impl EventLoop {
         self.discard_pending_requests(drop);
         self.requests_rx.drain().for_each(drop);
         self.control_requests_rx.drain().for_each(drop);
+        self.immediate_disconnect_rx.drain().for_each(drop);
     }
 
     /// Clears eventloop and state tracking bound to a previous session.
@@ -3863,6 +3823,7 @@ impl EventLoop {
                 // The timeout closes the network without sending DISCONNECT. Normalize
                 // all in-flight protocol state into replay envelopes before replacing
                 // the durable checkpoint, then discard terminal in-memory work.
+                self.close_request_admission();
                 self.clean_with_notice_reason(NoticeFailureReason::SessionReset);
                 self.disconnect_complete = true;
                 self.checkpoint_after_connection_loss().await?;
@@ -3940,7 +3901,7 @@ impl EventLoop {
                 // The timeout closes the network without sending DISCONNECT. Normalize
                 // all in-flight protocol state into replay envelopes before replacing
                 // the durable checkpoint, then discard terminal in-memory work.
-                self.requests_rx.gate().terminate();
+                self.close_request_admission();
                 self.clean_with_notice_reason(NoticeFailureReason::SessionReset);
                 self.disconnect_complete = true;
                 self.checkpoint_after_connection_loss().await?;
@@ -4052,6 +4013,18 @@ impl EventLoop {
         if self.disconnect_complete {
             #[cfg(feature = "ordered-shutdown")]
             self.requests_rx.gate().terminate();
+            if std::mem::take(&mut self.flushed_disconnect_pending)
+                && matches!(
+                    self.state.events.front(),
+                    Some(Event::Outgoing(Outgoing::Disconnect))
+                )
+            {
+                return self
+                    .state
+                    .events
+                    .pop_front()
+                    .ok_or(ConnectionError::RequestsDone);
+            }
             return Err(ConnectionError::RequestsDone);
         }
 
@@ -4887,6 +4860,7 @@ impl EventLoop {
                     }
                     *should_flush = true;
                 }
+                self.close_request_admission();
                 self.disconnect_complete = true;
                 Ok(BatchControl::Stop)
             }
@@ -5208,27 +5182,36 @@ impl EventLoop {
             }
         }
 
-        #[cfg(feature = "ordered-shutdown")]
-        self.requests_rx.gate().terminate();
         self.drop_unprocessed_requests();
-        self.checkpoint_after_connection_loss().await?;
-        // Release the transport before waking the ordered waiter, even if
-        // the caller keeps the event loop alive and never polls again.
-        self.close_transport();
-        self.disconnect_complete = true;
         #[cfg(feature = "ordered-shutdown")]
         if self.ordered_packet.is_some() {
+            // The ordered notice includes persistence in its deadline and result.
+            self.checkpoint_after_connection_loss().await?;
+            self.close_transport();
+            self.disconnect_complete = true;
             self.ensure_ordered_deadline()?;
             self.finish_ordered(Ok(()));
             self.discard_shutdown_work(false);
             self.shutdown_phase = crate::ShutdownPhase::Completed;
+            return self
+                .state
+                .events
+                .pop_front()
+                .ok_or(ConnectionError::RequestsDone);
         }
 
-        Ok(self
-            .state
+        // Retire the transport immediately, but leave the committed event in
+        // the public queue until this poll or its successor can deliver it.
+        self.close_transport();
+        self.disconnect_complete = true;
+        self.flushed_disconnect_pending = true;
+        let result = self.checkpoint_after_connection_loss().await;
+        self.flushed_disconnect_pending = false;
+        result?;
+        self.state
             .events
             .pop_front()
-            .expect("disconnect transition must queue an event"))
+            .ok_or(ConnectionError::RequestsDone)
     }
 
     // Only a successfully flushed PINGREQ advances this deadline. Application
@@ -6615,10 +6598,6 @@ mod tests {
         UnsubAckReason,
     };
     use bytes::{Bytes, BytesMut};
-    #[cfg(not(feature = "ordered-shutdown"))]
-    use flume::TryRecvError;
-
-    #[cfg(feature = "ordered-shutdown")]
     use rumqttc_core::admission::TryRecvError;
 
     use std::future::Future;
@@ -17827,7 +17806,11 @@ impl EventLoop {
     /// Returns connection, protocol, or request-processing errors encountered while polling.
     pub async fn poll(&mut self) -> Result<Event, ConnectionError> {
         self.attach_ack_tracking();
-        self.poll_inner().await
+        let result = self.poll_inner().await;
+        if matches!(result, Err(ConnectionError::RequestsDone)) {
+            self.drop_unprocessed_requests();
+        }
+        result
     }
 }
 

@@ -40,7 +40,7 @@ enum StoreOperation {
 struct FaultStoreState {
     session: Option<PersistedSession>,
     failures: VecDeque<StoreOperation>,
-    stall_save: bool,
+    save_release: Option<Arc<tokio::sync::Notify>>,
     defer_clear: bool,
     calls: Vec<StoreOperation>,
 }
@@ -56,7 +56,7 @@ impl FaultSessionStore {
             state: Arc::new(Mutex::new(FaultStoreState {
                 session,
                 failures: VecDeque::new(),
-                stall_save: false,
+                save_release: None,
                 defer_clear: false,
                 calls: Vec::new(),
             })),
@@ -106,8 +106,9 @@ impl SessionStore for FaultSessionStore {
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionStoreError>> + Send + 'a>> {
         Box::pin(async move {
             self.begin(StoreOperation::Save)?;
-            if self.state.lock().unwrap().stall_save {
-                std::future::pending::<()>().await;
+            let release = self.state.lock().unwrap().save_release.clone();
+            if let Some(release) = release {
+                release.notified().await;
             }
             self.state.lock().unwrap().session = Some(session.clone());
             Ok(())
@@ -3139,7 +3140,7 @@ async fn shutdown_timeout_clears_only_a_confirmed_zero_expiry_session() {
             options.set_session_expiry_interval(Some(0));
             ConnectBehavior::StallAfterConnect
         };
-        store.state.lock().unwrap().stall_save = true;
+        store.state.lock().unwrap().save_release = Some(Arc::new(tokio::sync::Notify::new()));
         let (client, mut driver) = AsyncClient::builder(options).build();
         // Expire the fence only after the attempt has reached the intended await.
         let mut attempt = Box::pin(driver.poll());
@@ -5233,6 +5234,11 @@ async fn disconnect_closes_transport_before_the_next_poll() {
             let eof = broker.framed.readb(&mut broker.incoming).await.unwrap_err();
             assert_eq!(eof.kind(), ErrorKind::ConnectionAborted);
 
+            #[cfg(not(feature = "ordered-shutdown"))]
+            assert_matches!(
+                client.try_subscribe_tracked("after/shutdown", QoS::AtLeastOnce),
+                Err(ClientError::RequestChannelDisconnected(_))
+            );
             let diagnostics = eventloop.diagnostics();
             assert!(diagnostics.disconnect_complete);
             assert!(!diagnostics.connected);
@@ -5988,4 +5994,245 @@ async fn server_keep_alive_zero_disables_keepalive_pings() {
         packet.is_none(),
         "PINGREQ should not be sent when Server Keep Alive is 0, but received {packet:?}"
     );
+}
+
+#[cfg(not(feature = "ordered-shutdown"))]
+#[tokio::test]
+async fn waiting_zero_capacity_senders_progress_while_network_is_readable() {
+    use futures_util::FutureExt;
+
+    let (listener, port) = reserve_listener().await;
+    let mut options = MqttOptions::new("sender-first", ("127.0.0.1", port));
+    options.set_keep_alive(0).set_read_batch_size(1);
+    let (client, mut driver) = AsyncClient::builder(options).capacity(0).build();
+    let (connected, mut broker) = tokio::join!(
+        driver.poll(),
+        TestBroker::from_listener(
+            listener,
+            ConnectBehavior::Accept {
+                session_saved: false
+            }
+        )
+    );
+    assert_matches!(connected.unwrap(), Event::Incoming(Packet::ConnAck(_)));
+    broker.publish_burst(32, QoS::AtMostOnce).await;
+    assert_matches!(
+        driver.poll().await.unwrap(),
+        Event::Incoming(Packet::Publish(_))
+    );
+
+    // Poll each sender only once before arbitration. A readable socket
+    // must not require a second sender poll to complete the handoff.
+    for disconnect in [false, true] {
+        let mut send = Box::pin(async {
+            if disconnect {
+                client.disconnect().await
+            } else {
+                client
+                    .publish("out", vec![1], PublishOptions::new(QoS::AtMostOnce))
+                    .await
+            }
+        });
+        assert!(send.as_mut().now_or_never().is_none());
+        let expected = if disconnect {
+            Outgoing::Disconnect
+        } else {
+            Outgoing::Publish(0)
+        };
+        let mut sent = false;
+        for _ in 0..4 {
+            let event = time::timeout(PHASE_TIMEOUT, driver.poll())
+                .await
+                .unwrap()
+                .unwrap();
+            if event == Event::Outgoing(expected.clone()) {
+                sent = true;
+                break;
+            }
+            assert_matches!(event, Event::Incoming(Packet::Publish(_)));
+        }
+        assert!(sent, "waiting sender starved by network reads");
+        send.now_or_never().expect("request was received").unwrap();
+    }
+}
+
+#[cfg(not(feature = "ordered-shutdown"))]
+#[tokio::test]
+async fn terminal_drain_resolves_admitted_controls_and_rejects_waiting_senders() {
+    use futures_util::FutureExt;
+
+    let options = MqttOptions::new("terminal", "localhost");
+    let (client, mut driver) = AsyncClient::builder(options).capacity(1).build();
+    let notice = client
+        .try_subscribe_tracked("admitted", QoS::AtLeastOnce)
+        .unwrap();
+    let waiting = client.subscribe("waiting", QoS::AtLeastOnce);
+    tokio::pin!(waiting);
+    assert!(waiting.as_mut().now_or_never().is_none());
+
+    client.try_disconnect_now().unwrap();
+    assert_matches!(driver.poll().await, Err(ConnectionError::RequestsDone));
+    assert_matches!(
+        notice.wait_async().now_or_never(),
+        Some(Err(SubscribeNoticeError::Recv))
+    );
+    assert_matches!(
+        waiting.now_or_never(),
+        Some(Err(ClientError::RequestChannelDisconnected(_)))
+    );
+    assert_matches!(
+        client.try_disconnect_now(),
+        Err(ClientError::RequestChannelDisconnected(_))
+    );
+}
+
+async fn assert_blocked_requests_returned(
+    client: &AsyncClient,
+    shutdown: impl Future<Output = ()>,
+) {
+    use futures_util::FutureExt;
+
+    client.try_subscribe("admitted", QoS::AtLeastOnce).unwrap();
+    client
+        .try_publish("admitted", "first", PublishOptions::at_least_once())
+        .unwrap();
+    let subscribe = client.subscribe("waiting", QoS::AtLeastOnce);
+    let publish = client.publish("waiting", "second", PublishOptions::at_least_once());
+    tokio::pin!(subscribe, publish);
+    assert!(subscribe.as_mut().now_or_never().is_none());
+    assert!(publish.as_mut().now_or_never().is_none());
+
+    shutdown.await;
+
+    assert_matches!(
+        subscribe.now_or_never(),
+        Some(Err(ClientError::RequestChannelDisconnected(request)))
+            if matches!(request.as_ref(), Request::Subscribe(s) if s.filters[0].path == "waiting")
+    );
+    assert_matches!(
+        publish.now_or_never(),
+        Some(Err(ClientError::RequestChannelDisconnected(request)))
+            if matches!(request.as_ref(), Request::Publish(p) if p.topic == "waiting" && p.payload == "second")
+    );
+}
+
+#[tokio::test]
+async fn dropping_eventloop_returns_blocked_requests() {
+    let options = MqttOptions::new("drop", "localhost");
+    let (client, driver) = AsyncClient::builder(options).capacity(1).build();
+    assert_blocked_requests_returned(&client, async { drop(driver) }).await;
+}
+
+#[tokio::test]
+async fn graceful_disconnect_timeout_returns_blocked_requests() {
+    use futures_util::FutureExt;
+
+    let (listener, port) = reserve_listener().await;
+    let options = MqttOptions::new("timeout", ("127.0.0.1", port));
+    let (client, mut driver) = AsyncClient::builder(options).capacity(1).build();
+    let (connected, _broker) = tokio::join!(
+        driver.poll(),
+        TestBroker::from_listener(
+            listener,
+            ConnectBehavior::Accept {
+                session_saved: false
+            }
+        )
+    );
+    assert_matches!(connected.unwrap(), Event::Incoming(Packet::ConnAck(_)));
+
+    // Leave a PUBACK outstanding so the driver waits for the graceful deadline.
+    client
+        .try_publish("inflight", "payload", PublishOptions::at_least_once())
+        .unwrap();
+    assert_matches!(
+        driver.poll().await.unwrap(),
+        Event::Outgoing(Outgoing::Publish(_))
+    );
+    time::pause();
+    let timeout = Duration::from_secs(1);
+    client.try_disconnect_with_timeout(timeout).unwrap();
+    let disconnect = driver.poll();
+    tokio::pin!(disconnect);
+    assert!(disconnect.as_mut().now_or_never().is_none());
+
+    assert_blocked_requests_returned(&client, async {
+        time::advance(timeout).await;
+        assert_matches!(disconnect.await, Err(ConnectionError::DisconnectTimeout));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn flushed_graceful_disconnect_stays_terminal_after_interrupted_checkpoint() {
+    for (expiry, cancel, consume_directly) in [
+        (PERSISTENT_SESSION_EXPIRY, false, false),
+        (PERSISTENT_SESSION_EXPIRY, true, false),
+        (PERSISTENT_SESSION_EXPIRY, true, true),
+        (0, false, false),
+    ] {
+        let (listener, port) = reserve_listener().await;
+        let store = FaultSessionStore::new(None);
+        let mut options = MqttOptions::new("terminal", ("127.0.0.1", port));
+        options
+            .set_clean_start(false)
+            .set_session_expiry_interval(Some(expiry))
+            .set_session_store(store.clone());
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        let (connected, mut broker) = tokio::join!(
+            driver.poll(),
+            TestBroker::from_listener(
+                listener,
+                ConnectBehavior::Accept {
+                    session_saved: false
+                }
+            )
+        );
+        assert_matches!(connected.unwrap(), Event::Incoming(Packet::ConnAck(_)));
+
+        client.disconnect().await.unwrap();
+        if cancel {
+            let release = Arc::new(tokio::sync::Notify::new());
+            store.state.lock().unwrap().save_release = Some(release.clone());
+            assert!(futures_util::FutureExt::now_or_never(driver.poll()).is_none());
+            assert_eq!(store.calls().last(), Some(&StoreOperation::Save));
+            release.notify_one();
+        } else {
+            store.fail_next(if expiry == 0 {
+                StoreOperation::Clear
+            } else {
+                StoreOperation::Save
+            });
+            assert_matches!(driver.poll().await, Err(ConnectionError::SessionStore(_)));
+        }
+        let diagnostics = driver.diagnostics();
+        assert!(diagnostics.disconnect_complete);
+        assert!(!diagnostics.connected);
+        assert!(diagnostics.session.connack.is_none());
+        assert_matches!(
+            broker.read_packet_with_timeout(PHASE_TIMEOUT).await,
+            Some(Packet::Disconnect(_))
+        );
+        assert_matches!(
+            client.try_subscribe("late", QoS::AtMostOnce),
+            Err(ClientError::RequestChannelDisconnected(_))
+        );
+        if cancel {
+            if consume_directly {
+                assert_matches!(
+                    driver.state.events.pop_front(),
+                    Some(Event::Outgoing(Outgoing::Disconnect))
+                );
+            } else {
+                assert_matches!(
+                    time::timeout(PHASE_TIMEOUT, driver.poll()).await.unwrap(),
+                    Ok(Event::Outgoing(Outgoing::Disconnect))
+                );
+            }
+        }
+        assert_matches!(
+            time::timeout(PHASE_TIMEOUT, driver.poll()).await.unwrap(),
+            Err(ConnectionError::RequestsDone)
+        );
+    }
 }

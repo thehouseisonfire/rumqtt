@@ -482,9 +482,6 @@ fn map_plain_try_send_error(error: TrySendError<Request>) -> ClientError {
     }
 }
 
-#[cfg(not(feature = "ordered-shutdown"))]
-type ControlSender = Sender<RequestEnvelope>;
-#[cfg(feature = "ordered-shutdown")]
 type ControlSender = rumqttc_core::admission::Sender<RequestEnvelope>;
 
 #[derive(Clone, Debug)]
@@ -494,18 +491,8 @@ enum RequestSender {
         #[cfg(feature = "async-redirect")]
         redirect_shutdown: std::sync::Arc<tokio::sync::Notify>,
         ack_submissions: std::sync::Weak<rumqttc_core::ack_submissions::AckSubmissions>,
-        #[cfg(not(feature = "ordered-shutdown"))]
-        requests: Sender<RequestEnvelope>,
-
-        #[cfg(feature = "ordered-shutdown")]
         requests: rumqttc_core::admission::Sender<RequestEnvelope>,
-
         control_requests: ControlSender,
-
-        #[cfg(not(feature = "ordered-shutdown"))]
-        immediate_disconnect: Sender<RequestEnvelope>,
-
-        #[cfg(feature = "ordered-shutdown")]
         immediate_disconnect: rumqttc_core::admission::Sender<RequestEnvelope>,
     },
 }
@@ -521,46 +508,31 @@ fn into_request(envelope: RequestEnvelope) -> Request {
     envelope.request
 }
 
-#[cfg(not(feature = "ordered-shutdown"))]
-fn map_send_envelope_error(err: SendError<RequestEnvelope>) -> ClientError {
-    ClientError::RequestChannelDisconnected(Box::new(into_request(err.into_inner())))
-}
-
-#[cfg(feature = "ordered-shutdown")]
 fn map_send_envelope_error(
     err: rumqttc_core::admission::SendError<RequestEnvelope>,
 ) -> ClientError {
+    #[cfg(feature = "ordered-shutdown")]
     if err.0.meta.invalid_timeout {
         return ClientError::InvalidDisconnectTimeout;
     }
+    #[cfg(feature = "ordered-shutdown")]
     if err.0.meta.closing {
         return ClientError::Closing(Box::new(into_request(err.into_inner())));
     }
     ClientError::RequestChannelDisconnected(Box::new(into_request(err.into_inner())))
 }
 
-#[cfg(not(feature = "ordered-shutdown"))]
-fn map_try_send_envelope_error(err: TrySendError<RequestEnvelope>) -> ClientError {
-    match err {
-        TrySendError::Full(envelope) => {
-            ClientError::RequestChannelFull(Box::new(into_request(envelope)))
-        }
-        TrySendError::Disconnected(envelope) => {
-            ClientError::RequestChannelDisconnected(Box::new(into_request(envelope)))
-        }
-    }
-}
-
-#[cfg(feature = "ordered-shutdown")]
 fn map_try_send_envelope_error(
     err: rumqttc_core::admission::TrySendError<RequestEnvelope>,
 ) -> ClientError {
     use rumqttc_core::admission::TrySendError;
+    #[cfg(feature = "ordered-shutdown")]
     if let TrySendError::Disconnected(ref envelope) = err
         && envelope.meta.invalid_timeout
     {
         return ClientError::InvalidDisconnectTimeout;
     }
+    #[cfg(feature = "ordered-shutdown")]
     if let TrySendError::Disconnected(ref envelope) = err
         && envelope.meta.closing
     {
@@ -5989,22 +5961,10 @@ mod test {
 
     #[test]
     fn tracked_unsubscribe_uses_control_request_channel() {
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (requests, requests_rx) = flume::bounded(1);
-
-        #[cfg(feature = "ordered-shutdown")]
         let (requests, requests_rx) = rumqttc_core::admission::bounded(1);
 
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (control_requests, control_requests_rx) = flume::bounded(1);
-
-        #[cfg(feature = "ordered-shutdown")]
         let (control_requests, control_requests_rx) = rumqttc_core::admission::bounded(1);
 
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (immediate_disconnect, _immediate_disconnect_rx) = flume::unbounded();
-
-        #[cfg(feature = "ordered-shutdown")]
         let (immediate_disconnect, _immediate_disconnect_rx) = rumqttc_core::admission::unbounded();
 
         let client = AsyncClient {
@@ -6085,22 +6045,10 @@ mod test {
 
     #[test]
     fn graceful_disconnect_uses_control_request_channel() {
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (requests, requests_rx) = flume::bounded(1);
-
-        #[cfg(feature = "ordered-shutdown")]
         let (requests, requests_rx) = rumqttc_core::admission::bounded(1);
 
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (control_requests, control_requests_rx) = flume::bounded(1);
-
-        #[cfg(feature = "ordered-shutdown")]
         let (control_requests, control_requests_rx) = rumqttc_core::admission::bounded(1);
 
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (immediate_disconnect, immediate_disconnect_rx) = flume::unbounded();
-
-        #[cfg(feature = "ordered-shutdown")]
         let (immediate_disconnect, immediate_disconnect_rx) = rumqttc_core::admission::unbounded();
 
         let client = AsyncClient {
@@ -6129,22 +6077,10 @@ mod test {
 
     #[test]
     fn tracked_auth_uses_control_request_channel() {
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (requests, requests_rx) = flume::bounded(1);
-
-        #[cfg(feature = "ordered-shutdown")]
         let (requests, requests_rx) = rumqttc_core::admission::bounded(1);
 
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (control_requests, control_requests_rx) = flume::bounded(1);
-
-        #[cfg(feature = "ordered-shutdown")]
         let (control_requests, control_requests_rx) = rumqttc_core::admission::bounded(1);
 
-        #[cfg(not(feature = "ordered-shutdown"))]
-        let (immediate_disconnect, _immediate_disconnect_rx) = flume::unbounded();
-
-        #[cfg(feature = "ordered-shutdown")]
         let (immediate_disconnect, _immediate_disconnect_rx) = rumqttc_core::admission::unbounded();
 
         let client = AsyncClient {

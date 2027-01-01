@@ -589,7 +589,6 @@
   `AuthFailure::SessionReset` variant (`RUMQTTC_AUTH_FAILURE_SESSION_RESET`
   in C). Rust wrapper-core users matching `AuthFailure` exhaustively need
   to handle this variant.
-
 - Wrapper-core and C clients reject retry replies once ordered shutdown
   resolves, including while the final checkpoint is pending. A rejected
   publish can release a payload whose destructor completes or drops a retry
@@ -597,7 +596,20 @@
   their `Arc` retain their one-shot reply and abandonment behavior. Deferred
   replies use the same monotonic clock as the driver, so a caller's paused
   or advanced Tokio clock cannot shorten a delay or expire a live decision.
-
+- MQTT 3.1.1 and MQTT 5 close managed request channels before draining
+  them at shutdown. Blocked senders wake with their unsent requests. Ordinary
+  zero-capacity channels let the driver accept an already waiting sender
+  even under continuous incoming traffic. Ordinary buffered channels give
+  each freed slot to the oldest waiting sender before accepting new sends.
+  Each handoff wakes only the matched sender. Closing the channel still
+  wakes all waiting senders. Returning their requests takes linear time
+  regardless of wake order. Managed channel `Debug` output omits request
+  contents, including queued payloads. Empty lanes release oversized
+  buffers used by blocked senders.
+- After flushing a graceful DISCONNECT, both Rust clients release the
+  transport and stay disconnected even if the session-store operation
+  fails or the caller cancels the poll during persistence. After cancellation,
+  the next poll can still deliver the flushed `Outgoing::Disconnect` event.
 - Rust MQTT 3.1.1 and MQTT 5 clients now release the transport on successful
   ordered, graceful, and immediate disconnects, even when the application
   retains the event loop. Diagnostics clear the active connection and its

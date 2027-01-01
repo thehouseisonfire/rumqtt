@@ -273,9 +273,35 @@ Once the event loop processes it, new application work is no longer admitted to
 protocol processing; QoS 0 work already admitted to protocol processing is
 flushed, and outstanding QoS 1, QoS 2, tracked SUBSCRIBE, and tracked UNSUBSCRIBE
 exchanges are drained before DISCONNECT is written and flushed. Queued but
-unsent flow-controlled publishes are not part of that drain. Because cloned
-clients do not share an admission gate, a concurrent send can still be accepted
-by its channel after the barrier and then discarded without protocol processing.
+unsent flow-controlled publishes are not part of that drain. A concurrent
+send can still succeed during graceful draining and be discarded before
+protocol processing.
+
+Once shutdown becomes terminal, the driver closes admission before draining
+the request queues. Each managed queue serializes closure with insertion so
+an accepted request is visible to the final drain and blocked senders wake
+with their requests. On ordinary bounded queues, blocking and asynchronous
+senders wait in one FIFO. Under the queue lock, a receive either takes a
+waiting offer directly at capacity zero or fills the freed slot with the
+oldest offer. A drain takes the admitted batch before refilling those slots.
+The receiver wakes the matched sender after releasing the lock. Closing
+the lane records each waiting sender's position before waking the senders.
+Once closed, the queue can remove a request in constant time by moving the
+last offer into its slot and updating that sender's position. Cancellation
+uses the same removal path after closure. When the last offer leaves,
+an open lane keeps up to 32 slots for reuse and a closed lane releases
+the entire offer buffer. Only ordered shutdown needs
+the additional shared lock for sequencing across queues. Caller-supplied
+Flume channels keep their own lifetime.
+
+Once an ordinary graceful DISCONNECT has flushed, the driver releases the
+transport before awaiting the session store. A checkpoint error is still
+reported, but neither failure nor cancellation can reopen the connection
+with closed request channels. If polling is cancelled during persistence,
+the flushed `Outgoing::Disconnect` remains in the public event queue.
+The next poll returns it once unless the caller already removed it.
+An ordered disconnect notice continues to
+require successful persistence within its deadline.
 
 `disconnect_with_timeout` applies the same behavior with a deadline. If the
 deadline expires, the event loop returns `DisconnectTimeout` and does not send

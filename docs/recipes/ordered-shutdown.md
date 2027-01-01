@@ -24,6 +24,10 @@ Ordinary configured shutdown uses `disconnect_with(DisconnectOptions)` and its `
 form. Choose `DisconnectOptions::graceful()`, `graceful_with_timeout(duration)`, or
 `immediate()`. MQTT 5 supports the same reason and properties setters on these options.
 These methods return admission confirmation only; they do not return an ordered notice.
+Once the driver flushes an ordinary graceful DISCONNECT, a session-store error
+or cancellation during the final checkpoint leaves the driver disconnected.
+After cancellation, poll again to receive `Outgoing::Disconnect` if you
+have not already taken it from the event queue. Further polls cannot reconnect it.
 
 ## Burst followed by shutdown
 

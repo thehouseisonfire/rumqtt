@@ -1323,6 +1323,11 @@ async fn disconnect_closes_transport_before_the_next_poll() {
             let eof = broker.framed.readb(&mut broker.incoming).await.unwrap_err();
             assert_eq!(eof.kind(), ErrorKind::ConnectionAborted);
 
+            #[cfg(not(feature = "ordered-shutdown"))]
+            assert_matches!(
+                client.try_subscribe_tracked("after/shutdown", QoS::AtLeastOnce),
+                Err(ClientError::RequestChannelDisconnected(_))
+            );
             let diagnostics = eventloop.diagnostics();
             assert!(diagnostics.disconnect_complete);
             assert!(!diagnostics.connected);
@@ -1817,4 +1822,87 @@ async fn state_is_being_cleaned_properly_and_pending_request_calculated_properly
         }
     });
     handle.await.unwrap();
+}
+
+#[cfg(not(feature = "ordered-shutdown"))]
+#[tokio::test]
+async fn waiting_zero_capacity_senders_progress_while_network_is_readable() {
+    use futures_util::FutureExt;
+
+    let (listener, port) = reserve_listener().await;
+    let mut options = MqttOptions::new("sender-first", ("127.0.0.1", port));
+    options.set_keep_alive(0).set_read_batch_size(1);
+    let (client, mut driver) = AsyncClient::builder(options).capacity(0).build();
+    let (connected, mut broker) =
+        tokio::join!(driver.poll(), TestBroker::from_listener(listener, 0, false));
+    assert_matches!(connected.unwrap(), Event::Incoming(Packet::ConnAck(_)));
+    broker.publish_burst(32, QoS::AtMostOnce).await;
+    assert_matches!(
+        driver.poll().await.unwrap(),
+        Event::Incoming(Packet::Publish(_))
+    );
+
+    // Poll each sender only once before arbitration. A readable socket
+    // must not require a second sender poll to complete the handoff.
+    for disconnect in [false, true] {
+        let mut send = Box::pin(async {
+            if disconnect {
+                client.disconnect().await
+            } else {
+                client
+                    .publish("out", vec![1], PublishOptions::new(QoS::AtMostOnce))
+                    .await
+            }
+        });
+        assert!(send.as_mut().now_or_never().is_none());
+        let expected = if disconnect {
+            Outgoing::Disconnect
+        } else {
+            Outgoing::Publish(0)
+        };
+        let mut sent = false;
+        for _ in 0..4 {
+            let event = time::timeout(PHASE_TIMEOUT, driver.poll())
+                .await
+                .unwrap()
+                .unwrap();
+            if event == Event::Outgoing(expected.clone()) {
+                sent = true;
+                break;
+            }
+            assert_matches!(event, Event::Incoming(Packet::Publish(_)));
+        }
+        assert!(sent, "waiting sender starved by network reads");
+        send.now_or_never().expect("request was received").unwrap();
+    }
+}
+
+#[cfg(not(feature = "ordered-shutdown"))]
+#[tokio::test]
+async fn terminal_drain_resolves_admitted_controls_and_rejects_waiting_senders() {
+    use futures_util::FutureExt;
+
+    let options = MqttOptions::new("terminal", "localhost");
+    let (client, mut driver) = AsyncClient::builder(options).capacity(1).build();
+    let notice = client
+        .try_subscribe_tracked("admitted", QoS::AtLeastOnce)
+        .unwrap();
+    let waiting = client.subscribe("waiting", QoS::AtLeastOnce);
+    tokio::pin!(waiting);
+    assert!(waiting.as_mut().now_or_never().is_none());
+
+    client.try_disconnect_now().unwrap();
+    assert_matches!(driver.poll().await, Err(ConnectionError::RequestsDone));
+    assert_matches!(
+        notice.wait_async().now_or_never(),
+        Some(Err(SubscribeNoticeError::Recv))
+    );
+    assert_matches!(
+        waiting.now_or_never(),
+        Some(Err(ClientError::RequestChannelDisconnected(_)))
+    );
+    assert_matches!(
+        client.try_disconnect_now(),
+        Err(ClientError::RequestChannelDisconnected(_))
+    );
 }

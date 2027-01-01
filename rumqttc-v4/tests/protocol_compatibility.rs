@@ -17,6 +17,8 @@ struct ControlledStore {
     calls: Mutex<Vec<&'static str>>,
     fail_clear: AtomicBool,
     block_clear: AtomicBool,
+    block_save: AtomicBool,
+    fail_after_commit: AtomicBool,
     started: Semaphore,
     release: Semaphore,
 }
@@ -43,6 +45,8 @@ impl ControlledStore {
             calls: Mutex::default(),
             fail_clear: AtomicBool::new(false),
             block_clear: AtomicBool::new(false),
+            block_save: AtomicBool::new(false),
+            fail_after_commit: AtomicBool::new(false),
             started: Semaphore::new(0),
             release: Semaphore::new(0),
         })
@@ -75,7 +79,13 @@ impl SessionStore for ControlledStore {
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionStoreError>> + Send + 'a>> {
         Box::pin(async move {
             self.record("save");
+            if self.block_save.load(Ordering::SeqCst) {
+                self.release.acquire().await.unwrap().forget();
+            }
             *self.checkpoint.lock().unwrap() = Some(session.clone());
+            if self.fail_after_commit.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::other("failure after commit").into());
+            }
             Ok(())
         })
     }
@@ -555,5 +565,63 @@ async fn compatibility_does_not_relax_refusal_or_malformed_connack_validation() 
         assert!(eventloop.diagnostics().session.connack.is_none());
         assert!(!eventloop.diagnostics().connected);
         tokio::time::timeout(LIMIT, broker).await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn flushed_graceful_disconnect_stays_terminal_after_interrupted_checkpoint() {
+    for (cancel, consume_directly) in [(false, false), (true, false), (true, true)] {
+        let store = ControlledStore::seeded();
+        let (mut options, peers) = options(Some(store.clone()));
+        options.set_clean_session(false);
+        let (client, mut driver) = AsyncClient::builder(options).build();
+        let (event, mut peer) = tokio::join!(poll(&mut driver), async {
+            let mut peer = peers.recv_async().await.unwrap();
+            assert!(matches!(read_packet(&mut peer).await, Packet::Connect(_)));
+            peer.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            peer
+        });
+        assert!(matches!(event, Ok(Event::Incoming(Packet::ConnAck(_)))));
+
+        client.disconnect().await.unwrap();
+        if cancel {
+            store.block_save.store(true, Ordering::SeqCst);
+            assert!(futures_util::FutureExt::now_or_never(driver.poll()).is_none());
+            assert_eq!(store.calls.lock().unwrap().last(), Some(&"save"));
+            store.release.add_permits(1);
+        } else {
+            store.fail_after_commit.store(true, Ordering::SeqCst);
+            assert!(matches!(
+                poll(&mut driver).await,
+                Err(ConnectionError::SessionStore(_))
+            ));
+        }
+        let diagnostics = driver.diagnostics();
+        assert!(diagnostics.disconnect_complete);
+        assert!(!diagnostics.connected);
+        assert!(diagnostics.session.connack.is_none());
+        assert!(matches!(read_packet(&mut peer).await, Packet::Disconnect));
+        assert!(matches!(
+            client.try_subscribe("late", QoS::AtMostOnce),
+            Err(ClientError::RequestChannelDisconnected(_))
+        ));
+        if cancel {
+            if consume_directly {
+                assert!(matches!(
+                    driver.state.events.pop_front(),
+                    Some(Event::Outgoing(Outgoing::Disconnect))
+                ));
+            } else {
+                assert!(matches!(
+                    poll(&mut driver).await,
+                    Ok(Event::Outgoing(Outgoing::Disconnect))
+                ));
+            }
+        }
+        assert!(matches!(
+            poll(&mut driver).await,
+            Err(ConnectionError::RequestsDone)
+        ));
+        assert!(peers.is_empty());
     }
 }
