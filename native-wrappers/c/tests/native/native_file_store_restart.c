@@ -62,6 +62,10 @@ static void invalid_outputs(rumqttc_protocol_t protocol, rumqttc_path_view_t roo
   REQUIRE(rumqttc_file_store_context_join_timeout_ms(NULL, 0, NULL) != RUMQTTC_OK);
   /* ERROR_OUT_FAILURE: rumqttc_file_store_operation_result */
   REQUIRE(rumqttc_file_store_operation_result(NULL, &result, NULL) != RUMQTTC_OK);
+  rumqttc_bytes_view_t key = {NULL, 0};
+  /* ERROR_OUT_FAILURE: rumqttc_file_store_operation_key */
+  REQUIRE(rumqttc_file_store_operation_key(NULL, &key, &text, NULL) != RUMQTTC_OK);
+  REQUIRE(key.data == NULL && key.len == 0 && text.data == NULL && text.len == 0);
   /* ERROR_OUT_FAILURE: rumqttc_file_store_operation_path_copy */
   REQUIRE(rumqttc_file_store_operation_path_copy(NULL, NULL, 0, &length, &encoding, NULL) != RUMQTTC_OK);
   /* ERROR_OUT_FAILURE: rumqttc_file_store_operation_entry */
@@ -177,6 +181,31 @@ int main(int argc, char **argv) {
   /* ERROR_OUT_SUCCESS: rumqttc_file_store_operation_result */
   CHECK(rumqttc_file_store_operation_result(operation, &info, NULL));
   REQUIRE(info.kind == 1 && info.present && info.size_present && info.size > 0);
+  rumqttc_bytes_view_t key = {NULL, 0};
+  rumqttc_string_view_t filename = {NULL, 0};
+  /* ERROR_OUT_SUCCESS: rumqttc_file_store_operation_key */
+  CHECK(rumqttc_file_store_operation_key(operation, &key, &filename, NULL));
+  REQUIRE(key.len == 10 + strlen("file-restart") + strlen(id));
+  REQUIRE(key.data[0] == 1 && key.data[1] == (protocol == RUMQTTC_PROTOCOL_V4 ? 4 : 5));
+  REQUIRE(memcmp(key.data + key.len - strlen(id), id, strlen(id)) == 0);
+  REQUIRE(filename.len == 64 + strlen(".session"));
+  REQUIRE(memcmp(filename.data + 64, ".session", strlen(".session")) == 0);
+  size_t path_length = 0;
+  uint32_t encoding = 0;
+  CHECK(rumqttc_file_store_operation_path_copy(operation, NULL, 0, &path_length, &encoding, NULL));
+  REQUIRE(path_length > filename.len && encoding == root.encoding);
+  uint8_t *checkpoint = malloc(path_length);
+  REQUIRE(checkpoint != NULL);
+  CHECK(rumqttc_file_store_operation_path_copy(operation, checkpoint, path_length, &path_length, &encoding, NULL));
+#if defined(_WIN32)
+  REQUIRE(path_length % sizeof(wchar_t) == 0 && path_length / sizeof(wchar_t) > filename.len);
+  const wchar_t *basename = (const wchar_t *)checkpoint + path_length / sizeof(wchar_t) - filename.len;
+  for (size_t i = 0; i < filename.len; ++i)
+    REQUIRE(basename[i] == (wchar_t)filename.data[i]);
+#else
+  REQUIRE(memcmp(checkpoint + path_length - filename.len, filename.data, filename.len) == 0);
+#endif
+  free(checkpoint);
   rumqttc_file_store_operation_release(operation);
   /* ERROR_OUT_SUCCESS: rumqttc_file_store_quarantine */
   CHECK(rumqttc_file_store_quarantine(store, native_string("file-restart"), native_string(id), &operation, NULL));
@@ -188,8 +217,8 @@ int main(int argc, char **argv) {
   /* ERROR_OUT_SUCCESS: rumqttc_file_store_operation_entry */
   CHECK(rumqttc_file_store_operation_entry(operation, 0, 0, &identifier, NULL));
   REQUIRE(identifier.len > 0);
-  size_t path_length = 0;
-  uint32_t encoding = 0;
+  REQUIRE(rumqttc_file_store_operation_key(operation, &key, &filename, NULL) != RUMQTTC_OK);
+  REQUIRE(key.data == NULL && key.len == 0 && filename.data == NULL && filename.len == 0);
   /* ERROR_OUT_SUCCESS: rumqttc_file_store_operation_path_copy */
   CHECK(rumqttc_file_store_operation_path_copy(operation, NULL, 0, &path_length, &encoding, NULL));
   REQUIRE(path_length > 0 && encoding == root.encoding);

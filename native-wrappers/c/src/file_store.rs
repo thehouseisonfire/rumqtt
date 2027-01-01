@@ -4,14 +4,14 @@
 )]
 //! Optional file-store ABI. Owned operations keep mutation and observation separate.
 use super::{
-    boundary, core_error, destroy_box, error_ref, rumqttc_config, rumqttc_error,
-    rumqttc_string_view_t, struct_size, write_optional,
+    boundary, core_error, destroy_box, error_ref, rumqttc_bytes_view_t, rumqttc_config,
+    rumqttc_error, rumqttc_string_view_t, struct_size, write_optional,
 };
 use crate::error::ErrorHandle;
 #[cfg(feature = "file-session-store")]
 use rumqttc_wrapper_core::{
-    FileStore, FileStoreContext, FileStoreContextOptions, FileStoreError, FileStoreOperation,
-    FileStoreOptions, FileStoreResult, FileStoreValue, ProtocolVersion,
+    FileStore, FileStoreContext, FileStoreContextOptions, FileStoreError, FileStoreInspection,
+    FileStoreOperation, FileStoreOptions, FileStoreResult, FileStoreValue, ProtocolVersion,
 };
 use std::{ffi::c_void, ptr, time::Duration};
 
@@ -31,6 +31,7 @@ pub struct rumqttc_file_store_operation {
 #[derive(Clone)]
 enum Operation {
     Open(FileStoreOperation<FileStore>),
+    Inspection(FileStoreOperation<FileStoreInspection>),
     Admin(FileStoreOperation<FileStoreResult>),
 }
 #[repr(C)]
@@ -444,6 +445,7 @@ fn observe(op: &Operation, timeout: Option<Duration>) -> Result<Option<()>, Erro
     }
     match op {
         Operation::Open(op) => observe!(op),
+        Operation::Inspection(op) => observe!(op),
         Operation::Admin(op) => observe!(op),
     }
 }
@@ -557,11 +559,11 @@ pub unsafe extern "C" fn rumqttc_file_store_inspect(
             let scope = unsafe { super::string_from_view(scope) }?;
             let id = unsafe { super::string_from_view(client_id) }?;
             let op = unsafe { store(handle) }?
-                .inspect(scope, id)
+                .inspect_with_key(scope, id)
                 .map_err(file_error)?;
             unsafe {
                 *out = Box::into_raw(Box::new(rumqttc_file_store_operation {
-                    inner: Operation::Admin(op),
+                    inner: Operation::Inspection(op),
                 }))
             };
         }
@@ -736,17 +738,32 @@ fn timestamp(time: std::time::SystemTime) -> Option<(i64, u32)> {
     Some((seconds.try_into().ok()?, nanos))
 }
 #[cfg(feature = "file-session-store")]
-unsafe fn result(
-    handle: *const rumqttc_file_store_operation,
-) -> Result<FileStoreValue<FileStoreResult>, ErrorHandle> {
-    let Operation::Admin(op) = unsafe { operation(handle) }? else {
-        return Err(ErrorHandle::argument(
-            "operation has no administration result",
-        ));
-    };
-    op.poll()
-        .ok_or_else(|| ErrorHandle::would_block("file store operation is pending"))?
-        .map_err(file_error)
+enum AdminResult {
+    Inspection(FileStoreValue<FileStoreInspection>),
+    Other(FileStoreValue<FileStoreResult>),
+}
+#[cfg(feature = "file-session-store")]
+impl AdminResult {
+    fn metadata(&self) -> &FileStoreResult {
+        match self {
+            Self::Inspection(value) => &value.metadata,
+            Self::Other(value) => value,
+        }
+    }
+}
+#[cfg(feature = "file-session-store")]
+unsafe fn result(handle: *const rumqttc_file_store_operation) -> Result<AdminResult, ErrorHandle> {
+    match unsafe { operation(handle) }? {
+        Operation::Inspection(op) => op.poll().map(|r| r.map(AdminResult::Inspection)),
+        Operation::Admin(op) => op.poll().map(|r| r.map(AdminResult::Other)),
+        Operation::Open(_) => {
+            return Err(ErrorHandle::argument(
+                "operation has no administration result",
+            ));
+        }
+    }
+    .ok_or_else(|| ErrorHandle::would_block("file store operation is pending"))?
+    .map_err(file_error)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rumqttc_file_store_operation_result(
@@ -761,7 +778,7 @@ pub unsafe extern "C" fn rumqttc_file_store_operation_result(
         {
             let value = unsafe { result(handle) }?;
             let out = unsafe { &mut *out };
-            match &*value {
+            match value.metadata() {
                 FileStoreResult::Inspection {
                     present,
                     size,
@@ -798,6 +815,55 @@ pub unsafe extern "C" fn rumqttc_file_store_operation_result(
     })
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rumqttc_file_store_operation_key(
+    handle: *const rumqttc_file_store_operation,
+    key_out: *mut rumqttc_bytes_view_t,
+    filename_out: *mut rumqttc_string_view_t,
+    error_out: *mut *mut rumqttc_error,
+) -> u32 {
+    unsafe {
+        write_optional(
+            key_out,
+            rumqttc_bytes_view_t {
+                data: ptr::null(),
+                len: 0,
+            },
+        );
+        write_optional(
+            filename_out,
+            rumqttc_string_view_t {
+                data: ptr::null(),
+                len: 0,
+            },
+        );
+    }
+    boundary(error_out, ptr::null_mut(), || {
+        enabled()?;
+        if key_out.is_null() || filename_out.is_null() {
+            return Err(ErrorHandle::argument("key or filename output is NULL"));
+        }
+        #[cfg(feature = "file-session-store")]
+        {
+            let AdminResult::Inspection(info) = unsafe { result(handle) }? else {
+                return Err(ErrorHandle::argument("operation is not inspection"));
+            };
+            // Only the adapter-generated ASCII filename is text. The root may be non-UTF-8.
+            let filename = info
+                .checkpoint_path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .ok_or_else(|| ErrorHandle::argument("invalid checkpoint filename"))?;
+            // The operation retains the immutable result after this local observer drops.
+            unsafe {
+                *key_out = super::view_bytes(&info.encoded_key);
+                *filename_out = super::view_string(filename);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rumqttc_file_store_operation_path_copy(
     handle: *const rumqttc_file_store_operation,
     buffer: *mut u8,
@@ -820,13 +886,19 @@ pub unsafe extern "C" fn rumqttc_file_store_operation_path_copy(
         #[cfg(feature = "file-session-store")]
         {
             let value = unsafe { result(handle) }?;
-            let FileStoreResult::Quarantined { path, .. } = &*value else {
-                return Err(ErrorHandle::argument("operation has no quarantine path"));
+            let path = match &value {
+                AdminResult::Inspection(info) => &info.checkpoint_path,
+                AdminResult::Other(result) => {
+                    let FileStoreResult::Quarantined { path, .. } = &**result else {
+                        return Err(ErrorHandle::argument("operation has no path"));
+                    };
+                    path
+                }
             };
             #[cfg(unix)]
             let (bytes, encoding) = {
                 use std::os::unix::ffi::OsStrExt;
-                (path.as_os_str().as_bytes().to_vec(), 1)
+                (path.as_os_str().as_bytes(), 1)
             };
             #[cfg(windows)]
             let (bytes, encoding) = {
@@ -881,7 +953,7 @@ pub unsafe extern "C" fn rumqttc_file_store_operation_entry(
         #[cfg(feature = "file-session-store")]
         {
             let value = unsafe { result(handle) }?;
-            let text = match &*value {
+            let text = match value.metadata() {
                 FileStoreResult::Quarantined { identifier, .. } if category == 0 && index == 0 => {
                     Some(identifier.as_str())
                 }
@@ -937,7 +1009,7 @@ pub unsafe extern "C" fn rumqttc_file_store_operation_cleanup_failure(
         #[cfg(feature = "file-session-store")]
         {
             let value = unsafe { result(handle) }?;
-            let FileStoreResult::Cleanup { failures, .. } = &*value else {
+            let FileStoreResult::Cleanup { failures, .. } = value.metadata() else {
                 return Err(ErrorHandle::argument("operation is not cleanup"));
             };
             let (_, detail) = failures

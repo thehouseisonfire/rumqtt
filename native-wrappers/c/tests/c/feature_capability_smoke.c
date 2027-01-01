@@ -53,6 +53,13 @@ int main(void) {
     if ((int)((capabilities & checks[index].bit) != 0) != checks[index].expected)
       return 2;
   }
+  /* The accessor must link in every profile, including core-only builds. */
+  rumqttc_bytes_view_t key = {(const uint8_t *)"x", 1};
+  rumqttc_string_view_t filename = {"x", 1};
+  const rumqttc_status_t expected = RUMQTTC_EXPECT_FILE_SESSION_STORE ? RUMQTTC_INVALID_ARGUMENT : RUMQTTC_CONFIG_ERROR;
+  if (rumqttc_file_store_operation_key(NULL, &key, &filename, NULL) != expected ||
+      key.data != NULL || key.len != 0 || filename.data != NULL || filename.len != 0)
+    return 16;
   for (uint32_t backend = 0; backend <= 1; ++backend) {
     rumqttc_tls_backend_capabilities_t tls = RUMQTTC_TLS_BACKEND_CAPABILITIES_INIT;
     if (rumqttc_tls_backend_capabilities(backend, &tls, NULL) != RUMQTTC_OK)

@@ -886,6 +886,45 @@ impl FileStore {
     ) -> Result<FileStoreOperation<FileStoreResult>> {
         self.admin(self.key(scope, id)?, 1)
     }
+    /// Inspect metadata and derive the native checkpoint identity even for an absent file.
+    /// The encoded key contains the original scope and client ID.
+    pub fn inspect_with_key(
+        &self,
+        scope: String,
+        id: String,
+    ) -> Result<FileStoreOperation<FileStoreInspection>> {
+        let key = self.key(scope, id)?;
+        self.submit(Some(key.clone()), false, false, 0, move |owner| {
+            let native = lock(&owner.native)
+                .clone()
+                .ok_or_else(|| error(FileStoreFailure::Closed))?;
+            let metadata = native.admin(&key, 1)?;
+            // Move the inputs and finish deriving the path before retaining the encoded
+            // key, so the peak key storage stays within the ordinary inspection budget.
+            let invalid = |_| error(FileStoreFailure::Invalid);
+            let (checkpoint_path, encoded_key) = match native {
+                NativeStore::V4(store) => {
+                    let key = rumqttc_v4::SessionStoreKey::new(key.scope, key.client_id);
+                    (
+                        store.checkpoint_path(&key).map_err(invalid)?,
+                        disk::v4::encode_session_store_key(&key).map_err(invalid)?,
+                    )
+                }
+                NativeStore::V5(store) => {
+                    let key = rumqttc_v5::SessionStoreKey::new(key.scope, key.client_id);
+                    (
+                        store.checkpoint_path(&key).map_err(invalid)?,
+                        disk::v5::encode_session_store_key(&key).map_err(invalid)?,
+                    )
+                }
+            };
+            Ok(FileStoreInspection {
+                metadata,
+                checkpoint_path,
+                encoded_key,
+            })
+        })
+    }
     pub fn quarantine(
         &self,
         scope: String,
@@ -1115,6 +1154,16 @@ impl Drop for StoreOwner {
         // If shutdown took the sender, it already enqueued these resources.
     }
 }
+/// An inspection with native key details. Retain the value to keep its storage reserved.
+pub struct FileStoreInspection {
+    /// Always a [`FileStoreResult::Inspection`].
+    pub metadata: FileStoreResult,
+    /// The native checkpoint path, whose final component is the hashed filename.
+    pub checkpoint_path: PathBuf,
+    /// Binary adapter key containing the scope and client ID.
+    pub encoded_key: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub enum FileStoreResult {
     Inspection {

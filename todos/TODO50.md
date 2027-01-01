@@ -101,6 +101,9 @@ separately; none of these foundations may be deferred to Stage 2.
 - [x] Expose inspection as metadata, including absence, size, and optional
   modification time. Inspection does not decode or validate a session and does
   not guarantee a later operation sees unchanged data.
+- [x] Complete the original TODO39 inspection requirement. Expose the binary
+  adapter key, hashed filename and canonical checkpoint path for both present
+  and absent checkpoints. Verify both protocol formats and retained views.
 - [x] Expose quarantine and operator clear with typed owned results. Acquire
   exclusive same-key authority atomically against client admission and pending
   work; reject an in-use key. Hold authority through actual mutation settlement,

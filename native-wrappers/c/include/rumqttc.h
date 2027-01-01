@@ -3296,6 +3296,17 @@ RUMQTTC_API uint32_t rumqttc_file_store_operation_result(const struct rumqttc_fi
                                                          struct rumqttc_file_store_result_t *out,
                                                          struct rumqttc_error_t **error_out);
 
+/* Successful inspection, including an absent checkpoint. Both outputs are required.
+ * The binary adapter key contains the scope and client ID. The hashed filename is
+ * ASCII without a terminator. Both views borrow the retained operation. */
+RUMQTTC_API uint32_t rumqttc_file_store_operation_key(const struct rumqttc_file_store_operation_t *handle,
+                                                      struct rumqttc_bytes_view_t *key_out,
+                                                      struct rumqttc_string_view_t *filename_out,
+                                                      struct rumqttc_error_t **error_out);
+
+/* Inspection returns the canonical checkpoint path even when absent. Quarantine
+ * returns its destination. Pass NULL and zero capacity to query the byte length
+ * and encoding. Both outputs are required. A short buffer is left untouched. */
 RUMQTTC_API uint32_t rumqttc_file_store_operation_path_copy(const struct rumqttc_file_store_operation_t *handle,
                                                             uint8_t *buffer, size_t capacity, size_t *length_out,
                                                             uint32_t *encoding_out, struct rumqttc_error_t **error_out);

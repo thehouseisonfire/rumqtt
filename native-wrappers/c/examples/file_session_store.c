@@ -1,4 +1,5 @@
 #include "example_common.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
@@ -45,6 +46,23 @@ int main(int argc, char **argv) {
     failed = wait_store(operation);
   if (!failed)
     failed = example_report(rumqttc_file_store_operation_get_store(operation, &store, &error), &error, "retain store");
+  rumqttc_file_store_operation_release(operation);
+  operation = NULL;
+  if (!failed)
+    failed = example_report(rumqttc_file_store_inspect(store, example_string("example"),
+                                                       example_string("file-store-example"), &operation, &error),
+                            &error, "inspect checkpoint");
+  if (!failed)
+    failed = wait_store(operation);
+  if (!failed) {
+    rumqttc_bytes_view_t key;
+    rumqttc_string_view_t filename;
+    failed = example_report(rumqttc_file_store_operation_key(operation, &key, &filename, &error), &error,
+                            "get checkpoint identity");
+    /* Both views borrow the operation. Keep the scope and client ID in the binary key private. */
+    if (!failed)
+      printf("Checkpoint filename: %.*s\n", (int)filename.len, filename.data);
+  }
   rumqttc_file_store_operation_release(operation);
   operation = NULL;
   if (!failed)

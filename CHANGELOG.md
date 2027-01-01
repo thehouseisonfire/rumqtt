@@ -132,6 +132,11 @@
   checkpoint decoding. Timed-out decoding retains key exclusion until its work
   settles. Enable C11 atomics for the maintained restart fixture on MSVC.
 
+- C file stores expose the native binary key and hashed filename through
+  `rumqttc_file_store_operation_key`. Inspection now also supports
+  `rumqttc_file_store_operation_path_copy` for present and absent checkpoints.
+  Wrapper-core exposes these details through `FileStore::inspect_with_key`.
+
 - Wrapper-core/C: Add optional `file-session-store` with owned execution contexts,
   retained file stores, durable v4/v5 attachment, metadata inspection, quarantine,
   operator clear, and bounded staging cleanup. Independent duplicate opens fail;

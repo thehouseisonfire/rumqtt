@@ -15,8 +15,9 @@ Create one explicitly owned file-store context, begin opening a store, observe t
 operation, then obtain a retained store handle. The root must be absolute, existing
 and trusted, including its ancestors. Paths are copied: Unix encoding 1 uses native
 bytes; Windows encoding 2 uses UTF-16 code units. No lossy conversion is performed.
-Quarantine path-copy outputs use byte lengths/capacities, exclude a terminator, and
-report their encoding. Result entry views borrow the operation that owns them.
+Inspection and quarantine path copies use byte lengths and capacities, exclude
+a terminator, and report their encoding. Result entry, key and filename views
+borrow the operation that owns them.
 
 Opening resolves the root on owned workers. Independent opens of the same root
 and protocol fail `InUse`, including conflicting options. Retain an existing store
@@ -78,6 +79,19 @@ release its key exclusion before that work settles.
 
 Inspection reports absence/presence, physical size and optional modification time.
 It neither validates a session nor guarantees a subsequent unchanged file.
+
+After a successful `rumqttc_file_store_inspect`, including an absent checkpoint,
+`rumqttc_file_store_operation_key` returns the Rust adapter's binary key and
+hashed ASCII filename. Supply both output views and retain the operation while
+reading them. Use their lengths, as the key can contain zero bytes and the
+filename has no terminator. The key contains the original scope and client ID.
+Keep it out of logs.
+
+Use `rumqttc_file_store_operation_path_copy` on the same operation to obtain
+the canonical checkpoint path. Pass a null buffer and zero capacity to query
+the byte count and encoding, then supply that many bytes. A short buffer stays
+untouched. The path is diagnostic and grants no lease for direct file access.
+
 Quarantine returns an owned identifier and native path. Operator clear removes
 canonical local state explicitly. Missing quarantine sources have a distinct
 `Absent` classification; absent inspection is a successful result.

@@ -2086,6 +2086,11 @@ stores asynchronously. Attach a store using `rumqttc_config_set_file_session_sto
 instead of supplying storage callbacks. Retain the same handle for multiple clients;
 independent opens of its root/namespace fail with typed `InUse`.
 
+After a successful inspection, use `rumqttc_file_store_operation_key` for
+borrowed views of the encoded key and hashed filename. Use
+`rumqttc_file_store_operation_path_copy` for the native checkpoint path.
+Both work even when the checkpoint is absent.
+
 See [storage, limits, administration and unload](../file-session-stores.md) and the
 [file-store example](examples/file_session_store.c). Close/destroy clients before
 closing stores, then request context shutdown and join it before unloading.

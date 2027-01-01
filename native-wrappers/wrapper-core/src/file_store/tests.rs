@@ -639,9 +639,16 @@ fn long_administrative_keys_reserve_the_full_peak_before_execution() {
         }
         // Rejected admission releases exclusive authority; inspection needs only
         // five simultaneous copies and fits the same budget.
+        let inspection = complete(store.inspect_with_key(scope, "client".into()).unwrap());
         assert!(matches!(
-            *complete(store.inspect(scope, "client".into()).unwrap()),
+            inspection.metadata,
             FileStoreResult::Inspection { present: false, .. }
+        ));
+        assert_eq!(inspection.encoded_key.len(), 1024 * 1024 + 16);
+        // The retained inspection continues to charge the reservation.
+        assert!(matches!(
+            store.inspect("s".repeat(1024 * 1024), "client".into()),
+            Err(e) if e.kind == FileStoreFailure::Resources
         ));
         complete(store.close().unwrap());
         stop(&c);
