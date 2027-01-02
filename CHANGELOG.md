@@ -587,6 +587,10 @@
 
 ### Fixed
 
+- Wrapper-core and C file session stores now charge longer canonical root
+  paths against the context byte limit. If resolving an alias exceeds the
+  budget, the open operation reports a resource error before creating the
+  protocol namespace.
 - Native wrappers limit nested connection error inspection to 16 levels per
   walk. Cyclic or excessively deep sources can no longer cause unbounded
   recursion during failure mapping or retry classification. If the wrapper

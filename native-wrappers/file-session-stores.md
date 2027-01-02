@@ -57,6 +57,10 @@ allocations. Collection lengths must also be justified by remaining input before
 allocation. Streaming reads are bounded by the preflight size even if an excluded
 external writer changes the file. Encoders stop before growing past their bound.
 Reservations include all simultaneous copied keys/paths and remain charged while results are held.
+Opening reserves space for the supplied root. If resolving an alias produces a
+longer path, the worker reserves the difference before opening the native store.
+An accepted open can therefore finish with `Resources` (`RUMQTTC_BACKPRESSURE`)
+without creating the protocol namespace.
 Rust operation polling and waiting return `FileStoreValue<T>` handles that borrow the
 result through `Deref` and retain its byte reservation independently of the operation.
 These are logical storage bounds, excluding allocator, engine and thread overhead.

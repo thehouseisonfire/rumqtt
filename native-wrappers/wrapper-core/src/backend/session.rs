@@ -622,39 +622,45 @@ mod tests {
     #[cfg(feature = "file-session-store")]
     #[test]
     fn file_store_redirect_targets_share_administration_authority() {
+        use crate::file_store::tests::{
+            complete, open, race, single_worker_context, stop, with_paused_worker,
+        };
+
         let root = tempfile::tempdir().unwrap();
-        let context =
-            crate::FileStoreContext::new(crate::FileStoreContextOptions::default()).unwrap();
-        let store = context
-            .open(
-                ProtocolVersion::V5,
-                root.path().to_owned(),
-                crate::FileStoreOptions::default(),
-            )
-            .unwrap()
-            .wait(std::time::Duration::from_secs(5))
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let context = single_worker_context();
+        let store = open(&context, root.path(), ProtocolVersion::V5);
         let config = store
             .configuration("origin".into(), std::time::Duration::from_secs(1), 1024)
             .unwrap();
         let factory = AdapterFactory::new(config);
         let origin = factory.prepare("origin", "client").unwrap();
-        let target = factory.prepare("target", "client").unwrap();
-        assert!(store.clear("target".into(), "client".into()).is_err());
+        let prepare = || factory.prepare("target", "client");
+        let clear = || store.clear("target".into(), "client".into());
+        let target = match with_paused_worker(&context, || race(prepare, clear)) {
+            (Ok(target), Err(e)) => {
+                assert_eq!(e.kind, crate::FileStoreFailure::InUse);
+                target
+            }
+            (Err(e), Ok(op)) => {
+                assert_eq!(e.store_failure(), Some(StoreFailure::InUse));
+                complete(op);
+                prepare().unwrap()
+            }
+            _ => panic!("exactly one of redirect and target clear must succeed"),
+        };
+        assert!(matches!(clear(), Err(e) if e.kind == crate::FileStoreFailure::InUse));
+        // Retirement may win or lose the race. Either way the target must
+        // become available while the origin is still attached.
+        let ((), result) = race(|| drop(target), clear);
+        complete(result.unwrap_or_else(|e| {
+            assert_eq!(e.kind, crate::FileStoreFailure::InUse);
+            clear().unwrap()
+        }));
+        assert!(
+            matches!(store.clear("origin".into(), "client".into()), Err(e) if e.kind == crate::FileStoreFailure::InUse)
+        );
         drop(origin);
-        drop(target);
-        drop(factory);
-        store
-            .clear("target".into(), "client".into())
-            .unwrap()
-            .wait(std::time::Duration::from_secs(5))
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        context.request_shutdown().unwrap();
-        assert!(context.join(std::time::Duration::from_secs(5)).unwrap());
+        stop(&context);
     }
 
     #[tokio::test]

@@ -507,7 +507,7 @@ impl FileStoreContext {
             }
             c.stores.push(resources);
         }
-        let root_bytes = root.as_os_str().len().saturating_mul(4);
+        let reserved = root_path_bytes(&root);
         lock(&owner.state).pending += 1;
         let initializing = WorkLease {
             owner: owner.clone(),
@@ -515,10 +515,16 @@ impl FileStoreContext {
             maintenance: false,
             exclusive: false,
         };
-        self.operation(root_bytes, move || {
+        self.operation_budgeted(reserved, move |budget| {
             let _initializing = initializing;
             let opened = (|| {
                 let root = std::fs::canonicalize(root).map_err(|e| io_error(&e, 2))?;
+                // A short alias can expand. Charge the difference before registering
+                // the root, retaining copies or creating the protocol namespace.
+                let required = root_path_bytes(&root);
+                if required > reserved {
+                    budget.grow(required - reserved)?;
+                }
                 let identity = root_identity(&root, protocol)?;
                 if !lock(ROOTS.get_or_init(Default::default)).insert(identity.clone()) {
                     return Err(error(FileStoreFailure::InUse));
@@ -620,6 +626,10 @@ impl Drop for Context {
     fn drop(&mut self) {
         lock(&self.sender).take();
     }
+}
+
+fn root_path_bytes(root: &std::path::Path) -> usize {
+    root.as_os_str().len().saturating_mul(4)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -970,7 +980,7 @@ impl FileStore {
             .0
             .directory
             .get()
-            .map_or(0, |p| p.as_os_str().len().saturating_mul(4))
+            .map_or(0, |p| root_path_bytes(p))
             // Namespace, encoded filename and quarantine identifier/path storage.
             .saturating_add(1024);
         let bytes = bytes.saturating_add(key_bytes).saturating_add(path_bytes);
@@ -1492,4 +1502,4 @@ async fn wait_owned<T: Send + Sync + 'static>(op: FileStoreOperation<T>) -> Resu
 
 #[cfg(test)]
 #[path = "file_store/tests.rs"]
-mod tests;
+pub mod tests;
