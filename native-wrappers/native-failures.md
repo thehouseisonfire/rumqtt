@@ -34,11 +34,19 @@ I/O evidence. Intermediate wrappers are not a retained source tree. Scalar I/O
 kind and OS code come from the innermost inspected I/O error together, including
 absence of that error's OS code. HTTP status comes only from a typed HTTP response.
 
-One budget of 16 inspected source/wrapper levels bounds evidence extraction,
-including redirected target recursion. At the limit, deeper evidence is absent
-and a redirected target can have `CONNECTION/UNKNOWN`. Sources are never formatted
-or retained in this record. Opaque TLS/backend failures explicitly remain unknown;
-their text, numeric backend details and source-owned strings are not exposed.
+Scalar extraction, callback lookup and retry classification each inspect at most
+16 levels per walk. Redirect targets and ordered disconnects consume the enclosing
+mapping budget. Switching between I/O, TLS and WebSocket errors does not restart
+a walk. Callback lookup follows the payload of an I/O error directly, since
+`io::Error::source()` skips the payload itself.
+
+At the limit, deeper evidence is absent. An uninspected target has
+`CONNECTION/UNKNOWN`. If callback lookup runs out of levels before reaching
+a leaf, both legacy and classified reconnect stop because a terminal callback
+failure could be hidden. Retry classification also requires positive evidence
+within its limit. Sources are never formatted or retained in the scalar record.
+Opaque backend failures remain unknown. Their text, backend numbers and
+source-owned strings are omitted.
 
 Existing dedicated store/authentication errors are not traversed to extract
 unrelated transport causes. Redirect failures retain their existing terminal
@@ -129,6 +137,7 @@ Scalar fields not listed are absent. These mappings supplement the legacy mappin
   `REDIRECT`; existing broker / redirect details preserved.
 - v5 `AuthError / AuthenticatorNotSet / AuthenticatorLockPoisoned`: `PROTOCOL / AUTHENTICATION`; text omitted.
 - codec `InsufficientBytes`: `PROTOCOL / MALFORMED_PACKET`, additional bytes needed; no stage inference.
+- v4 codec `ClientIdentifierRejected` maps to `PROTOCOL / MALFORMED_PACKET`.
 - codec `InvalidConnectReturnCode / InvalidProtocol / InvalidProtocolLevel / IncorrectPacketFormat /
   InvalidPacketType / InvalidPropertyType / InvalidPropertyIdentifier / InvalidQoS /
   InvalidSubscribeReasonCode / PacketIdZero`: `PROTOCOL
@@ -148,8 +157,10 @@ Scalar fields not listed are absent. These mappings supplement the legacy mappin
 - native `Addr / UnsupportedBackendConfiguration`, rustls `DNSName / NativeCerts / CryptoProviderUnavailable /
   Pem / NoValidCertInChain / NoValidClientCertInChain / NoValidKeyInChain`: `TLS / CONFIGURATION`; no names,
   certificate arrays, paths, keys or PEM text.
-- native `NativeTls`: `TLS / UNKNOWN`; opaque backend error omitted; inspect any typed I / O source within the
-  shared budget.
+- With `use-native-tls`, a connector `TlsError::Io` carrying `native_tls::Error` maps to
+  `TLS / UNKNOWN`. Inspect nested typed I/O sources within the remaining budget.
+- The Rustls `TLS(Other(...))` variant carrying `GraviolaUnsupportedCpu` maps to
+  `TLS / CONFIGURATION`.
 - rustls `InvalidCertificate / NoCertificatesPresented / InvalidCertRevocationList`: `TLS / CERTIFICATE`;
   certificate subtype / details omitted.
 - rustls `BadMaxFragmentSize / InconsistentKeys / UnsupportedNameType`: `TLS / CONFIGURATION`.
@@ -158,13 +169,14 @@ Scalar fields not listed are absent. These mappings supplement the legacy mappin
   PeerSentOversizedRecord / NoApplicationProtocol`: `TLS / TLS_PROTOCOL`; native enum payloads omitted.
 - rustls `General / Other / InvalidEncryptedClientHello / FailedToGetCurrentTime / FailedToGetRandomBytes`:
   `TLS / UNKNOWN`; arbitrary provider text / owners omitted.
-- proxy `Io`, HTTP `IoError`, SOCKS `Io`: `PROXY / IO` and nested I / O evidence.
+- proxy `Io`, HTTP `Io`, SOCKS `Io`: `PROXY / IO` and nested I / O evidence.
 - HTTPS proxy `Tls`: `PROXY / TLS_PROTOCOL` and specific TLS cause.
-- HTTP `HttpCode200`: `PROXY / PROXY_AUTHENTICATION` for 401 / 407, `PROXY_POLICY` for 403, otherwise
+- HTTP `Status`: `PROXY / PROXY_AUTHENTICATION` for 401 / 407, `PROXY_POLICY` for 403, otherwise
   `PROXY_UNAVAILABLE`; HTTP status.
-- HTTP `EndOfFile`: `PROXY / PEER_CLOSED`.
-- HTTP `HttpParseError / MaximumResponseHeaderLengthExceeded / NoHttpCode / NoHttpReason /
-  HttpReasonConnectionEstablished`: `PROXY / MALFORMED_PACKET`; response strings omitted.
+- HTTP `UnexpectedEof`: `PROXY / PEER_CLOSED`.
+- HTTP `InvalidTarget` maps to `PROXY / CONFIGURATION`. Target text is omitted.
+- HTTP `MalformedResponse / ResponseHeadersTooLarge` map to `PROXY / MALFORMED_PACKET`.
+  Neither supplies a status or size measurement.
 - SOCKS `NoAcceptableAuthMethods / UnknownAuthMethod / InvalidAuthValues / PasswordAuthFailure /
   AuthorizationRequired / IdentdAuthFailure / InvalidUserIdAuthFailure`: `PROXY / PROXY_AUTHENTICATION`;
   backend auth codes / text omitted.

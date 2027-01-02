@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 const HAS_CONFIGURATION_REVISION: u8 = 1;
 const ORIGIN_CAPTURED: u8 = 2;
+const SOURCE_TRUNCATED: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -141,7 +142,7 @@ pub struct Error {
     // Keep the presence flag separate so it packs with the other small fields.
     // An inline Option<u64> pushes the combined error over the large-Err threshold.
     configuration_revision: u64,
-    provenance_flags: u8,
+    flags: u8,
     publish_failure: Option<crate::PublishFailure>,
     store_failure: Option<std::num::NonZeroU8>,
     auth_failure: Option<crate::AuthFailure>,
@@ -182,14 +183,25 @@ impl Error {
         self
     }
 
+    // A hidden callback failure may prohibit retries even under the legacy policy.
+    pub(crate) const fn with_truncated_source(mut self) -> Self {
+        self.flags |= SOURCE_TRUNCATED;
+        self.retryable = false;
+        self
+    }
+
+    pub(crate) const fn source_truncated(&self) -> bool {
+        self.flags & SOURCE_TRUNCATED != 0
+    }
+
     /// Freeze connection provenance, including intentional absence, at its source.
     pub(crate) const fn capture_origin(mut self) -> Self {
-        self.provenance_flags |= ORIGIN_CAPTURED;
+        self.flags |= ORIGIN_CAPTURED;
         self
     }
 
     const fn origin_captured(&self) -> bool {
-        self.provenance_flags & ORIGIN_CAPTURED != 0
+        self.flags & ORIGIN_CAPTURED != 0
     }
 
     /// Diagnostic summaries retain typed context, never opaque source owners or text.
@@ -250,7 +262,7 @@ impl Error {
             message: Arc::from(message.into()),
             broker_reason: None,
             configuration_revision: 0,
-            provenance_flags: 0,
+            flags: 0,
             publish_failure: None,
             store_failure: None,
             auth_failure: None,
@@ -284,7 +296,7 @@ impl Error {
             message,
             broker_reason: None,
             configuration_revision: 0,
-            provenance_flags: 0,
+            flags: 0,
             publish_failure: None,
             store_failure: None,
             auth_failure: None,
@@ -329,13 +341,6 @@ impl Error {
         self.tls_callback_failure
     }
 
-    pub(crate) const fn with_tls_callback_failure(
-        mut self,
-        failure: crate::TlsCallbackFailure,
-    ) -> Self {
-        self.tls_callback_failure = Some(failure);
-        self
-    }
     pub(crate) fn tls_callback(failure: crate::TlsCallbackFailure) -> Self {
         let mut error = Self::new(ErrorKind::Tls, failure.to_string());
         error.tls_callback_failure = Some(failure);
@@ -434,8 +439,15 @@ impl Error {
         error
     }
 
-    pub(crate) const fn with_transport_failure(mut self, failure: crate::TransportFailure) -> Self {
-        self.transport_failure = Some(failure);
+    /// A freshly mapped target can carry native and file-store details, but
+    /// never reconnect exhaustion. Move its shared record without reallocation.
+    pub(crate) fn with_redirect_target(mut self, target: Self) -> Self {
+        debug_assert!(target.reconnect_exhaustion().is_none());
+        self.tls_callback_failure = target.tls_callback_failure;
+        self.transport_failure = target.transport_failure;
+        self.store_failure = target.store_failure;
+        self.flags |= target.flags & SOURCE_TRUNCATED;
+        self.details = target.details;
         self
     }
 
@@ -481,7 +493,7 @@ impl Error {
     /// Origin configuration selected by the connection associated with this failure.
     #[must_use]
     pub const fn configuration_revision(&self) -> Option<u64> {
-        if self.provenance_flags & HAS_CONFIGURATION_REVISION != 0 {
+        if self.flags & HAS_CONFIGURATION_REVISION != 0 {
             Some(self.configuration_revision)
         } else {
             None
@@ -492,7 +504,7 @@ impl Error {
         if self.origin_captured() {
             return self;
         }
-        self.provenance_flags = (self.provenance_flags & !HAS_CONFIGURATION_REVISION)
+        self.flags = (self.flags & !HAS_CONFIGURATION_REVISION)
             | if revision.is_some() {
                 HAS_CONFIGURATION_REVISION
             } else {

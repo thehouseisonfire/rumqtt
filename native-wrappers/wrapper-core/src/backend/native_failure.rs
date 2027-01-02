@@ -12,8 +12,54 @@ mod v5;
 pub(super) use v4::connection as v4;
 pub(super) use v5::connection as v5;
 
-/// One budget covers typed wrappers, arbitrary sources and redirect recursion.
-const SOURCE_BUDGET: usize = 16;
+/// Each independent walk has this limit, including nested typed wrappers.
+pub(super) const SOURCE_BUDGET: usize = 16;
+
+pub(super) fn truncated_connection() -> crate::Error {
+    crate::Error::new(crate::ErrorKind::Protocol, "MQTT connection failed")
+        .with_delivery(crate::DeliveryStatus::Ambiguous)
+        .with_truncated_source()
+        .with_native_failure(Some(Details::new(D::Connection, C::Unknown)))
+}
+
+/// Dedicated callback failures are leaves. Inspect them in one linear pass,
+/// using `get_ref` instead of `source` for I/O errors so we don't skip the payload.
+pub(super) fn connection_error(
+    mut error: &(dyn StdError + 'static),
+    remaining: usize,
+    kind: crate::ErrorKind,
+    reason: Option<u8>,
+) -> crate::Error {
+    use crate::{DeliveryStatus, Error};
+    let fallback = || {
+        let error =
+            Error::new(kind, "MQTT connection failed").with_delivery(DeliveryStatus::Ambiguous);
+        if let Some(reason) = reason {
+            return error.with_broker_reason(reason);
+        }
+        error
+    };
+    for _ in 0..remaining {
+        if let Some(failure) = error.downcast_ref::<crate::TlsCallbackFailure>() {
+            return Error::tls_callback(*failure).with_delivery(DeliveryStatus::Ambiguous);
+        }
+        if let Some(failure) = error.downcast_ref::<crate::TransportFailure>() {
+            return Error::transport(*failure).with_delivery(DeliveryStatus::Ambiguous);
+        }
+        if error.is::<super::TruncatedSource>() {
+            return fallback().with_truncated_source();
+        }
+        let next = error.downcast_ref::<io::Error>().map_or_else(
+            || error.source(),
+            |io| io.get_ref().map(|inner| inner as &dyn StdError),
+        );
+        let Some(next) = next else {
+            return fallback();
+        };
+        error = next;
+    }
+    fallback().with_truncated_source()
+}
 
 const fn enter(budget: &mut usize) -> bool {
     if *budget == 0 {

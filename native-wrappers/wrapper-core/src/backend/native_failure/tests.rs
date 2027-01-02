@@ -268,26 +268,84 @@ fn reconnect_retention_and_exhaustion_strip_opaque_source_owners() {
     }
 }
 
+#[derive(Debug)]
+struct Cycle(Arc<AtomicUsize>);
+
+impl std::fmt::Display for Cycle {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        panic!("must not render")
+    }
+}
+
+impl StdError for Cycle {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        // Fail a regression before unbounded recursion can overflow the test thread.
+        assert!(self.0.fetch_add(1, Ordering::Relaxed) < 2 * SOURCE_BUDGET);
+        Some(self)
+    }
+}
+
 #[test]
-fn source_cycles_stop_at_the_shared_budget() {
-    #[derive(Debug)]
-    struct Cycle(AtomicUsize);
-    impl std::fmt::Display for Cycle {
-        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            panic!("must not render")
+fn cyclic_sources_stop_in_both_connection_mappers_without_enabling_retries() {
+    for mqtt5 in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let io = io::Error::other(Cycle(calls.clone()));
+        let error = if mqtt5 {
+            mapped5(io.into())
+        } else {
+            mapped4(io.into())
+        };
+        assert!(calls.load(Ordering::Relaxed) <= 2 * SOURCE_BUDGET);
+        assert_eq!(error.kind(), ErrorKind::Network);
+        assert_eq!(error.delivery_status(), DeliveryStatus::Ambiguous);
+        assert_eq!(error.native_failure().unwrap().domain, D::Io);
+        assert!(error.source_truncated());
+        assert!(!error.retryable());
+        assert!(!super::super::reconnect::mapped(&error, true));
+    }
+}
+
+#[test]
+fn callback_at_the_limit_is_preserved_but_deeper_causes_are_absent() {
+    let tls = crate::TlsCallbackFailure {
+        stage: crate::TlsCallbackStage::Verification,
+        reason: crate::TlsCallbackReason::Rejected,
+        layer: crate::TlsLayer::Broker,
+    };
+    for extra in [0, 1] {
+        // One connection error, the I/O wrappers and the callback itself.
+        let wrapped = || {
+            (0..SOURCE_BUDGET - 3 + extra)
+                .fold(io::Error::other(tls), |inner, _| io::Error::other(inner))
+        };
+        for error in [mapped4(wrapped().into()), mapped5(wrapped().into())] {
+            assert_eq!(error.tls_callback_failure(), (extra == 0).then_some(tls));
+            assert_eq!(error.source_truncated(), extra != 0);
+            assert!(!super::super::reconnect::mapped(&error, true));
         }
     }
-    impl StdError for Cycle {
-        fn source(&self) -> Option<&(dyn StdError + 'static)> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Some(self)
-        }
+}
+
+#[cfg(feature = "ordered-shutdown")]
+#[test]
+fn ordered_failures_share_the_limit_with_nested_connections() {
+    use rumqttc_v4::DisconnectNoticeError as V4;
+    use rumqttc_v5::DisconnectNoticeError as V5;
+    let mut v4 = crate::TransportFailure::Panic.into_io().into();
+    let mut v5 = crate::TransportFailure::Panic.into_io().into();
+    for _ in 0..SOURCE_BUDGET {
+        v4 = V4::Transport(Arc::new(v4)).into();
+        v5 = V5::Transport(Arc::new(v5)).into();
     }
-    let cycle = Cycle(AtomicUsize::new(0));
-    let mut budget = SOURCE_BUDGET;
-    assert_eq!(source_details(&cycle, &mut budget), None);
-    assert_eq!(cycle.0.load(Ordering::Relaxed), SOURCE_BUDGET);
-    assert_eq!(budget, 0);
+    for error in [mapped4(v4), mapped5(v5)] {
+        assert_eq!(
+            error.ordered_disconnect_failure(),
+            Some(crate::OrderedDisconnectFailure::Transport)
+        );
+        assert_eq!(error.transport_failure(), None);
+        assert_eq!(error.native_failure().unwrap().code, C::Unknown);
+        assert!(!error.retryable());
+    }
 }
 
 #[test]
@@ -369,6 +427,18 @@ fn redirect(failure: rumqttc_v5::RedirectFailure) -> rumqttc_v5::ConnectionError
 
 #[test]
 fn redirect_target_causes_supplement_dedicated_terminal_failures() {
+    let error = mapped5(redirect(rumqttc_v5::RedirectFailure::SrvTargetsExhausted {
+        owner: "secret".into(),
+        attempted: 1,
+        last_error: Box::new(crate::TransportFailure::Panic.into_io().into()),
+    }));
+    assert!(error.redirect_failure().is_some());
+    assert_eq!(
+        error.transport_failure(),
+        Some(crate::TransportFailure::Panic)
+    );
+    assert!(!error.retryable());
+    assert_eq!(error.native_failure().unwrap().domain, D::Io);
     let error = mapped5(redirect(rumqttc_v5::RedirectFailure::FollowFailed(
         Box::new(io::Error::from(io::ErrorKind::ConnectionRefused).into()),
     )));
@@ -395,7 +465,9 @@ fn redirects_and_nested_sources_share_one_extraction_budget() {
     for _ in 0..SOURCE_BUDGET {
         error = redirect(rumqttc_v5::RedirectFailure::FollowFailed(Box::new(error)));
     }
-    let details = super::v5(&error).unwrap();
+    let error = mapped5(error);
+    assert!(error.source_truncated());
+    let details = error.native_failure().unwrap();
     assert_eq!((details.domain, details.code), (D::Connection, C::Unknown));
     assert_eq!(details.io_kind, None);
 }
@@ -430,6 +502,28 @@ fn http_proxy_status_codes_keep_safe_typed_mappings() {
         assert_eq!(details.http_status, Some(status));
         assert_eq!(details.code, code);
         assert_eq!(details.os_error, None);
+    }
+}
+
+#[cfg(feature = "http-proxy")]
+#[test]
+fn http_proxy_errors_report_only_available_evidence() {
+    use rumqttc_core::{HttpProxyError as H, ProxyError};
+    for (source, code) in [
+        (H::InvalidTarget, C::Configuration),
+        (H::UnexpectedEof, C::PeerClosed),
+        (H::MalformedResponse, C::MalformedPacket),
+        (H::ResponseHeadersTooLarge, C::MalformedPacket),
+        (H::Io(io::ErrorKind::TimedOut.into()), C::Io),
+    ] {
+        let error = mapped4(ProxyError::Http(source).into());
+        let details = error.native_failure().unwrap();
+        assert_eq!((details.domain, details.code), (D::Proxy, code));
+        assert_eq!(details.http_status, None);
+        assert_eq!(
+            details.io_kind,
+            (code == C::Io).then_some(NativeIoKind::TimedOut)
+        );
     }
 }
 

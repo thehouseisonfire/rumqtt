@@ -1,6 +1,6 @@
 # Structured Native Connection Failure Details
 
-Status: complete (Linux validation on 2026-10-17).
+Status: complete (initial Linux validation on 2026-10-17, follow-up on 2027-01-01).
 
 ## Goal
 
@@ -114,3 +114,21 @@ and inspect their safe scalar evidence without depending on formatted messages.
   definitions confirmed unchanged `Error`/`TerminalOutcome` sizes (120/192 bytes).
 - macOS/Windows execution remains with the existing CI matrix; only Linux execution
   is claimed here.
+
+## Follow-up on 2027-01-01
+
+- Bounded callback lookup, transport error sanitization and retry classification
+  alongside scalar extraction. The full v4 and v5 mapping tests now exercise
+  cyclic sources and callbacks at and beyond the 16-level limit. Ordered shutdown,
+  redirect and alternating WebSocket/I/O wrappers cannot reset the limit.
+- Both reconnect policies stop when callback lookup is truncated. The wrapper
+  retains available scalar details without guessing a hidden failure.
+- Refreshed the mapping inventory for HTTP CONNECT, TLS and codec variants.
+  HTTP tests cover status, invalid targets, unexpected EOF, malformed responses,
+  oversized headers and nested I/O.
+- Linux validation passed for the default wrapper-core suite, 22 library
+  feature configurations, combined Rustls Ring/native TLS/WebSocket/proxy/
+  ordered-shutdown library tests and strict Clippy. Native TLS used OpenSSL 3.
+  The four C accessor tests, header and export checks and six native C fixtures
+  passed, covering failure details, reconnect, redirects, custom transports
+  and advanced TLS.

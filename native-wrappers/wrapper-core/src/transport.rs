@@ -146,7 +146,7 @@ pub trait OwnedIo: Send + Sync + 'static {
 #[derive(Clone, Copy)]
 struct SavedFailure {
     kind: io::ErrorKind,
-    typed: Option<TransportFailure>,
+    typed: Result<Option<TransportFailure>, crate::backend::TruncatedSource>,
 }
 impl SavedFailure {
     fn from_error(error: &io::Error) -> Self {
@@ -156,8 +156,11 @@ impl SavedFailure {
         }
     }
     fn error(self) -> io::Error {
-        self.typed
-            .map_or_else(|| failure(self.kind), TransportFailure::into_io)
+        match self.typed {
+            Ok(Some(failure)) => failure.into_io(),
+            Ok(None) => failure(self.kind),
+            Err(truncated) => truncated.into_io(self.kind),
+        }
     }
 }
 
@@ -532,7 +535,7 @@ mod host_future_tests {
         };
         assert_eq!(
             crate::backend::transport_io_failure(&error),
-            Some(TransportFailure::Panic)
+            Ok(Some(TransportFailure::Panic))
         );
     }
 

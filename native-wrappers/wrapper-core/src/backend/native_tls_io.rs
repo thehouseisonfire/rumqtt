@@ -436,7 +436,7 @@ mod tests {
                     .is_pending()
             );
             assert_eq!(stream.io.reads, 0);
-            assert!(buf.filled().is_empty());
+            assert_eq!(buf.filled(), b"");
             let result = Pin::new(&mut stream).poll_read(&mut cx, &mut buf);
             if error {
                 assert!(

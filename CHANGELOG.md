@@ -587,6 +587,11 @@
 
 ### Fixed
 
+- Native wrappers limit nested connection error inspection to 16 levels per
+  walk. Cyclic or excessively deep sources can no longer cause unbounded
+  recursion during failure mapping or retry classification. If the wrapper
+  cannot rule out a terminal callback failure within that limit, it stops
+  reconnecting and preserves the available diagnostic details.
 - Wrapper-core and C clients preserve discarded MQTT operations' individual
   reset results when checkpoint clearing fails or the retry budget runs out.
   MQTT 5 reauthentication discarded by a session reset reports the new

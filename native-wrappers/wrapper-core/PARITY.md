@@ -1116,10 +1116,12 @@ outcomes retain their contracts. Exhaustion and its original native cause remain
 separate observations. See the [complete mapping inventory](../native-failures.md).
 
 Typed unit evidence covers both native mappings, TLS/proxy/WebSocket causes,
-unknown/partial evidence, source traversal bounds, source-owner release, diagnostic
-sanitization/equality, origin preservation and error/result layout. The
-`native_failure` integration test retains first-connection evidence across a
-credential revision and successful reconnect. `native_failure_details` C fixtures
+unknown/partial evidence, cyclic sources through both full connection mappers,
+bounded retry classification, redirect and ordered shutdown depth limits,
+source-owner release, diagnostic sanitization/equality, origin preservation and
+error/result layout. The `native_failure` integration test retains first-connection
+evidence across a credential revision and successful reconnect.
+The `native_failure_details` C fixtures
 exercise actual refused connections, duplicate CONNACK, unsolicited ACK, malformed
 packets, oversized input and missed PING across both MQTT versions, comparing
 event/completion/reconnect evidence after client destruction. C unit tests cover

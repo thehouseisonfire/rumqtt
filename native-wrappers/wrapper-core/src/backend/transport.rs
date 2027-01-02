@@ -19,16 +19,32 @@ pub fn io_error(kind: std::io::ErrorKind, failure: TransportFailure) -> std::io:
     }
 }
 
-pub fn io_failure(error: &std::io::Error) -> Option<TransportFailure> {
-    let inner = error.get_ref()?;
-    if let Some(failure) = inner.downcast_ref::<TransportFailure>() {
-        return Some(*failure);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("transport error source limit reached")]
+pub struct TruncatedSource;
+
+impl TruncatedSource {
+    pub fn into_io(self, kind: std::io::ErrorKind) -> std::io::Error {
+        rumqttc_v5::TerminalTransportError::new(std::io::Error::new(kind, self)).into_io()
     }
-    // Inspect only our known containers while sanitizing host I/O errors.
-    // Calling arbitrary host Error::source() methods here could panic/block.
-    inner
-        .downcast_ref::<rumqttc_v5::TerminalTransportError>()
-        .and_then(|terminal| io_failure(terminal.get_ref()))
+}
+
+pub fn io_failure(mut error: &std::io::Error) -> Result<Option<TransportFailure>, TruncatedSource> {
+    // Host errors can block or panic in source(). Only unwrap known containers.
+    for _ in 0..super::native_failure::SOURCE_BUDGET {
+        let Some(inner) = error.get_ref() else {
+            return Ok(None);
+        };
+        if let Some(terminal) = inner.downcast_ref::<rumqttc_v5::TerminalTransportError>() {
+            error = terminal.get_ref();
+        } else if inner.is::<TruncatedSource>() {
+            return Err(TruncatedSource);
+        } else {
+            return Ok(inner.downcast_ref::<TransportFailure>().copied());
+        }
+    }
+    // Preserve the terminal marker without inventing a specific callback failure.
+    Err(TruncatedSource)
 }
 
 #[cfg_attr(
@@ -163,20 +179,6 @@ pub(super) fn configure_v5(options: &mut rumqttc_v5::MqttOptions, common: &Commo
     });
 }
 
-pub(super) fn failure(error: &(dyn std::error::Error + 'static)) -> Option<TransportFailure> {
-    // Traverse typed sources only; never format a host-provided error.
-    if let Some(failure) = error.downcast_ref::<TransportFailure>() {
-        return Some(*failure);
-    }
-    if let Some(error) = error.downcast_ref::<std::io::Error>()
-        && let Some(inner) = error.get_ref()
-        && let Some(failure) = failure(inner)
-    {
-        return Some(failure);
-    }
-    error.source().and_then(failure)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +188,25 @@ mod tests {
     use bytes::Bytes;
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn deeply_nested_terminal_markers_survive_sanitization_without_a_guessed_cause() {
+        let mut source = TransportFailure::Timeout.into_io();
+        for _ in 0..super::super::native_failure::SOURCE_BUDGET {
+            source = rumqttc_v5::TerminalTransportError::new(source).into_io();
+        }
+        let truncated = io_failure(&source).unwrap_err();
+        let saved = truncated.into_io(source.kind());
+        assert_eq!(io_failure(&saved), Err(TruncatedSource));
+        let error = super::super::v5::map_connection_error(&saved.into());
+        assert!(error.source_truncated());
+        assert!(!error.retryable());
+        assert_eq!(error.transport_failure(), None);
+        assert_eq!(
+            error.native_failure().unwrap().io_kind,
+            Some(crate::NativeIoKind::TimedOut)
+        );
+    }
 
     struct Io;
     impl TransportIo for Io {
@@ -289,7 +310,7 @@ mod tests {
         let Err(error) = result else {
             panic!("connector panic must fail the attempt");
         };
-        assert_eq!(failure(&error), Some(TransportFailure::Panic));
+        assert_eq!(io_failure(&error), Ok(Some(TransportFailure::Panic)));
     }
 
     #[tokio::test]
@@ -323,7 +344,7 @@ mod tests {
             let Err(error) = result else {
                 panic!("late connection accepted")
             };
-            assert_eq!(failure(&error), Some(TransportFailure::Timeout));
+            assert_eq!(io_failure(&error), Ok(Some(TransportFailure::Timeout)));
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(blocking));
         }
     }

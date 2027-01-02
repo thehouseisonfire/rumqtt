@@ -1,3 +1,4 @@
+use super::native_failure::{self, SOURCE_BUDGET};
 use crate::{
     AcknowledgementKind, BrokerAcknowledgement, BrokerReason, Completion, DeliveryStatus, Error,
     ErrorKind, OutgoingActivity, PublishCommand, PublishCompletion, QoS, SubscribeCompletion,
@@ -17,15 +18,22 @@ pub fn map_client_error(error: &rumqttc_v4::ClientError) -> Error {
 }
 
 pub fn map_connection_error(error: &rumqttc_v4::ConnectionError) -> Error {
-    map_connection_error_legacy(error).with_native_failure(super::native_failure::v4(error))
+    map_connection_error_bounded(error, SOURCE_BUDGET)
 }
 
-fn map_connection_error_legacy(error: &rumqttc_v4::ConnectionError) -> Error {
+fn map_connection_error_bounded(error: &rumqttc_v4::ConnectionError, remaining: usize) -> Error {
+    if remaining == 0 {
+        return native_failure::truncated_connection();
+    }
     #[cfg(feature = "ordered-shutdown")]
     if let rumqttc_v4::ConnectionError::OrderedDisconnect(reason) = error {
-        return map_ordered_error(reason.clone());
+        return map_ordered_error_bounded(reason, remaining - 1);
     }
+    map_connection_error_legacy(error, remaining)
+        .with_native_failure(native_failure::v4(error, remaining))
+}
 
+fn map_connection_error_legacy(error: &rumqttc_v4::ConnectionError, remaining: usize) -> Error {
     #[cfg(feature = "websocket")]
     if let rumqttc_v4::ConnectionError::RequestModifier(source) = error
         && let Some(failure) = source.downcast_ref::<crate::WebSocketHandshakeFailure>()
@@ -49,12 +57,6 @@ fn map_connection_error_legacy(error: &rumqttc_v4::ConnectionError) -> Error {
             _ => crate::StoreFailure::Corrupt,
         };
         return Error::store(failure).with_delivery(DeliveryStatus::Ambiguous);
-    }
-    if let Some(failure) = crate::tls_advanced::callback_failure(error) {
-        return Error::tls_callback(failure).with_delivery(DeliveryStatus::Ambiguous);
-    }
-    if let Some(failure) = super::transport::failure(error) {
-        return Error::transport(failure).with_delivery(DeliveryStatus::Ambiguous);
     }
     let kind = match error {
         #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
@@ -82,11 +84,7 @@ fn map_connection_error_legacy(error: &rumqttc_v4::ConnectionError) -> Error {
 
         _ => None,
     };
-    // Error source chains may contain raw packets, credentials, or peer-supplied
-    // text. Owned connection events carry legal details without logging them.
-    let error = Error::new(kind, "MQTT connection failed").with_delivery(DeliveryStatus::Ambiguous);
-    let Some(reason) = reason else { return error };
-    error.with_broker_reason(reason)
+    native_failure::connection_error(error, remaining, kind, reason)
 }
 
 pub const fn map_outgoing(outgoing: &rumqttc_v4::Outgoing) -> OutgoingActivity {
@@ -639,7 +637,7 @@ pub async fn run(driver: Box<Driver>, context: DriverContext) -> TerminalStatus 
                         || map_connection_error(&error),
                         |failure| {
                             Error::websocket(failure)
-                                .with_native_failure(super::native_failure::v4(&error))
+                                .with_native_failure(native_failure::v4(&error, SOURCE_BUDGET))
                         },
                     ),
                 ));
@@ -651,6 +649,7 @@ pub async fn run(driver: Box<Driver>, context: DriverContext) -> TerminalStatus 
                 // and checkpoint clearing must commit before establishment can run.
                 if recovery_cleanup
                     || error.kind() == ErrorKind::Persistence
+                    || error.source_truncated()
                     || (error.transport_failure().is_some() && !error.retryable())
                     || (error.tls_callback_failure().is_some() && !error.retryable())
                     || (error.websocket_failure().is_some() && !error.retryable())
@@ -973,6 +972,11 @@ pub fn map_notice_error<E: std::error::Error + Send + Sync + 'static>(error: E) 
 
 #[cfg(feature = "ordered-shutdown")]
 pub(super) fn map_ordered_error(error: rumqttc_v4::DisconnectNoticeError) -> Error {
+    map_connection_error(&error.into())
+}
+
+#[cfg(feature = "ordered-shutdown")]
+fn map_ordered_error_bounded(error: &rumqttc_v4::DisconnectNoticeError, remaining: usize) -> Error {
     use crate::OrderedDisconnectFailure as F;
     use rumqttc_v4::DisconnectNoticeError as E;
     let (failure, error) = match error {
@@ -980,10 +984,16 @@ pub(super) fn map_ordered_error(error: rumqttc_v4::DisconnectNoticeError) -> Err
             F::Timeout,
             Error::new(ErrorKind::Timeout, "ordered shutdown deadline expired"),
         ),
-        E::Transport(source) => (F::Transport, map_connection_error(&source)),
-        E::Protocol(source) => (F::Protocol, map_connection_error(&source)),
-        E::Persistence(source) => (F::Persistence, map_connection_error(&source)),
-        E::Publish(source) => return map_ordered_publish_error(&source),
+        E::Transport(source) => (
+            F::Transport,
+            map_connection_error_bounded(source, remaining),
+        ),
+        E::Protocol(source) => (F::Protocol, map_connection_error_bounded(source, remaining)),
+        E::Persistence(source) => (
+            F::Persistence,
+            map_connection_error_bounded(source, remaining),
+        ),
+        E::Publish(source) => return map_ordered_publish_error(source),
         E::SupersededByImmediate => (
             F::SupersededByImmediate,
             Error::new(

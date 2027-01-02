@@ -8,7 +8,12 @@
 use std::error::Error as StdError;
 use std::io;
 
+use super::native_failure::SOURCE_BUDGET;
+
 pub(super) const fn mapped(error: &crate::Error, native: bool) -> bool {
+    if error.source_truncated() {
+        return false;
+    }
     if let Some(failure) = error.transport_failure() {
         return failure.retryable();
     }
@@ -21,7 +26,10 @@ pub(super) const fn mapped(error: &crate::Error, native: bool) -> bool {
     native
 }
 
-fn io_retry(error: &io::Error) -> bool {
+fn io_retry(error: &io::Error, remaining: usize) -> bool {
+    if remaining == 0 {
+        return false;
+    }
     // ByteReader/ByteWriter preserve non-I/O tungstenite errors as the inner
     // cause of io::ErrorKind::Other. Classify that cause before generic I/O.
     #[cfg(feature = "websocket")]
@@ -29,7 +37,7 @@ fn io_retry(error: &io::Error) -> bool {
         .get_ref()
         .and_then(|source| source.downcast_ref::<async_tungstenite::tungstenite::Error>())
     {
-        return websocket(source);
+        return websocket(source, remaining - 1);
     }
     // Rustls puts certificate/protocol failures inside io::Error. Inspect them
     // before allowing a generic transport retry.
@@ -45,7 +53,7 @@ fn io_retry(error: &io::Error) -> bool {
         .get_ref()
         .and_then(|source| source.downcast_ref::<native_tls::Error>())
     {
-        return nested_io(source);
+        return nested_io(source, remaining - 1);
     }
     !matches!(
         error.kind(),
@@ -62,13 +70,15 @@ fn io_retry(error: &io::Error) -> bool {
     feature = "http-proxy",
     feature = "socks-proxy"
 ))]
-fn nested_io(error: &(dyn StdError + 'static)) -> bool {
-    let mut source = Some(error);
-    while let Some(error) = source {
+fn nested_io(mut error: &(dyn StdError + 'static), remaining: usize) -> bool {
+    for left in (1..=remaining).rev() {
         if let Some(error) = error.downcast_ref::<io::Error>() {
-            return io_retry(error);
+            return io_retry(error, left);
         }
-        source = error.source();
+        let Some(next) = error.source() else {
+            break;
+        };
+        error = next;
     }
     false
 }
@@ -79,7 +89,7 @@ fn proxy(error: &rumqttc_core::ProxyError) -> bool {
     if let rumqttc_core::ProxyError::Socks5(error) = error {
         use tokio_socks::Error;
         return match error {
-            Error::Io(error) => io_retry(error),
+            Error::Io(error) => io_retry(error, SOURCE_BUDGET),
             Error::ProxyServerUnreachable
             | Error::GeneralSocksServerFailure
             | Error::NetworkUnreachable
@@ -91,14 +101,17 @@ fn proxy(error: &rumqttc_core::ProxyError) -> bool {
             _ => false,
         };
     }
-    nested_io(error)
+    nested_io(error, SOURCE_BUDGET)
 }
 
 #[cfg(feature = "websocket")]
-fn websocket(error: &async_tungstenite::tungstenite::Error) -> bool {
+fn websocket(error: &async_tungstenite::tungstenite::Error, remaining: usize) -> bool {
     use async_tungstenite::tungstenite::{Error, error::ProtocolError};
+    if remaining == 0 {
+        return false;
+    }
     match error {
-        Error::Io(error) => io_retry(error),
+        Error::Io(error) => io_retry(error, remaining - 1),
         // EOF without a closing handshake is a transport loss, not a malformed
         // frame. Other WebSocket protocol violations remain terminal.
         Error::ConnectionClosed
@@ -115,20 +128,20 @@ fn websocket(error: &async_tungstenite::tungstenite::Error) -> bool {
 pub(super) fn v4(error: &rumqttc_v4::ConnectionError) -> bool {
     use rumqttc_v4::{ConnectionError as E, StateError as S};
     match error {
-        E::Io(error) | E::MqttState(S::Io(error)) => io_retry(error),
+        E::Io(error) | E::MqttState(S::Io(error)) => io_retry(error, SOURCE_BUDGET),
         E::MqttState(S::Deserialization(rumqttc_v4::mqttbytes::Error::Io(error))) => {
-            io_retry(error)
+            io_retry(error, SOURCE_BUDGET)
         }
         E::NetworkTimeout
         | E::FlushTimeout
         | E::MqttState(S::ConnectionAborted | S::AwaitPingResp) => true,
         E::ConnectionRefused(rumqttc_v4::ConnectReturnCode::ServiceUnavailable) => true,
         #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
-        E::Tls(error) => nested_io(error),
+        E::Tls(error) => nested_io(error, SOURCE_BUDGET),
         #[cfg(any(feature = "http-proxy", feature = "socks-proxy"))]
         E::Proxy(error) => proxy(error),
         #[cfg(feature = "websocket")]
-        E::Websocket(error) => websocket(error),
+        E::Websocket(error) => websocket(error, SOURCE_BUDGET),
         _ => false,
     }
 }
@@ -136,9 +149,9 @@ pub(super) fn v4(error: &rumqttc_v4::ConnectionError) -> bool {
 pub(super) fn v5(error: &rumqttc_v5::ConnectionError) -> bool {
     use rumqttc_v5::{ConnectionError as E, StateError as S};
     match error {
-        E::Io(error) | E::MqttState(S::Io(error)) => io_retry(error),
+        E::Io(error) | E::MqttState(S::Io(error)) => io_retry(error, SOURCE_BUDGET),
         E::MqttState(S::Deserialization(rumqttc_v5::mqttbytes::Error::Io(error))) => {
-            io_retry(error)
+            io_retry(error, SOURCE_BUDGET)
         }
         E::Timeout(_) | E::MqttState(S::ConnectionAborted | S::AwaitPingResp) => true,
         E::ConnectionRefused(reason) | E::MqttState(S::ConnFail { reason }) => {
@@ -148,11 +161,11 @@ pub(super) fn v5(error: &rumqttc_v5::ConnectionError) -> bool {
             matches!(*reason_code as u8, 0 | 0x89 | 0x8b | 0x8d | 0x9f | 0xa0)
         }
         #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
-        E::Tls(error) => nested_io(error),
+        E::Tls(error) => nested_io(error, SOURCE_BUDGET),
         #[cfg(any(feature = "http-proxy", feature = "socks-proxy"))]
         E::Proxy(error) => proxy(error),
         #[cfg(feature = "websocket")]
-        E::Websocket(error) => websocket(error),
+        E::Websocket(error) => websocket(error, SOURCE_BUDGET),
         _ => false,
     }
 }
@@ -160,6 +173,38 @@ pub(super) fn v5(error: &rumqttc_v5::ConnectionError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(
+        feature = "use-rustls-no-provider",
+        feature = "use-native-tls",
+        feature = "http-proxy",
+        feature = "socks-proxy"
+    ))]
+    #[test]
+    fn retry_search_stops_before_an_out_of_budget_io_cause() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("wrapper")]
+        struct Wrapper(#[source] Box<dyn StdError>);
+        let mut error: Box<dyn StdError> = Box::new(io::Error::from(io::ErrorKind::TimedOut));
+        for _ in 1..SOURCE_BUDGET {
+            error = Box::new(Wrapper(error));
+        }
+        assert!(nested_io(error.as_ref(), SOURCE_BUDGET));
+        assert!(!nested_io(&Wrapper(error), SOURCE_BUDGET));
+    }
+
+    #[cfg(feature = "websocket")]
+    #[test]
+    fn websocket_and_io_wrappers_cannot_restart_the_retry_search() {
+        use async_tungstenite::tungstenite::Error;
+        let wrapped = || {
+            (0..SOURCE_BUDGET).fold(io::Error::from(io::ErrorKind::TimedOut), |inner, _| {
+                io::Error::other(Error::Io(inner))
+            })
+        };
+        assert!(!v4(&wrapped().into()));
+        assert!(!v5(&wrapped().into()));
+    }
 
     #[cfg(feature = "socks-proxy")]
     #[test]
@@ -349,16 +394,22 @@ mod tests {
             (503, true),
         ] {
             assert_eq!(
-                websocket(&Error::Http(Box::new(
-                    Response::builder().status(status).body(None).unwrap()
-                ))),
+                websocket(
+                    &Error::Http(Box::new(
+                        Response::builder().status(status).body(None).unwrap()
+                    )),
+                    SOURCE_BUDGET
+                ),
                 eligible
             );
         }
-        assert!(websocket(&Error::ConnectionClosed));
-        assert!(websocket(&Error::Protocol(
-            async_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
-        )));
+        assert!(websocket(&Error::ConnectionClosed, SOURCE_BUDGET));
+        assert!(websocket(
+            &Error::Protocol(
+                async_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+            ),
+            SOURCE_BUDGET
+        ));
     }
 
     #[cfg(feature = "websocket")]
@@ -379,7 +430,7 @@ mod tests {
                 (Error::Io(io::ErrorKind::InvalidData.into()), false),
             ] {
                 let wrapped = io::Error::other(error);
-                assert_eq!(io_retry(&wrapped), eligible);
+                assert_eq!(io_retry(&wrapped, SOURCE_BUDGET), eligible);
                 // Established streams surface through native state/codec I/O
                 // errors, rather than Websocket variants used during the upgrade.
                 let native = if mqtt5 {

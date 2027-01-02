@@ -1,3 +1,4 @@
+use super::native_failure::{self, SOURCE_BUDGET};
 use crate::{
     AcknowledgementKind, AcknowledgementProperties, BrokerAcknowledgement, BrokerReason,
     Completion, DeliveryStatus, Error, ErrorKind, OutgoingActivity, PublishCommand,
@@ -217,15 +218,45 @@ pub fn map_client_error(error: &rumqttc_v5::ClientError) -> Error {
 }
 
 pub fn map_connection_error(error: &rumqttc_v5::ConnectionError) -> Error {
-    map_connection_error_legacy(error).with_native_failure(super::native_failure::v5(error))
+    map_connection_error_bounded(error, SOURCE_BUDGET)
 }
 
-fn map_connection_error_legacy(error: &rumqttc_v5::ConnectionError) -> Error {
+fn map_connection_error_bounded(error: &rumqttc_v5::ConnectionError, remaining: usize) -> Error {
+    if remaining == 0 {
+        return native_failure::truncated_connection();
+    }
     #[cfg(feature = "ordered-shutdown")]
     if let rumqttc_v5::ConnectionError::OrderedDisconnect(reason) = error {
-        return map_ordered_error(reason.clone());
+        return map_ordered_error_bounded(reason, remaining - 1);
     }
+    if let rumqttc_v5::ConnectionError::Redirect(redirect) = error {
+        let mut terminal = Error::redirect(super::redirect::failure(&redirect.failure))
+            .with_delivery(DeliveryStatus::Ambiguous);
+        if matches!(
+            redirect.failure,
+            rumqttc_v5::RedirectFailure::Target(rumqttc_v5::RedirectTargetError::Policy(
+                rumqttc_v5::RedirectPolicyFailure::StoreInUse
+            ))
+        ) {
+            terminal = terminal.with_store_failure(crate::StoreFailure::InUse);
+        }
+        if let rumqttc_v5::RedirectFailure::FollowFailed(source)
+        | rumqttc_v5::RedirectFailure::SrvTargetsExhausted {
+            last_error: source, ..
+        } = &redirect.failure
+        {
+            // Inspect the target once for dedicated details. Never chase a store's
+            // arbitrary sources or restart the search at each redirect.
+            let target = map_connection_error_bounded(source, remaining - 1);
+            terminal = terminal.with_redirect_target(target);
+        }
+        return terminal;
+    }
+    map_connection_error_legacy(error, remaining)
+        .with_native_failure(native_failure::v5(error, remaining))
+}
 
+fn map_connection_error_legacy(error: &rumqttc_v5::ConnectionError, remaining: usize) -> Error {
     #[cfg(feature = "websocket")]
     if let rumqttc_v5::ConnectionError::RequestModifier(source) = error
         && let Some(failure) = source.downcast_ref::<crate::WebSocketHandshakeFailure>()
@@ -254,39 +285,6 @@ fn map_connection_error_legacy(error: &rumqttc_v5::ConnectionError) -> Error {
             _ => crate::StoreFailure::Corrupt,
         };
         return Error::store(failure).with_delivery(DeliveryStatus::Ambiguous);
-    }
-    if let rumqttc_v5::ConnectionError::Redirect(redirect) = error {
-        let mut terminal = Error::redirect(super::redirect::failure(&redirect.failure))
-            .with_delivery(DeliveryStatus::Ambiguous);
-        if let Some(failure) = crate::tls_advanced::callback_failure(error) {
-            terminal = terminal.with_tls_callback_failure(failure);
-        }
-        if let Some(failure) = super::transport::failure(error) {
-            terminal = terminal.with_transport_failure(failure);
-        }
-        if matches!(
-            redirect.failure,
-            rumqttc_v5::RedirectFailure::Target(rumqttc_v5::RedirectTargetError::Policy(
-                rumqttc_v5::RedirectPolicyFailure::StoreInUse
-            ))
-        ) {
-            terminal = terminal.with_store_failure(crate::StoreFailure::InUse);
-        }
-        if let rumqttc_v5::RedirectFailure::FollowFailed(source)
-        | rumqttc_v5::RedirectFailure::SrvTargetsExhausted {
-            last_error: source, ..
-        } = &redirect.failure
-            && let Some(failure) = map_connection_error_legacy(source).store_failure()
-        {
-            terminal = terminal.with_store_failure(failure);
-        }
-        return terminal;
-    }
-    if let Some(failure) = crate::tls_advanced::callback_failure(error) {
-        return Error::tls_callback(failure).with_delivery(DeliveryStatus::Ambiguous);
-    }
-    if let Some(failure) = super::transport::failure(error) {
-        return Error::transport(failure).with_delivery(DeliveryStatus::Ambiguous);
     }
     let kind = match error {
         #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
@@ -317,11 +315,7 @@ fn map_connection_error_legacy(error: &rumqttc_v5::ConnectionError) -> Error {
         }) => Some(*reason_code as u8),
         _ => None,
     };
-    // Error source chains may contain raw packets, credentials, or peer-supplied
-    // text. Owned connection events carry legal details without logging them.
-    let error = Error::new(kind, "MQTT connection failed").with_delivery(DeliveryStatus::Ambiguous);
-    let Some(reason) = reason else { return error };
-    error.with_broker_reason(reason)
+    native_failure::connection_error(error, remaining, kind, reason)
 }
 
 pub const fn map_outgoing(outgoing: &rumqttc_v5::Outgoing) -> OutgoingActivity {
@@ -1249,7 +1243,7 @@ pub async fn run(driver: Box<Driver>, context: DriverContext) -> TerminalStatus 
                         || map_connection_error(&error),
                         |failure| {
                             Error::websocket(failure)
-                                .with_native_failure(super::native_failure::v5(&error))
+                                .with_native_failure(native_failure::v5(&error, SOURCE_BUDGET))
                         },
                     ),
                 ));
@@ -1261,6 +1255,7 @@ pub async fn run(driver: Box<Driver>, context: DriverContext) -> TerminalStatus 
                 // and checkpoint clearing must commit before establishment can run.
                 if recovery_cleanup
                     || error.kind() == ErrorKind::Persistence
+                    || error.source_truncated()
                     || (error.transport_failure().is_some() && !error.retryable())
                     || (error.tls_callback_failure().is_some() && !error.retryable())
                     || (error.websocket_failure().is_some() && !error.retryable())
@@ -2036,6 +2031,11 @@ pub fn broker_rejection(code: u8) -> Error {
 
 #[cfg(feature = "ordered-shutdown")]
 pub(super) fn map_ordered_error(error: rumqttc_v5::DisconnectNoticeError) -> Error {
+    map_connection_error(&error.into())
+}
+
+#[cfg(feature = "ordered-shutdown")]
+fn map_ordered_error_bounded(error: &rumqttc_v5::DisconnectNoticeError, remaining: usize) -> Error {
     use crate::OrderedDisconnectFailure as F;
     use rumqttc_v5::DisconnectNoticeError as E;
     let (failure, error) = match error {
@@ -2043,10 +2043,16 @@ pub(super) fn map_ordered_error(error: rumqttc_v5::DisconnectNoticeError) -> Err
             F::Timeout,
             Error::new(ErrorKind::Timeout, "ordered shutdown deadline expired"),
         ),
-        E::Transport(source) => (F::Transport, map_connection_error(&source)),
-        E::Protocol(source) => (F::Protocol, map_connection_error(&source)),
-        E::Persistence(source) => (F::Persistence, map_connection_error(&source)),
-        E::Publish(source) => return map_ordered_publish_error(&source),
+        E::Transport(source) => (
+            F::Transport,
+            map_connection_error_bounded(source, remaining),
+        ),
+        E::Protocol(source) => (F::Protocol, map_connection_error_bounded(source, remaining)),
+        E::Persistence(source) => (
+            F::Persistence,
+            map_connection_error_bounded(source, remaining),
+        ),
+        E::Publish(source) => return map_ordered_publish_error(source),
         E::SupersededByImmediate => (
             F::SupersededByImmediate,
             Error::new(

@@ -429,19 +429,3 @@ impl PartialEq for AsyncTlsExternalIdentityConfig {
 }
 impl Eq for AsyncTlsExternalIdentityConfig {}
 redacted_owned!(AsyncTlsVerifierConfig, AsyncTlsExternalIdentityConfig);
-
-#[allow(clippy::redundant_pub_crate)] // This helper must not enter the public glob export.
-pub(crate) fn callback_failure(
-    error: &(dyn std::error::Error + 'static),
-) -> Option<TlsCallbackFailure> {
-    if let Some(failure) = error.downcast_ref::<TlsCallbackFailure>() {
-        return Some(*failure);
-    }
-    if let Some(error) = error.downcast_ref::<std::io::Error>()
-        && let Some(inner) = error.get_ref()
-        && let Some(failure) = callback_failure(inner)
-    {
-        return Some(failure);
-    }
-    error.source().and_then(callback_failure)
-}

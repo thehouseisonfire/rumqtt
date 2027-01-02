@@ -1,19 +1,12 @@
-use super::{C, D, Details, Q, SOURCE_BUDGET, enter, io};
+use super::{C, D, Details, Q, io};
 use rumqttc_v5 as native;
 
-pub fn connection(error: &native::ConnectionError) -> Option<Details> {
-    let mut budget = SOURCE_BUDGET;
-    connection_with_budget(error, &mut budget)
-}
-
-fn connection_with_budget(error: &native::ConnectionError, budget: &mut usize) -> Option<Details> {
+pub fn connection(error: &native::ConnectionError, remaining: usize) -> Option<Details> {
     use native::ConnectionError as E;
-    if !enter(budget) {
-        return Some(Details::new(D::Connection, C::Unknown));
-    }
+    let mut budget = remaining.checked_sub(1)?;
     Some(match error {
-        E::MqttState(error) => state(error, budget),
-        E::Io(error) => io(error, budget),
+        E::MqttState(error) => state(error, &mut budget),
+        E::Io(error) => io(error, &mut budget),
         E::Timeout(_) => Details::new(D::Connection, C::ConnectionTimeout),
 
         E::DisconnectTimeout => Details::new(D::Connection, C::DisconnectTimeout),
@@ -34,11 +27,11 @@ fn connection_with_budget(error: &native::ConnectionError, budget: &mut usize) -
         #[cfg(feature = "ordered-shutdown")]
         E::OrderedDisconnect(_) => return None,
         #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
-        E::Tls(error) => super::tls(error, budget),
+        E::Tls(error) => super::tls(error, &mut budget),
         #[cfg(any(feature = "http-proxy", feature = "socks-proxy"))]
-        E::Proxy(error) => super::proxy(error, budget),
+        E::Proxy(error) => super::proxy(error, &mut budget),
         #[cfg(feature = "websocket")]
-        E::Websocket(error) => super::websocket(error, budget),
+        E::Websocket(error) => super::websocket(error, &mut budget),
         #[cfg(feature = "websocket")]
         E::WsConnect(_) | E::InvalidUrl(_) => Details::new(D::WebSocket, C::Configuration),
         #[cfg(feature = "websocket")]
@@ -46,17 +39,8 @@ fn connection_with_budget(error: &native::ConnectionError, budget: &mut usize) -
         #[cfg(feature = "websocket")]
         E::RequestModifier(_) => Details::new(D::WebSocket, C::Callback),
         E::AuthProcessingError => Details::new(D::Protocol, C::Authentication),
-        E::Redirect(error) => match &error.failure {
-            native::RedirectFailure::FollowFailed(source)
-            | native::RedirectFailure::SrvTargetsExhausted {
-                last_error: source, ..
-            } => {
-                // Dedicated redirect fields retain the outer failure; supplement only
-                // with the target's safe native evidence, under the same budget.
-                return connection_with_budget(source, budget);
-            }
-            _ => return None,
-        },
+        // The outer mapper carries the target's details alongside redirect metadata.
+        E::Redirect(_) => return None,
         _ => Details::new(D::Connection, C::Unknown),
     })
 }
